@@ -13,6 +13,9 @@ tests/fixtures/
 # local release bundles (hundreds of MB with ffmpeg — never committed)
 release/
 
+# local review builds, kept side by side for testing — never committed
+demos/
+
 # misc
 *.log
 .DS_Store
