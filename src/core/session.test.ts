@@ -2558,24 +2558,35 @@ const ADDED_IN_094 = ["pdfPages", "pdfProperties", "imageLayers", "imageProperti
 /** The image editor's Text tool, new in 0.9.5. */
 const ADDED_IN_095 = ["imgText"] as const;
 
+/** Close gaps, the video editor's two panel toggles and the PDF editor's
+ *  Cut out tool, new in 0.9.6. */
+const ADDED_IN_096 = ["closeGaps", "editorMedia", "editorProperties", "pdfCutOut"] as const;
+
 /** A shortcut map exactly as a 0.8.1 settings.json stores it. */
 function shortcuts081(overrides: Record<string, unknown> = {}): Record<string, unknown> {
   const m: Record<string, unknown> = { ...DEFAULT_SHORTCUTS };
-  for (const a of [...ADDED_IN_090, ...ADDED_IN_093, ...ADDED_IN_094, ...ADDED_IN_095]) delete m[a];
+  for (const a of [...ADDED_IN_090, ...ADDED_IN_093, ...ADDED_IN_094, ...ADDED_IN_095, ...ADDED_IN_096]) delete m[a];
   return { ...m, ...overrides };
 }
 
 /** A shortcut map exactly as a 0.9.3 settings.json stores it. */
 function shortcuts093(overrides: Record<string, unknown> = {}): Record<string, unknown> {
   const m: Record<string, unknown> = { ...DEFAULT_SHORTCUTS };
-  for (const a of [...ADDED_IN_094, ...ADDED_IN_095]) delete m[a];
+  for (const a of [...ADDED_IN_094, ...ADDED_IN_095, ...ADDED_IN_096]) delete m[a];
   return { ...m, ...overrides };
 }
 
 /** A shortcut map exactly as a 0.9.4 settings.json stores it. */
 function shortcuts094(overrides: Record<string, unknown> = {}): Record<string, unknown> {
   const m: Record<string, unknown> = { ...DEFAULT_SHORTCUTS };
-  for (const a of ADDED_IN_095) delete m[a];
+  for (const a of [...ADDED_IN_095, ...ADDED_IN_096]) delete m[a];
+  return { ...m, ...overrides };
+}
+
+/** A shortcut map exactly as a 0.9.5 settings.json stores it. */
+function shortcuts095(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  const m: Record<string, unknown> = { ...DEFAULT_SHORTCUTS };
+  for (const a of ADDED_IN_096) delete m[a];
   return { ...m, ...overrides };
 }
 
@@ -2652,7 +2663,7 @@ describe("sanitizeShortcuts", () => {
   });
 
   it("0.9.4's panel toggles: F4 / Shift+F4 from a 0.9.3 map, unless a PDF-screen action of the user's holds the chord", () => {
-    expect(Object.keys(shortcuts093())).toHaveLength(Object.keys(DEFAULT_SHORTCUTS).length - 5);
+    expect(Object.keys(shortcuts093())).toHaveLength(Object.keys(DEFAULT_SHORTCUTS).length - (ADDED_IN_094.length + ADDED_IN_095.length + ADDED_IN_096.length));
     const fresh = sanitizeShortcuts(shortcuts093());
     expect(fresh.pdfPages).toBe("F4");
     expect(fresh.pdfProperties).toBe("Shift+F4");
@@ -2721,7 +2732,7 @@ describe("sanitizeShortcuts", () => {
   });
 
   it("0.9.5's image Text tool: T from a 0.9.4 map, unless an image-screen action of the user's holds it", () => {
-    expect(Object.keys(shortcuts094())).toHaveLength(Object.keys(DEFAULT_SHORTCUTS).length - 1);
+    expect(Object.keys(shortcuts094())).toHaveLength(Object.keys(DEFAULT_SHORTCUTS).length - (ADDED_IN_095.length + ADDED_IN_096.length));
     expect(ACTION_MODES.imgText).toEqual(["image"]);
     const fresh = sanitizeShortcuts(shortcuts094());
     expect(fresh.imgText).toBe("T");
@@ -2742,6 +2753,26 @@ describe("sanitizeShortcuts", () => {
     const s = sanitizeSettings({ shortcuts: shortcuts081({ toggleLoop: "Ctrl+Y" }) });
     expect(s.shortcuts.redoAlt).toBe("");
     expect(s.shortcuts.toggleLoop).toBe("Ctrl+Y");
+  });
+});
+
+describe("0.9.6's new shortcuts", () => {
+  it("arrive on their defaults from a 0.9.5 map", () => {
+    const out = sanitizeShortcuts(shortcuts095());
+    expect([out.closeGaps, out.editorMedia, out.editorProperties, out.pdfCutOut]).toEqual(["G", "F4", "Shift+F4", "C"]);
+    expect(Object.keys(shortcuts095())).toHaveLength(Object.keys(DEFAULT_SHORTCUTS).length - ADDED_IN_096.length);
+    expect([ACTION_MODES.closeGaps, ACTION_MODES.editorMedia, ACTION_MODES.pdfCutOut]).toEqual([["editor"], ["editor"], ["pdf"]]);
+    expect(findConflicts(DEFAULT_SHORTCUTS)).toEqual([]);
+  });
+  it("stay unbound rather than take a chord the user put on an action of the same screen", () => {
+    const a = sanitizeShortcuts(shortcuts095({ split: "g", toggleLoop: "F4" }));
+    expect([a.closeGaps, a.split, a.editorMedia, a.toggleLoop]).toEqual(["", "g", "", "F4"]);
+    const b = sanitizeShortcuts(shortcuts095({ pdfText: "C" }));
+    expect([b.pdfCutOut, b.pdfText]).toEqual(["", "C"]);
+  });
+  it("guard only their own screens", () => {
+    const out = sanitizeShortcuts(shortcuts095({ imageLayers: "G" }));
+    expect(out.closeGaps).toBe("G");
   });
 });
 

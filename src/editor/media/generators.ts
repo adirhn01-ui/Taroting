@@ -39,6 +39,7 @@ import { ensureFonts, facesOf, fontFace, fontsReady, missingFonts, mountFontPick
 import { activeRuns, genFontRequests, honourRunFaces } from "../../core/gen-text-runs";
 import { measureStyledText } from "./styled-text";
 import { trapTab } from "../../ui/focus";
+import { applySpellCheck } from "../../core/spell-check";
 import { toast } from "../../ui/toast";
 import type { MediaManager } from "./media";
 
@@ -419,6 +420,7 @@ function openTextDialog(ctx: GeneratorDialogCtx | GeneratorCreate): () => void {
   textarea.className = "input gen-textarea";
   textarea.rows = 3;
   textarea.value = "Title";
+  applySpellCheck(textarea);
 
   // Font: the shared picker. `font` holds the fields a pick stores (a legacy
   // font has no fontId at all).

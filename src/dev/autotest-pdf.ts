@@ -856,7 +856,7 @@ export async function runPdfBlocks(ctx: PdfCtx): Promise<void> {
     d.ctx.tools.update((s) => {
       const { fontId: _drop, ...rest } = s;
       void _drop;
-      return { ...rest, font: "Segoe UI", sizes: { ...s.sizes, text: 12 }, colors: { ...s.colors, text: "#000000" }, textBg: null, textBorder: null };
+      return { ...rest, font: "Segoe UI", sizes: { ...s.sizes, text: 12 }, colors: { ...s.colors, text: "#000000" }, textBg: null, textBorder: null, opacity: { ...s.opacity, text: 1 } };
     });
     return () => d.ctx.tools.set(before);
   };

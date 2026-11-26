@@ -178,6 +178,14 @@ export function defaultTools(): PdfToolState {
     font: "Segoe UI",
     textBg: null,
     textBorder: null,
+    brush: "pen",
+    opacity: { pen: 1, pencil: 1, marker: 0.4, shape: 1, text: 1 },
+    pressure: { pen: "size", pencil: "both", marker: "off" },
+    smoothing: "medium",
+    eraserMode: "stroke",
+    shapeFill: null,
+    shapeDashed: false,
+    shapeRounded: false,
     ruler: null,
   };
 }

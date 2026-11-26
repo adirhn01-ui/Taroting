@@ -100,7 +100,7 @@ describe("defaultToolState", () => {
     expect(s.colors.shape).toBe("#e5484d");
     expect(s.sizes.pen).toBe(9);
     expect(s.sizes.text).toBe(288);
-    expect(s.sizes.eraser).toBe(1);
+    expect(s.sizes.eraser).toBe(0.5);
     expect(s.sizes.marker).toBe(18);
     expect([s.shape, s.font, s.textBg, s.textBorder]).toEqual(["ellipse", "Georgia", "#fff3a0", null]);
   });

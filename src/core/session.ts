@@ -7,7 +7,7 @@ import { describeError, ipc, type SettingsRead } from "./ipc";
 import { touchModified } from "./project";
 import { normalizeChord } from "./shortcuts";
 import { Store } from "./store";
-import type { ActionId, CustomTheme, FontFamily, PdfSignature, PdfToolStyle, ProjectFile, Settings, ShapeKind } from "./types";
+import type { ActionId, CustomTheme, FontFamily, PdfSignature, PdfToolStyle, PressureMode, ProjectFile, Settings, ShapeKind } from "./types";
 import {
   ACTION_MODES,
   DEFAULT_CUSTOM_THEME,
@@ -897,9 +897,11 @@ const TOOL_SIZE_KEYS = ["pen", "pencil", "marker", "eraser", "shape", "text"] as
 const TOOL_SHAPES: readonly ShapeKind[] = ["line", "arrow", "rect", "ellipse"];
 const TOOL_FONTS: readonly FontFamily[] = ["Segoe UI", "Arial", "Georgia", "Times New Roman", "Courier New", "Impact"];
 /** Remembered PDF tool styles: a FRESH object of only the valid entries —
- *  colours through normalizeHexColor, sizes finite in 0.5..288, shape and
- *  font from their whitelists, a well-shaped fontId, text fill/border a
- *  colour or null. */
+ *  colours through normalizeHexColor, sizes finite in 0.5..1000 (text
+ *  0.5..288), shape and font from their whitelists, a well-shaped fontId,
+ *  text fill/border a colour or null, opacities finite and clamped (Brush
+ *  presets 0.01..1, Shapes and Text 0..1), the Brush's pressure modes and
+ *  smoothing, the eraser mode and the shape look from their whitelists. */
 function asPdfToolStyle(v: unknown): PdfToolStyle {
   const out: PdfToolStyle = {};
   if (typeof v !== "object" || v === null || Array.isArray(v)) return out;
@@ -917,7 +919,9 @@ function asPdfToolStyle(v: unknown): PdfToolStyle {
     for (const k of TOOL_SIZE_KEYS) {
       if (!Object.prototype.hasOwnProperty.call(ss, k)) continue;
       const n = ss[k];
-      if (typeof n === "number" && Number.isFinite(n) && n >= 0.5 && n <= 288) (out.sizes ??= {})[k] = n;
+      // ink, eraser and shape 0.5..1000 pt (image/ink/sizes.ts INK_SIZE_MIN/MAX;
+      // core may not import src/image); text 0.5..288
+      if (typeof n === "number" && Number.isFinite(n) && n >= 0.5 && n <= (k === "text" ? 288 : 1000)) (out.sizes ??= {})[k] = n;
     }
   }
   if (TOOL_SHAPES.includes(o.shape as ShapeKind)) out.shape = o.shape as ShapeKind;
@@ -931,6 +935,38 @@ function asPdfToolStyle(v: unknown): PdfToolStyle {
       if (c) out[k] = c;
     }
   }
+  // 0.9.6. The whitelists are inline: core may not import src/image
+  // (image/ink/brush.ts holds the same lists).
+  const os = o.opacity as Record<string, unknown> | undefined;
+  if (os && typeof os === "object") {
+    for (const k of ["pen", "pencil", "marker", "shape", "text"] as const) {
+      if (!Object.prototype.hasOwnProperty.call(os, k)) continue;
+      const n = os[k];
+      if (typeof n !== "number" || !Number.isFinite(n)) continue;
+      // a Brush preset below 1 % would draw nothing
+      const lo = k === "shape" || k === "text" ? 0 : 0.01;
+      (out.opacity ??= {})[k] = Math.min(Math.max(n, lo), 1);
+    }
+  }
+  const ps = o.pressure as Record<string, unknown> | undefined;
+  if (ps && typeof ps === "object") {
+    for (const k of ["pen", "pencil", "marker"] as const) {
+      if (!Object.prototype.hasOwnProperty.call(ps, k)) continue;
+      const m = ps[k];
+      // the marker is one constant-width tip: its width cannot follow pressure
+      const ok = m === "off" || m === "opacity" || (k !== "marker" && (m === "size" || m === "both"));
+      if (ok) (out.pressure ??= {})[k] = m as PressureMode;
+    }
+  }
+  if (o.smoothing === "off" || o.smoothing === "low" || o.smoothing === "medium" || o.smoothing === "high") out.smoothing = o.smoothing;
+  if (o.eraserMode === "stroke" || o.eraserMode === "pixel") out.eraserMode = o.eraserMode;
+  if (o.shapeFill === null) out.shapeFill = null;
+  else {
+    const c = normalizeHexColor(o.shapeFill, "");
+    if (c) out.shapeFill = c;
+  }
+  if (typeof o.shapeDashed === "boolean") out.shapeDashed = o.shapeDashed;
+  if (typeof o.shapeRounded === "boolean") out.shapeRounded = o.shapeRounded;
   return out;
 }
 
@@ -1003,6 +1039,7 @@ export function sanitizeSettings(raw: unknown): Settings {
     cacheLimitMB: asInt(o.cacheLimitMB, DEFAULT_SETTINGS.cacheLimitMB, 1, 1024 * 1024),
     proxyMedia: asBool(o.proxyMedia, DEFAULT_SETTINGS.proxyMedia),
     snapCenterGuides: asBool(o.snapCenterGuides, DEFAULT_SETTINGS.snapCenterGuides),
+    spellCheck: asBool(o.spellCheck, DEFAULT_SETTINGS.spellCheck),
     // 0.8's boolean is read ONCE as a migration hint (true meant "open as a
     // temporary project", i.e. the editor) and never written back: this object
     // has no tempOpenWith field, so the next save drops it.

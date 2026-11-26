@@ -114,6 +114,31 @@ export type Generator =
 
 export type InkKind = "pen" | "pencil" | "marker";
 export type ShapeKind = "line" | "rect" | "ellipse" | "arrow";
+/** How a Brush preset uses pen pressure (0.9.6). A mouse or finger always
+ *  reads full pressure. "size": width follows pressure; "opacity": the
+ *  stroke's opacity follows its mean pressure; "both"; "off". The marker is a
+ *  constant-width tip: only "off" / "opacity". */
+export type PressureMode = "off" | "size" | "opacity" | "both";
+/** How much a shaky hand is steadied (0.9.6). "medium" is 0.9.5's feel. */
+export type SmoothingLevel = "off" | "low" | "medium" | "high";
+/** The eraser (0.9.6, both editors): "stroke" = remove each whole mark it
+ *  touches (the default, 0.9.5's behaviour), "pixel" = rub out only the part
+ *  touched. */
+export type InkEraseMode = "stroke" | "pixel";
+/** 0.9.6 shape options, on image shape strokes and PDF shape marks alike.
+ *  Each is ABSENT at its default and never written as the default; an older
+ *  Taroting drops them and shows a plain opaque outline.
+ *  Cleaned by src/core/shape-look.ts `cleanShapeLook`. */
+export interface ShapeLook {
+  /** whole-shape opacity, 0 <= o < 1 (outline and fill fade together); absent = opaque */
+  o?: number;
+  /** fill, lowercase #rrggbb — rect and ellipse only; absent = no fill */
+  f?: string;
+  /** dashed outline (an arrow's head stays solid); absent = solid */
+  d?: true;
+  /** rect only: corner radius as a FRACTION (0, 0.5] of the shorter side; absent = square */
+  r?: number;
+}
 
 /** One committed mark on a drawing layer, in LAYER-LOCAL source px (origin = the
  *  layer media box's top-left — the same space as ClipCrop). Immutable once built:
@@ -122,11 +147,14 @@ export type ShapeKind = "line" | "rect" | "ellipse" | "arrow";
  *  `p` = standard-alphabet base64, NO padding, of little-endian Float32 triples
  *  [x, y, pressure]*; length is a positive multiple of 16 chars (one point = 12 bytes).
  *  `w` = nominal width in source px (> 0). `c` = lowercase #rrggbb.
- *  `o` = per-stroke opacity 0..1 (pen 1, pencil 0.3+0.7·meanPressure, marker 0.4). */
+ *  `o` = per-stroke opacity 0..1 (pen 1, pencil 0.3+0.7·meanPressure, marker 0.4).
+ *  `w` of a stroke made from 0.9.6 on: the size in picture px ÷ the layer's
+ *  scale (a pencil's ÷ 1.5 as well, so its widest line is the size). Shapes may
+ *  carry the 0.9.6 `ShapeLook` fields. */
 export type Stroke =
   | { t: InkKind; c: string; w: number; o: number; p: string }
   | { t: "erase"; w: number; p: string }
-  | { t: ShapeKind; c: string; w: number; a: [number, number]; b: [number, number] };
+  | ({ t: ShapeKind; c: string; w: number; a: [number, number]; b: [number, number] } & ShapeLook);
 
 /** Image-project colour/tone adjustments of one PHOTO layer. Every field is an
  *  integer; 0 is identity. Ranges: hue -180..180 (degrees), all others -100..100.
@@ -441,9 +469,14 @@ export interface PdfTextRun {
 }
 
 /** A mark on a page (page space, see above). Colours are lowercase #rrggbb.
- *  `o` = opacity 0..1. Ink reuses the image editor's Stroke point encoding
- *  (`p` = base64 Float32 [x, y, pressure] triples) so its input, smoothing and
- *  outline code serve both editors. */
+ *  `o` = opacity 0..1: required on ink and highlight; optional on text,
+ *  shapes, pictures and signatures (0.9.6), where absent = opaque and it is
+ *  never stored as 1; never on whiteout, a page picture, a cut-out or a cut
+ *  fill. A text box's `o` fades its text, fill and border together. An older
+ *  Taroting drops an optional `o` and shows the mark opaque. Ink reuses the
+ *  image editor's Stroke point encoding (`p` = base64 Float32 [x, y,
+ *  pressure] triples) so its input, smoothing and outline code serve both
+ *  editors. */
 export type PdfAnnot =
   | { id: string; t: "ink"; kind: InkKind; c: string; w: number; o: number; p: string }
   | { id: string; t: "highlight"; c: string; o: number; rects: [number, number, number, number][] }
@@ -463,8 +496,9 @@ export type PdfAnnot =
       /** per-range style overrides (0.9.4), canonical form; absent = none
        *  (never `[]`). An older Taroting drops them and shows the base style. */
       runs?: PdfTextRun[];
+      /** opacity 0..1 of the whole box (0.9.6); absent = opaque */ o?: number;
     } & PdfTextStyle)
-  | { id: string; t: ShapeKind; c: string; w: number; a: [number, number]; b: [number, number] }
+  | ({ id: string; t: ShapeKind; c: string; w: number; a: [number, number]; b: [number, number] } & ShapeLook)
   /** an opaque cover box (default white) — typically with a text box on top */
   | { id: string; t: "whiteout"; x: number; y: number; w: number; h: number; c: string }
   /** a picture: `media` is a ProjectFile.media id (kind "image"), so relink works.
@@ -473,9 +507,28 @@ export type PdfAnnot =
    *  the list, never hit by a tool, and always drawn into the exported page's
    *  content. Absent = an ordinary picture mark (never `false`). An older
    *  Taroting drops the flag and shows an ordinary picture. */
-  | { id: string; t: "image"; x: number; y: number; w: number; h: number; media: string; r?: PdfRotation; bg?: true }
+  | { id: string; t: "image"; x: number; y: number; w: number; h: number; media: string; r?: PdfRotation; bg?: true; o?: number }
   /** a signature: vector strokes normalised to a 0..1 box, drawn into x,y,w,h */
-  | { id: string; t: "signature"; x: number; y: number; w: number; h: number; c: string; strokes: string[]; r?: PdfRotation };
+  | { id: string; t: "signature"; x: number; y: number; w: number; h: number; c: string; strokes: string[]; r?: PdfRotation; o?: number }
+  /** a cut-out (0.9.6): the part `cut` = [x, y, w, h] of a SOURCE page — in
+   *  the page space of page `page` (0-based) of source `src` — lifted out and
+   *  drawn into this mark's box x, y, w, h (stretched to it: the box need not
+   *  keep the cut's proportions). Its content is turned by −r inside the box
+   *  as a picture's is, but here `r` is a CONTENT turn relative to this
+   *  page's space — 0 for a piece on a page that shows its source page the
+   *  same way — never the page's display turn. Part of the page: drawn over
+   *  the page's own content and its cut fills and under every other mark,
+   *  whatever its place in the list, and always written into the exported
+   *  page's content. An older Taroting drops it. */
+  | { id: string; t: "cutout"; x: number; y: number; w: number; h: number; src: string; page: number; cut: [number, number, number, number]; r?: PdfRotation }
+  /** the spot a cut-out left behind (0.9.6): its box on the page it was cut
+   *  from, filled with `c` (#rrggbb; absent = no fill — the original shows
+   *  and the piece is a copy). `of` = that cut-out's id (it may sit on any
+   *  page). Part of the page under every cut-out and mark, never hit by a
+   *  tool, removed with its cut-out. A cut-out has none (a pasted or
+   *  duplicated copy), one, or several (its page duplicated). An older
+   *  Taroting drops it. */
+  | { id: string; t: "cutfill"; x: number; y: number; w: number; h: number; of: string; c?: string };
 
 /* `r` on text, image and signature marks: the page's DISPLAY turn when the
  * mark was placed (source /Rotate + PdfPage.rotate, clockwise). The mark's
@@ -484,6 +537,8 @@ export type PdfAnnot =
  * in the exported file. Absent = 0. A box's x/y/w/h stay in page space. */
 
 export type PdfAnnotKind = PdfAnnot["t"];
+export type PdfCutout = Extract<PdfAnnot, { t: "cutout" }>;
+export type PdfCutFill = Extract<PdfAnnot, { t: "cutfill" }>;
 
 /** A typed form value: text / choice (selected export values) / checkbox or
  *  radio (on = true). Keyed per SOURCE by the pdf.js annotation id of the
@@ -584,7 +639,11 @@ export type ActionId =
   | "pdfPages"
   | "pdfProperties"
   | "imageLayers"
-  | "imageProperties";
+  | "imageProperties"
+  | "closeGaps"
+  | "editorMedia"
+  | "editorProperties"
+  | "pdfCutOut";
 
 /** The three user-settable colours of the "custom" theme.
  *
@@ -640,6 +699,10 @@ export interface Settings {
   proxyMedia: boolean;
   /** drag a clip on the canvas → snap its center to the project center */
   snapCenterGuides: boolean;
+  /** Underline misspelled words in the text boxes the user types content
+   *  into (PDF text boxes, image and video text, Fill forms fields), with the
+   *  WebView's own checker. Read when a box is built (core/spell-check.ts). */
+  spellCheck: boolean;
   /** where a media file opened from File Explorer lands (see `OpenWith`).
    *  Replaces 0.8's `tempOpenWith` boolean, which the sanitizer still reads
    *  once as a migration hint and never writes back. */
@@ -668,7 +731,8 @@ export interface Settings {
 }
 
 /** Remembered PDF tool styles. Every key optional; colours lowercase
- *  #rrggbb; sizes CSS px (ink/shape/eraser) or points (text). */
+ *  #rrggbb; sizes are points (every tool, 0.9.6; ink, shape and eraser sizes
+ *  were CSS px before). */
 export interface PdfToolStyle {
   colors?: Partial<Record<"highlight" | "pen" | "pencil" | "marker" | "shape" | "text", string>>;
   sizes?: Partial<Record<"pen" | "pencil" | "marker" | "eraser" | "shape" | "text", number>>;
@@ -679,6 +743,19 @@ export interface PdfToolStyle {
   /** text boxes: last fill / border, null = none */
   textBg?: string | null;
   textBorder?: string | null;
+  /** (0.9.6) the next mark's opacity 0..1: per Brush preset, and for Shapes
+   *  and the Text tool */
+  opacity?: Partial<Record<"pen" | "pencil" | "marker" | "shape" | "text", number>>;
+  /** (0.9.6) how each Brush preset uses pen pressure */
+  pressure?: Partial<Record<InkKind, PressureMode>>;
+  /** (0.9.6) one value for the whole Brush */
+  smoothing?: SmoothingLevel;
+  /** (0.9.6) "stroke" = Whole, "pixel" = Part */
+  eraserMode?: InkEraseMode;
+  /** (0.9.6) the next shape's fill #rrggbb; null = none */
+  shapeFill?: string | null;
+  shapeDashed?: boolean;
+  shapeRounded?: boolean;
 }
 
 export interface PdfSignature {
@@ -783,6 +860,14 @@ export const DEFAULT_SHORTCUTS: Record<ActionId, string> = {
   // inspector. The same chords as the PDF pair: the two never share a screen.
   imageLayers: "F4",
   imageProperties: "Shift+F4",
+  // Close gaps (0.9.6), video editor only. G is bound on no screen.
+  closeGaps: "G",
+  // The video editor's two side panels (0.9.6): the media bin and the
+  // inspector, on the image and PDF editors' chords (no screen shares two).
+  editorMedia: "F4",
+  editorProperties: "Shift+F4",
+  // The PDF editor's Cut out tool (0.9.6).
+  pdfCutOut: "C",
 };
 
 /** Which screens an action lives on. A chord conflicts only with an action that shares a
@@ -851,6 +936,10 @@ export const ACTION_MODES: Readonly<Record<ActionId, readonly ShortcutMode[]>> =
   pdfProperties: ["pdf"],
   imageLayers: ["image"],
   imageProperties: ["image"],
+  closeGaps: ["editor"],
+  editorMedia: ["editor"],
+  editorProperties: ["editor"],
+  pdfCutOut: ["pdf"],
 };
 
 /** The stock DARK palette's --bg-app, --accent and --text-1 — so switching to
@@ -882,6 +971,7 @@ export const DEFAULT_SETTINGS: Settings = {
   cacheLimitMB: 2048,
   proxyMedia: true,
   snapCenterGuides: true,
+  spellCheck: true,
   openWith: "viewer",
   monitorVolume: 1,
   timelineHeight: 280,

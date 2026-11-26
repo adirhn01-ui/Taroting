@@ -20,6 +20,7 @@
 
 import type { PdfAnnot, PdfTextRun, PdfTextStyle } from "../../../core/types";
 import { normalizeHexColor } from "../../../core/session";
+import { applySpellCheck } from "../../../core/spell-check";
 import {
   applyRunStyle,
   clearRunFields,
@@ -478,7 +479,7 @@ export function openTextEditor(
   div.setAttribute("aria-multiline", "true");
   div.setAttribute("aria-label", "Text box");
   div.setAttribute("dir", "auto");
-  div.spellcheck = false;
+  applySpellCheck(div);
   // Style runs (0.9.4). Everything they need engages only when the box has
   // runs or a range style is applied in this session ("rich"); a box without
   // them edits exactly as before (R1): plain text, the browser's own undo,

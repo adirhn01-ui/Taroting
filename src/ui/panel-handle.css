@@ -1,0 +1,66 @@
+/* The panel handles (0.9.6): a zero-width slot beside each side panel, with
+   one slim button in it on the stage side. The slot takes no width, so the
+   layout is exactly as without it; it follows the panel's edge as a flex item
+   and falls to the window edge when the panel is display:none. Hover and
+   press are CSS only: nothing runs at rest. */
+.panel-edge {
+  position: relative;
+  flex: none;
+  width: 0;
+  z-index: var(--z-panel-handle);
+}
+.panel-handle {
+  position: absolute;
+  /* Mid-height; a slot may name a floor (the video timeline) the handle must
+     stay 12 px above. Never above the slot's top. */
+  top: max(24px, min(50%, calc(100% - var(--panel-edge-floor, 0px) - 36px)));
+  width: 12px;
+  height: 48px;
+  margin: -24px 0 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  appearance: none;
+  cursor: pointer;
+}
+.panel-handle--left {
+  left: 0;
+}
+.panel-handle--right {
+  /* An editor whose stage scrolls along this edge sets the gutter (PDF). */
+  right: var(--panel-handle-gutter, 0px);
+}
+.panel-handle::before {
+  content: "";
+  position: absolute;
+  top: 8px;
+  bottom: 8px;
+  width: 4px;
+  border-radius: var(--radius-full);
+  background: var(--text-3);
+  opacity: 0.5;
+  transition: opacity var(--dur) var(--ease), background-color var(--dur) var(--ease);
+}
+.panel-handle--left::before {
+  left: 4px;
+}
+.panel-handle--right::before {
+  right: 4px;
+}
+.panel-handle--closed::before {
+  opacity: 0.7;
+}
+.panel-handle:hover::before,
+.panel-handle:focus-visible::before {
+  background: var(--text-2);
+  opacity: 1;
+}
+.panel-handle:active::before {
+  background: var(--accent);
+  opacity: 1;
+}
+.panel-handle:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+  border-radius: var(--radius-s);
+}

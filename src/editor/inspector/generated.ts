@@ -9,6 +9,7 @@
 import { updateMedia } from "../../core/project";
 import type { Clip, FontFamily, FontId, Generator, MediaRef } from "../../core/types";
 import { mountFontPicker } from "../../fonts";
+import { applySpellCheck } from "../../core/spell-check";
 import { measureTextWhenReady, styleAvailability, withFont } from "../media/generators";
 import type { InspectorCtx } from "./inspector";
 
@@ -77,6 +78,12 @@ export function buildGeneratedSection(
      *  section replacement it still lands, since it names its media id and
      *  the session outlives the section. */
     closed: () => boolean;
+    /** Holds the panel's rebuilds while this section's colour picker is
+     *  open (it is anchored to a button in here, and every live colour
+     *  changes the media the panel was built from). Gets the open button,
+     *  so the panel can close it (a crop starting) or drop its preview (the
+     *  window closing). Returns the release. */
+    holdRebuild?: (picker: { close(): void; dropPreview(): void }) => () => void;
   },
 ): HTMLElement | null {
   const gen = target.media.generator;
@@ -196,6 +203,7 @@ function buildText(
   const textarea = el("textarea", "input gen-textarea");
   textarea.rows = 3;
   textarea.value = gen.text;
+  applySpellCheck(textarea);
 
   // Font: the shared picker, holding the fields a pick stores (a legacy font
   // has no fontId at all).

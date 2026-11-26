@@ -156,15 +156,15 @@ const defaults = (): ReadonlyMap<string, readonly ActionId[]> => {
 /** code -> the character each layout puts on that physical key. */
 const HEBREW: Record<string, string> = {
   KeyS: "ד", KeyM: "צ", KeyN: "מ", KeyL: "ך", KeyF: "כ",
-  KeyZ: "ז", KeyC: "ב", KeyV: "ה", KeyE: "ק", KeyW: "'",
+  KeyZ: "ז", KeyC: "ב", KeyV: "ה", KeyE: "ק", KeyW: "'", KeyG: "ע",
 };
 const RUSSIAN: Record<string, string> = {
   KeyS: "ы", KeyM: "ь", KeyN: "т", KeyL: "д", KeyF: "а",
-  KeyZ: "я", KeyC: "с", KeyV: "м", KeyE: "у", KeyW: "ц",
+  KeyZ: "я", KeyC: "с", KeyV: "м", KeyE: "у", KeyW: "ц", KeyG: "п",
 };
 const QWERTY: Record<string, string> = {
   KeyS: "s", KeyM: "m", KeyN: "n", KeyL: "l", KeyF: "f",
-  KeyZ: "z", KeyC: "c", KeyV: "v", KeyE: "e", KeyW: "w",
+  KeyZ: "z", KeyC: "c", KeyV: "v", KeyE: "e", KeyW: "w", KeyG: "g",
 };
 
 /** Every letter/Ctrl chord in DEFAULT_SHORTCUTS, as (code, modifiers, action). */
@@ -180,6 +180,7 @@ const LETTER_CHORDS: [string, Partial<Record<"ctrl" | "shift", boolean>>, Action
   ["KeyV", { ctrl: true }, "paste"],
   ["KeyS", { ctrl: true }, "save"],
   ["KeyE", { ctrl: true }, "export"],
+  ["KeyG", {}, "closeGaps"],
 ];
 
 describe("physicalChordOf", () => {

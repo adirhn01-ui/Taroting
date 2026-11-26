@@ -33,6 +33,9 @@ export type { ExportDeps } from "./deps";
 export interface PdfExportOptions extends PdfExportPreset {
   /** export only these OUTPUT pages, 1-based inclusive (extract / split) */
   range?: [number, number];
+  /** export only these OUTPUT pages (1-based), always in document order,
+   *  repeats dropped; wins over `range` */
+  pages?: readonly number[];
   /** by PdfSource.id, for a source that needs one (none in v1: projects with
    *  a password-protected source are refused when it is added) */
   passwords?: Record<string, string>;

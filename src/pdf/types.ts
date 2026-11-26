@@ -198,6 +198,10 @@ export interface PdfThumbRailOptions {
   onContextMenu?(slots: number[], at: { clientX: number; clientY: number }): void;
   /** editor only: multi-select (Ctrl/Shift click) — the selected slots */
   selection?: Store<number[]>;
+  /** (0.9.6) a chooser: a plain click, Enter or Space adds or removes the
+   *  page, Shift+click / Shift+arrow add every page in between; needs
+   *  `selection`. Never set by the editor's rail or the viewer. */
+  toggle?: boolean;
 }
 
 /* ------------------------------ editor ------------------------------ */
@@ -213,12 +217,13 @@ export type PdfToolId =
   | "text"
   | "whiteout"
   | "image"
-  | "signature";
+  | "signature"
+  | "cutout";
 
 export interface PdfToolState {
   tool: PdfToolId;
   colors: { highlight: string; pen: string; pencil: string; marker: string; shape: string; text: string };
-  /** CSS px at the current zoom for ink/eraser/shape; points for text */
+  /** points for every tool (0.9.6; ink/eraser/shape were CSS px before) */
   sizes: { pen: number; pencil: number; marker: number; eraser: number; shape: number; text: number };
   shape: import("../core/types").ShapeKind;
   font: import("../core/types").FontFamily;
@@ -226,6 +231,21 @@ export interface PdfToolState {
   /** a new text box's fill / 1 pt border, #rrggbb; null = none */
   textBg: string | null;
   textBorder: string | null;
+  /** the Brush preset the Brush button picks (never remembered) */
+  brush: import("../core/types").InkKind;
+  /** the next mark's opacity 0..1, per Brush preset and for Shapes / Text */
+  opacity: { pen: number; pencil: number; marker: number; shape: number; text: number };
+  pressure: {
+    pen: import("../core/types").PressureMode;
+    pencil: import("../core/types").PressureMode;
+    marker: import("../core/types").PressureMode;
+  };
+  smoothing: import("../core/types").SmoothingLevel;
+  eraserMode: import("../core/types").InkEraseMode;
+  /** the next shape's fill #rrggbb; null = none */
+  shapeFill: string | null;
+  shapeDashed: boolean;
+  shapeRounded: boolean;
   /** null = hidden; page space of the page it lies on */
   ruler: { key: string; cx: number; cy: number; angle: number } | null;
 }
@@ -308,6 +328,12 @@ export interface PdfEditorCtx {
    *  call `navigate` itself: main.ts go() does not read `leaveGuard`.
    *  Always set by the shell; optional only so test contexts may omit it. */
   leave?(to: import("../core/nav").Route): void;
+  /** (0.9.6) Open a source PDF the project gains after mount (a cut-out
+   *  pasted from another project) and register it in `docs` under
+   *  `src.id`; null when it can't be used as recorded (missing, changed,
+   *  protected, unreadable, fewer than `need` pages, or the editor closed).
+   *  Always set by the shell; optional only so test contexts may omit it. */
+  openSource?(src: import("../core/types").PdfSource, need?: number): Promise<PdfDoc | null>;
 }
 
 /** Where the shell lets each part put its UI (all inside the editor root). */

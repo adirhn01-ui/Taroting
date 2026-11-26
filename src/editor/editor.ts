@@ -2023,7 +2023,7 @@ function buildEditor(
   // text swaps them in by itself), then one notice naming any that are not on
   // this PC. Not awaited, and nothing at all runs for a project whose text
   // uses only the six legacy fonts.
-  if (session.project.media.some((m) => m.generator?.type === "text" && m.generator.fontId !== undefined)) {
+  if (session.project.media.some((m) => m.generator?.type === "text" && (m.generator.fontId !== undefined || m.generator.runs !== undefined))) {
     void prepareProjectFonts(session.project.media, disposed);
   }
 

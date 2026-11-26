@@ -36,6 +36,8 @@ const SHARED_WITH_PDF: ReadonlySet<string> = new Set([
   "src/image/ink/shapes.ts",
   "src/image/ink/grain.ts",
   "src/image/ink/eraser.ts",
+  "src/image/ink/sizes.ts",
+  "src/image/ink/brush.ts",
 ]);
 /** Every VALUE import specifier in `src` (type-only imports are erased). */
 function valueImports(src: string): string[] {

@@ -62,6 +62,8 @@ import {
 } from "../core/pdf-sanitize";
 import { decodePoints, encodePoints } from "../image/strokes";
 import { PICTURE_PAGE_SIZINGS, picturePageLayout, type PicturePageSizing } from "../core/picture-page";
+import { cleanShapeLook } from "../core/shape-look";
+import { hasOpacity } from "./opacity";
 
 /** A fresh id for a page, source or mark — the same helper core/project uses. */
 export const newId = (): string => uid();
@@ -168,23 +170,37 @@ export function isPagePicture(a: PdfAnnot): a is Extract<PdfAnnot, { t: "image" 
   return a.t === "image" && a.bg === true;
 }
 
-/** A page's marks in DRAWING order: its page pictures first (under
- *  everything, whatever their place in the list), then the rest in list
- *  order. The list itself when it has no page picture, or only page pictures
- *  already at the bottom (no allocation on the common path). */
+/** Is a mark part of the page itself — a page picture or a cut fill — and so
+ *  never hit, picked or erased by a tool? */
+export function isPageLayer(a: PdfAnnot): boolean {
+  return isPagePicture(a) || a.t === "cutfill";
+}
+
+/** Drawing tier: page pictures 0, cut fills 1, cut-outs 2, every other mark 3. */
+function drawTier(a: PdfAnnot): number {
+  return isPagePicture(a) ? 0 : a.t === "cutfill" ? 1 : a.t === "cutout" ? 2 : 3;
+}
+
+/** A page's marks in DRAWING order: page pictures, then cut fills, then
+ *  cut-outs (all under every other mark, whatever their place in the list),
+ *  then the rest in list order. A stable sort by tier; the list itself when
+ *  it is already in tier order (no allocation on the common path). */
 export function drawOrder(list: readonly PdfAnnot[]): readonly PdfAnnot[] {
-  let seenOther = false;
-  let misplaced = false;
+  let prev = 0;
+  let sorted = true;
   for (const a of list) {
-    if (isPagePicture(a)) {
-      if (seenOther) {
-        misplaced = true;
-        break;
-      }
-    } else seenOther = true;
+    const t = drawTier(a);
+    if (t < prev) {
+      sorted = false;
+      break;
+    }
+    prev = t;
   }
-  if (!misplaced) return list;
-  return [...list.filter(isPagePicture), ...list.filter((a) => !isPagePicture(a))];
+  if (sorted) return list;
+  return list
+    .map((a, i) => ({ a, i, t: drawTier(a) }))
+    .sort((x, y) => x.t - y.t || x.i - y.i)
+    .map((e) => e.a);
 }
 
 /** The typed-in values of one source's form fields (own entry or undefined). */
@@ -257,6 +273,88 @@ export function updateAnnot(
     changed = true;
   }
   if (!changed) return p;
+  const out = list.slice();
+  out[i] = next as unknown as PdfAnnot;
+  return withPdf(p, { ...pdf, annots: setKey(pdf.annots, pageId, out) });
+}
+
+/** One mark's opacity (clamped into [0, 1]). Ink and highlights keep `o`
+ *  always; text boxes, shapes, pictures and signatures keep it only below 1,
+ *  so a mark set back to 100% is exactly the mark it was (updateAnnot cannot
+ *  do this: it never adds a field a mark lacks). Refused (returns `p`): not a
+ *  finite number, unknown page / mark, a kind without opacity (whiteout, a
+ *  page picture), or nothing changes. */
+export function setMarkOpacity(p: ProjectFile, pageId: string, id: string, o: number): ProjectFile {
+  if (typeof o !== "number" || !Number.isFinite(o)) return p;
+  const pdf = pdfOf(p);
+  if (!pdf) return p;
+  const list = pageAnnots(p, pageId);
+  const i = list.findIndex((a) => a.id === id);
+  if (i < 0) return p;
+  const cur = list[i]!;
+  if (!hasOpacity(cur)) return p;
+  const v = Math.min(Math.max(o, 0), 1);
+  let next: PdfAnnot;
+  if (cur.t === "ink" || cur.t === "highlight") {
+    if (cur.o === v) return p;
+    next = { ...cur, o: v };
+  } else {
+    const was = (cur as { o?: number }).o;
+    if (v >= 1) {
+      if (was === undefined) return p;
+      const rest = { ...cur } as Record<string, unknown>;
+      delete rest.o;
+      next = rest as unknown as PdfAnnot;
+    } else {
+      if (was === v) return p;
+      next = { ...cur, o: v } as PdfAnnot;
+    }
+  }
+  const out = list.slice();
+  out[i] = next;
+  return withPdf(p, { ...pdf, annots: setKey(pdf.annots, pageId, out) });
+}
+
+/** A shape mark's fill / dash / rounded corners. `f: null`, `d: false`,
+ *  `r: null` take the field off; values are cleaned with cleanShapeLook, and
+ *  one it refuses (a fill on a line, a radius on an ellipse, a bad colour)
+ *  refuses the whole patch. Returns `p` for a non-shape, an unknown page or
+ *  mark, or no change. Opacity is setMarkOpacity's. */
+export function setShapeLook(
+  p: ProjectFile,
+  pageId: string,
+  id: string,
+  patch: { f?: string | null; d?: boolean; r?: number | null },
+): ProjectFile {
+  const pdf = pdfOf(p);
+  if (!pdf) return p;
+  const list = pageAnnots(p, pageId);
+  const i = list.findIndex((a) => a.id === id);
+  if (i < 0) return p;
+  const cur = list[i]!;
+  if (cur.t !== "line" && cur.t !== "arrow" && cur.t !== "rect" && cur.t !== "ellipse") return p;
+  const raw: Record<string, unknown> = { ...cur };
+  if (patch.f !== undefined) {
+    if (patch.f === null) delete raw.f;
+    else raw.f = patch.f;
+  }
+  if (patch.d !== undefined) {
+    if (patch.d) raw.d = true;
+    else delete raw.d;
+  }
+  if (patch.r !== undefined) {
+    if (patch.r === null) delete raw.r;
+    else raw.r = patch.r;
+  }
+  const look = cleanShapeLook(raw, cur.t);
+  if (typeof patch.f === "string" && look.f === undefined) return p;
+  if (typeof patch.r === "number" && look.r === undefined) return p;
+  const was = cur as unknown as Record<string, unknown>;
+  const keys = ["o", "f", "d", "r"] as const;
+  if (keys.every((k) => was[k] === (look as Record<string, unknown>)[k])) return p;
+  const next: Record<string, unknown> = { ...cur };
+  for (const k of keys) delete next[k];
+  Object.assign(next, look);
   const out = list.slice();
   out[i] = next as unknown as PdfAnnot;
   return withPdf(p, { ...pdf, annots: setKey(pdf.annots, pageId, out) });

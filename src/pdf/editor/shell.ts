@@ -39,6 +39,16 @@ import { missingFontNotice } from "../../core/font-id";
 import { runFontRequests } from "../../core/pdf-runs";
 import type { ActionId, FontRequest, MediaRef, PdfFormValue, PdfPage, PdfToolStyle, ProjectFile } from "../../core/types";
 import { imgIcon } from "../../image/icons";
+import { clampInkSize } from "../../image/ink/sizes";
+import {
+  DEFAULT_INK_OPACITY,
+  DEFAULT_PRESSURE,
+  DEFAULT_SMOOTHING,
+  clampBrushOpacity,
+  isPressureMode,
+  isSmoothingLevel,
+  pressureFor,
+} from "../../image/ink/brush";
 import { icon } from "../../ui/icons";
 import { closeMenu, showMenu } from "../../ui/menu";
 import { createTempExits, createTempLeaveGate } from "../../ui/temp-project";
@@ -54,7 +64,7 @@ import { inspectorPart } from "./inspector";
 import { RELINK_BUTTON, mountMissingPictureButtons, recheckPictures, whenNoModal } from "./missing-pictures";
 import type { MissingPictureButtons } from "./missing-pictures";
 import { PageSelection, mountPagePanel } from "./pages";
-import { clampFont, clampSize } from "./marks/geom";
+import { clampFont } from "./marks/geom";
 import { blankCover, writeCover, type CoverPicture } from "./save";
 import { openSources, openSourcesDialog } from "./sources";
 import type { SourceIssue } from "./sources";
@@ -97,11 +107,16 @@ export function wheelFactor(deltaY: number, deltaMode: number): number {
   return Math.exp(-Math.max(-300, Math.min(300, px)) * 0.002);
 }
 
+/** A remembered opacity: finite → clamped into [0, 1]; anything else opaque. */
+const clamp01 = (v: unknown): number => (typeof v === "number" && Number.isFinite(v) ? Math.min(Math.max(v, 0), 1) : 1);
+
 /** The tool state a mount starts with. Colours and sizes match the image
  *  editor's defaults where the tool exists there; `style` (Settings →
  *  pdfToolStyle, already sanitized) brings back what the user last picked —
- *  each tool's colour and size, the shape, the text font and the text box's
- *  fill and border. The tool itself and the ruler always start fresh. */
+ *  each tool's colour, size (points) and opacity, the Brush's pressure and
+ *  smoothing, the eraser's mode, the shape and its fill, dash and corners,
+ *  the text font and the text box's fill and border. The tool, the Brush
+ *  preset in hand and the ruler always start fresh. */
 export function defaultToolState(style: PdfToolStyle = {}): PdfToolState {
   const colors = { highlight: "#ffd400", pen: "#000000", pencil: "#3a3a3a", marker: "#ffd400", shape: "#e5484d", text: "#000000" };
   const sizes = { pen: 4, pencil: 2, marker: 18, eraser: 16, shape: 4, text: 14 };
@@ -111,11 +126,12 @@ export function defaultToolState(style: PdfToolStyle = {}): PdfToolState {
   }
   for (const k of Object.keys(sizes) as (keyof typeof sizes)[]) {
     const v = style.sizes?.[k];
-    if (typeof v === "number" && Number.isFinite(v)) sizes[k] = k === "text" ? clampFont(v) : clampSize(v);
+    if (typeof v === "number" && Number.isFinite(v)) sizes[k] = k === "text" ? clampFont(v) : clampInkSize(v);
   }
   const hex = (v: string | null | undefined): string | null => (v ? normalizeHexColor(v, "") || null : null);
   return {
     tool: "select",
+    brush: "pen", // never remembered: picking a preset is a tool switch
     colors,
     sizes,
     shape: style.shape ?? "arrow",
@@ -124,6 +140,23 @@ export function defaultToolState(style: PdfToolStyle = {}): PdfToolState {
     ...(style.fontId !== undefined ? { fontId: style.fontId } : {}),
     textBg: hex(style.textBg),
     textBorder: hex(style.textBorder),
+    opacity: {
+      pen: style.opacity?.pen !== undefined ? clampBrushOpacity(style.opacity.pen) : DEFAULT_INK_OPACITY.pen,
+      pencil: style.opacity?.pencil !== undefined ? clampBrushOpacity(style.opacity.pencil) : DEFAULT_INK_OPACITY.pencil,
+      marker: style.opacity?.marker !== undefined ? clampBrushOpacity(style.opacity.marker) : DEFAULT_INK_OPACITY.marker,
+      shape: clamp01(style.opacity?.shape),
+      text: clamp01(style.opacity?.text),
+    },
+    pressure: {
+      pen: pressureFor("pen", isPressureMode(style.pressure?.pen) ? style.pressure.pen : DEFAULT_PRESSURE.pen),
+      pencil: pressureFor("pencil", isPressureMode(style.pressure?.pencil) ? style.pressure.pencil : DEFAULT_PRESSURE.pencil),
+      marker: pressureFor("marker", isPressureMode(style.pressure?.marker) ? style.pressure.marker : DEFAULT_PRESSURE.marker),
+    },
+    smoothing: isSmoothingLevel(style.smoothing) ? style.smoothing : DEFAULT_SMOOTHING,
+    eraserMode: style.eraserMode === "pixel" ? "pixel" : "stroke",
+    shapeFill: hex(style.shapeFill),
+    shapeDashed: style.shapeDashed === true,
+    shapeRounded: style.shapeRounded === true,
     ruler: null,
   };
 }

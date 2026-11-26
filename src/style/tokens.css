@@ -87,6 +87,7 @@
    *   timeline scrollbar ........ 6     (inside .timeline-host, see below)
    *   stage overlay ............. 200   (manip. chrome: above media, below UI)
    *   stage status scrim ........ 250   ("Preparing preview" card)
+   *   panel handles ............. 260   (side-panel show/hide handles)
    *   editor float chrome ....... 300   (drop-overlay guide)
    *   drag ghost ................ 400   (cursor-following drag preview)
    *   theater mode .............. 500   (fullscreen preview over editor chrome)
@@ -120,6 +121,10 @@
    * theater container's own context. DOM order cannot do this job: positive
    * z-index siblings beat document order whatever the append sequence. */
   --z-stage-status: 250;
+  /* The side-panel handles: over the stage (its overlay and status scrim
+   * share the editor's context with them), under every float, ghost,
+   * theater and dialog. */
+  --z-panel-handle: 260;
   --z-editor-chrome: 300;
   --z-drag-ghost: 400;
   --z-theater: 500;

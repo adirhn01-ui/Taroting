@@ -122,6 +122,7 @@ const TOOL_LABEL: Record<PdfToolId, string> = {
   whiteout: "Whiteout",
   image: "Image",
   signature: "Signature",
+  cutout: "Cut out",
 };
 
 const KIND_LABEL: Record<PdfAnnot["t"], string> = {
@@ -135,6 +136,8 @@ const KIND_LABEL: Record<PdfAnnot["t"], string> = {
   whiteout: "Whiteout",
   image: "Image",
   signature: "Signature",
+  cutout: "Cut-out",
+  cutfill: "Fill behind",
 };
 
 const hasColor = (a: PdfAnnot): boolean => a.t !== "image";

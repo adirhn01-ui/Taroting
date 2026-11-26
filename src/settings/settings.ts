@@ -53,6 +53,7 @@ export const ACTION_LABELS: Record<ActionId, string> = {
   split: "Split clip",
   delete: "Delete",
   rippleDelete: "Ripple delete",
+  closeGaps: "Close gaps",
   undo: "Undo",
   redo: "Redo",
   save: "Save",
@@ -71,9 +72,9 @@ export const ACTION_LABELS: Record<ActionId, string> = {
   seekBack: "Back 5s (viewer)",
   seekFwd: "Forward 5s (viewer)",
   imgSelect: "Select / move (image, PDF)",
-  imgPen: "Pen (image, PDF)",
-  imgPencil: "Pencil (image, PDF)",
-  imgMarker: "Marker (image, PDF)",
+  imgPen: "Brush: Pen (image, PDF)",
+  imgPencil: "Brush: Pencil (image, PDF)",
+  imgMarker: "Brush: Marker (image, PDF)",
   imgEraser: "Eraser (image, PDF)",
   imgShape: "Shapes (image, PDF)",
   imgText: "Text (image)",
@@ -85,9 +86,10 @@ export const ACTION_LABELS: Record<ActionId, string> = {
   imgZoomFit: "Fit to window (image, PDF, viewer)",
   imgZoom100: "Actual size (image, PDF, viewer)",
   imgPanHold: "Hold to pan (image, PDF)",
-  pdfHighlight: "Highlight (PDF)",
+  pdfHighlight: "Highlight text (PDF)",
   pdfText: "Text box (PDF)",
   pdfWhiteout: "Whiteout (PDF)",
+  pdfCutOut: "Cut out (PDF)",
   pdfFillForms: "Fill forms on/off (PDF)",
   find: "Find in PDF",
   duplicate: "Duplicate (PDF)",
@@ -95,6 +97,8 @@ export const ACTION_LABELS: Record<ActionId, string> = {
   pdfProperties: "Show or hide properties (PDF)",
   imageLayers: "Show or hide layers (image)",
   imageProperties: "Show or hide properties (image)",
+  editorMedia: "Show or hide media (video)",
+  editorProperties: "Show or hide properties (video)",
 };
 
 /** The screens that have a ShortcutManager. The conflict warning names a mode,
@@ -124,6 +128,7 @@ export const ACTION_ORDER: ActionId[] = [
   "split",
   "delete",
   "rippleDelete",
+  "closeGaps",
   "undo",
   "redo",
   "redoAlt",
@@ -157,6 +162,7 @@ export const ACTION_ORDER: ActionId[] = [
   "pdfHighlight",
   "pdfText",
   "pdfWhiteout",
+  "pdfCutOut",
   "pdfFillForms",
   "find",
   "duplicate",
@@ -164,6 +170,8 @@ export const ACTION_ORDER: ActionId[] = [
   "pdfProperties",
   "imageLayers",
   "imageProperties",
+  "editorMedia",
+  "editorProperties",
 ];
 
 /** The three user-settable colours of the custom theme, in the order they are
@@ -731,6 +739,20 @@ export function mountSettings(root: HTMLElement): { dispose(): void } {
       </section>`;
   }
 
+  // Its own card: how typed text behaves is neither appearance nor speed.
+  function typingSection(s: Settings): string {
+    return `
+      <section class="card settings__card">
+        <div class="settings__section-head">Typing</div>
+        ${switchRow(
+          "settings-spellcheck",
+          "Check spelling",
+          s.spellCheck,
+          "Underline misspelled words in text boxes. Right-click a word for suggestions.",
+        )}
+      </section>`;
+  }
+
   function performanceSection(s: Settings): string {
     return `
       <section class="card settings__card">
@@ -918,6 +940,7 @@ export function mountSettings(root: HTMLElement): { dispose(): void } {
       exportSection(s),
       openingSection(s),
       fonts.html(),
+      typingSection(s),
       performanceSection(s),
       cacheSection(s),
       shortcutsSection(s),
@@ -993,6 +1016,11 @@ export function mountSettings(root: HTMLElement): { dispose(): void } {
       .querySelector<HTMLInputElement>("#settings-snap-center")
       ?.addEventListener("change", (e) => {
         persist({ snapCenterGuides: (e.target as HTMLInputElement).checked });
+      });
+    inner
+      .querySelector<HTMLInputElement>("#settings-spellcheck")
+      ?.addEventListener("change", (e) => {
+        persist({ spellCheck: (e.target as HTMLInputElement).checked });
       });
 
     // Cache limit
