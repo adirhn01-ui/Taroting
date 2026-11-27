@@ -372,6 +372,15 @@ html[data-rescue-chrome] #ed-settings:focus-visible {
   min-height: 0;
 }
 
+/* The two side panels' collapsed state (0.9.6), as in the image and PDF
+   editors: per app session, the panel stays mounted and synced. Two classes,
+   so it beats `.inspector` (display:flex), whose stylesheet's load order
+   relative to this one is not fixed. */
+.editor .ed-media--collapsed,
+.editor .ed-inspector--collapsed {
+  display: none;
+}
+
 .media-panel__header {
   padding: var(--sp-3) var(--sp-4);
   font-size: var(--fs-12);

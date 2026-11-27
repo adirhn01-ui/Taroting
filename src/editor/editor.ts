@@ -36,7 +36,7 @@ import {
 import { registerCloseTask } from "../core/app-close";
 import { closeGaps as applyCloseGaps } from "../core/close-gaps";
 import { ProjectSession, currentSession, settingsStore, updateSettings } from "../core/session";
-import { ShortcutManager } from "../core/shortcuts";
+import { ShortcutManager, normalizeChord } from "../core/shortcuts";
 import { Store } from "../core/store";
 import { clipEnd, frameOf, locate } from "../core/time";
 import { MEDIA_FILE_EXTENSIONS, TIMELINE_HEIGHT_MAX } from "../core/types";
@@ -54,6 +54,7 @@ import type {
 } from "../core/types";
 import { icon } from "../ui/icons";
 import { closeMenu, showMenu } from "../ui/menu";
+import { bindPanelHandle, paintPanelHandle, panelEdgeHtml } from "../ui/panel-handle";
 import type { MenuItem } from "../ui/menu";
 import { toast } from "../ui/toast";
 import { openExportDialog } from "./export/export-dialog";
@@ -84,6 +85,12 @@ import { TimelineController } from "./timeline/timeline";
  *  editor (a separate chunk) shares the one rule; re-exported for the callers
  *  and tests that know it from here. */
 export { exitDest };
+
+/** Whether the media bin is open: per app session, not saved (the image and
+ *  PDF editors' rule). A fresh start shows both panels. */
+let mediaOpen = true;
+/** Whether the inspector is open: per app session, not saved. */
+let inspectorOpen = true;
 
 /**
  * Why a file of `kind` can't replace the media of a clip on a `lane` layer, or
@@ -442,7 +449,7 @@ function buildEditor(
         <button class="btn btn--primary" id="ed-export" title="Export (Ctrl+E)">${icon("export")}Export</button>
       </div>
       <div class="editor__body">
-        <aside class="media-panel">
+        <aside class="media-panel" id="ed-media">
           <div class="media-panel__header no-select">Media</div>
           <div class="media-panel__add no-select">
             <button class="btn btn--sm" id="ed-add-text" title="Add a text element"><span class="gen-glyph">T</span>Text</button>
@@ -450,6 +457,7 @@ function buildEditor(
           </div>
           <div class="media-list" id="media-list"></div>
         </aside>
+        ${panelEdgeHtml({ side: "left", id: "ed-media-toggle", controls: "ed-media" })}
         <div class="editor__main">
           <div class="editor__preview" id="ed-stage"></div>
           <div class="timeline-panel">
@@ -486,6 +494,7 @@ function buildEditor(
             <div class="timeline-host" id="ed-timeline"></div>
           </div>
         </div>
+        ${panelEdgeHtml({ side: "right", id: "ed-insp-toggle", controls: "ed-inspector" })}
         <aside class="inspector-panel" id="ed-inspector"></aside>
       </div>
       <div class="drop-overlay" id="ed-drop">
@@ -1111,7 +1120,18 @@ function buildEditor(
   $("#ed-stage").style.minHeight = `${PREVIEW_MIN_H}px`;
   // Sanitised on read already; clamped again here because this is the value that
   // reaches a style write, and "NaNpx" would silently leave the stylesheet's.
-  tlPanel.style.height = `${clampPanelHeight(settingsStore.get().timelineHeight, TIMELINE_HEIGHT_MAX)}px`;
+  // The side panels' handles keep clear of the timeline: their slots carry its
+  // height as the floor the handle stays above (ui/panel-handle.css). Two
+  // plain lookups, and the property is set on the two slots only, so a write
+  // restyles two buttons, never the editor tree.
+  const edgeSlots = [$(".panel-edge--left"), $(".panel-edge--right")];
+  /** The timeline panel's height, and the panel handles' floor with it. */
+  const setTlHeight = (css: string): void => {
+    tlPanel.style.height = css;
+    // "" restores the stylesheet's height (editor.css), so the floor follows it
+    for (const s of edgeSlots) s.style.setProperty("--panel-edge-floor", css || "280px");
+  };
+  setTlHeight(`${clampPanelHeight(settingsStore.get().timelineHeight, TIMELINE_HEIGHT_MAX)}px`);
 
   // One pointerdown listener is the entire cost of this feature to someone who
   // never touches the divider: no observers, no timers, nothing scheduled. Every
@@ -1145,7 +1165,7 @@ function buildEditor(
       raf = 0;
       if (next === null || next === applied) return;
       applied = next;
-      tlPanel.style.height = `${next}px`;
+      setTlHeight(`${next}px`);
     };
     const onMove = (ev: PointerEvent): void => {
       const h = clampPanelHeight(panelBottom - ev.clientY, maxH);
@@ -1164,11 +1184,11 @@ function buildEditor(
       window.removeEventListener("keydown", onKey, true);
       if (tlHandle.hasPointerCapture(pointerId)) tlHandle.releasePointerCapture(pointerId);
       if (!keep || next === null) {
-        tlPanel.style.height = beforeH;
+        setTlHeight(beforeH);
         return;
       }
       // The last move may have been coalesced into the frame just cancelled.
-      if (next !== applied) tlPanel.style.height = `${next}px`;
+      if (next !== applied) setTlHeight(`${next}px`);
       if (next === settingsStore.get().timelineHeight) return;
       // ONE write, on release: a write per move would be dozens of disk writes a
       // second. And SAY SO if it fails — the panel is already at the new height,
@@ -1207,6 +1227,58 @@ function buildEditor(
     window.addEventListener("keydown", onKey, true);
     tlResizeCleanup = () => end(false);
   });
+
+  /* ---------------- the two side panels ---------------- */
+
+  // The media bin and the inspector hide and show from a slim handle on each
+  // panel's inner edge (ui/panel-handle) or F4 / Shift+F4, as in the image and
+  // PDF editors, decision for decision. Remembered per app session (mediaOpen,
+  // inspectorOpen). A hidden panel stays mounted and synced, so showing it
+  // again is instant and nothing it holds is lost; neither ever opens by
+  // itself (an import into a hidden bin leaves it hidden). The stage and the
+  // timeline refit from their own ResizeObservers, so a toggle needs no refit
+  // here. At rest: two listeners per handle, nothing else.
+  const mediaHost = $("#ed-media");
+  const inspectorHost = $("#ed-inspector");
+  const mediaBtn = $<HTMLButtonElement>("#ed-media-toggle");
+  const inspBtn = $<HTMLButtonElement>("#ed-insp-toggle");
+  // Read at paint time, so a rebinding shows in the tooltip on the next paint.
+  const chordOf = (a: ActionId): string => normalizeChord(settingsStore.get().shortcuts[a] ?? "");
+  // Focus inside a panel that is going away moves to its handle, so the
+  // keyboard is not stranded on a display:none element.
+  const focusOutOf = (panel: HTMLElement, btn: HTMLButtonElement): void => {
+    const active = document.activeElement;
+    if (active instanceof Element && panel.contains(active)) btn.focus();
+  };
+  const paintMedia = (): void => {
+    mediaHost.classList.toggle("ed-media--collapsed", !mediaOpen);
+    paintPanelHandle(mediaBtn, mediaOpen, "media", chordOf("editorMedia"));
+  };
+  const toggleMedia = (): void => {
+    if (disposed()) return;
+    mediaOpen = !mediaOpen;
+    if (!mediaOpen) focusOutOf(mediaHost, mediaBtn);
+    paintMedia();
+  };
+  const paintInspector = (): void => {
+    inspectorHost.classList.toggle("ed-inspector--collapsed", !inspectorOpen);
+    paintPanelHandle(inspBtn, inspectorOpen, "properties", chordOf("editorProperties"));
+  };
+  const toggleInspector = (): void => {
+    if (disposed()) return;
+    inspectorOpen = !inspectorOpen;
+    if (!inspectorOpen) {
+      focusOutOf(inspectorHost, inspBtn);
+      // its popovers (the font list, a colour picker) put themselves away on
+      // a scroll from outside them, as in the image and PDF editors
+      inspectorHost.dispatchEvent(new Event("scroll"));
+    }
+    paintInspector();
+  };
+  bindPanelHandle(mediaBtn, toggleMedia);
+  bindPanelHandle(inspBtn, toggleInspector);
+  paintMedia();
+  paintInspector();
 
   /* ---------------- media panel (readiness list) ---------------- */
 
@@ -2050,6 +2122,8 @@ function buildEditor(
   bind("export", openExport);
   bind("goHome", () => goHome());
   bind("fullscreen", () => theater.toggle());
+  bind("editorMedia", toggleMedia);
+  bind("editorProperties", toggleInspector);
   shortcuts.attach();
   teardown.add(() => shortcuts.detach());
 

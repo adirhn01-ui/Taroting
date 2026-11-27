@@ -331,14 +331,17 @@ import {
   removeClip,
   updateClip,
 } from "../core/project";
-import { currentSession, type ProjectSession } from "../core/session";
+import { currentSession, settingsStore, type ProjectSession } from "../core/session";
+import { panelEdgeHtml } from "../ui/panel-handle";
 import { mountEditor } from "./editor";
 
 /* ---------------- a fake DOM, just enough for the shell ---------------- */
 
 interface Ev {
   key?: string;
+  detail?: number;
   stopped: number;
+  defaultPrevented: boolean;
   preventDefault(): void;
   stopPropagation(): void;
 }
@@ -353,7 +356,17 @@ class FakeEl {
   id = "";
   className = "";
   children: unknown[] = [];
-  style: Record<string, string> = {};
+  /** Plain fields, plus the custom properties the shell sets through
+   *  setProperty, stored under their own names. */
+  style: Record<string, unknown> & { setProperty(k: string, v: string): void } = {
+    setProperty(this: Record<string, unknown>, k: string, v: string) {
+      this[k] = v;
+    },
+  };
+  /** What setAttribute wrote, for getAttribute. */
+  attrs = new Map<string, string>();
+  /** How many events of each type were dispatched on this element. */
+  dispatched = new Map<string, number>();
   private html = "";
   private text = "";
   private kids = new Map<string, FakeEl>();
@@ -403,11 +416,14 @@ class FakeEl {
     this.listeners.get(type)?.delete(fn);
   }
   /** Run every listener the shell added for `type`, as the browser would. */
-  fire(type: string, init: { key?: string } = {}): Ev {
+  fire(type: string, init: { key?: string; detail?: number } = {}): Ev {
     const ev: Ev = {
       ...init,
       stopped: 0,
-      preventDefault() {},
+      defaultPrevented: false,
+      preventDefault() {
+        ev.defaultPrevented = true;
+      },
       stopPropagation() {
         ev.stopped++;
       },
@@ -418,14 +434,34 @@ class FakeEl {
   blur(): void {
     this.blurs++;
   }
-  focus(): void {}
+  focuses = 0;
+  focus(): void {
+    this.focuses++;
+  }
   select(): void {}
   after(): void {}
   remove(): void {}
   appendChild<T>(c: T): T {
     return c;
   }
-  setAttribute(): void {}
+  setAttribute(k: string, v: string): void {
+    this.attrs.set(k, String(v));
+  }
+  // the timeline divider's drag; a fake pointer is never captured
+  setPointerCapture(): void {}
+  hasPointerCapture(): boolean {
+    return false;
+  }
+  releasePointerCapture(): void {}
+  getAttribute(k: string): string | null {
+    return this.attrs.get(k) ?? null;
+  }
+  /** The element's own listeners for the event's type, counted per type. */
+  dispatchEvent(e: { type: string }): boolean {
+    this.dispatched.set(e.type, (this.dispatched.get(e.type) ?? 0) + 1);
+    for (const fn of [...(this.listeners.get(e.type) ?? [])]) fn(e);
+    return true;
+  }
   contains(): boolean {
     return false;
   }
@@ -542,6 +578,8 @@ beforeEach(() => {
   m.probe = async (path) => videoInfo(path);
   m.pick = async () => [];
   vi.stubGlobal("HTMLElement", FakeEl);
+  // the side panels' focus check asks `instanceof Element`
+  vi.stubGlobal("Element", FakeEl);
   vi.stubGlobal("document", {
     createElement: () => new FakeEl(),
     querySelector: () => null,
@@ -1260,5 +1298,216 @@ describe("media the load reported missing", () => {
     m.drop!.onDrop(["D:/clips/pier.mov"]);
     await flush();
     expect(m.ensureAllMissing).toEqual([["m-gone-from-disk"], undefined]);
+  });
+});
+
+/**
+ * The media bin and the inspector hide from a slim handle on each panel's
+ * inner edge, or F4 / Shift+F4 (0.9.6, as in the image and PDF editors). The
+ * open/closed state is module state that outlives a mount, so every test here
+ * leaves both panels open again.
+ */
+describe("the video editor's panel handles", () => {
+  const MEDIA = "#ed-media";
+  const INSP = "#ed-inspector";
+  const MEDIA_BTN = "#ed-media-toggle";
+  const INSP_BTN = "#ed-insp-toggle";
+  /** A pointer click, as the browser reports one (detail = click count). */
+  const click = (el: FakeEl): Ev => el.fire("click", { detail: 1 });
+  const collapsed = (root: FakeEl, sel: string, cls: string): boolean => root.querySelector(sel).classList.contains(cls);
+
+  afterEach(async () => {
+    // put the module state back for the next test (and the next file run)
+    const { root } = await mount();
+    for (const sel of [MEDIA_BTN, INSP_BTN]) {
+      const b = root.querySelector(sel);
+      if (b.getAttribute("aria-pressed") === "false") click(b);
+    }
+  });
+
+  it("a fresh start shows both panels, the handles saying how to hide them", async () => {
+    const { root } = await mount();
+    const mb = root.querySelector(MEDIA_BTN);
+    const ib = root.querySelector(INSP_BTN);
+    expect(collapsed(root, MEDIA, "ed-media--collapsed")).toBe(false);
+    expect(collapsed(root, INSP, "ed-inspector--collapsed")).toBe(false);
+    expect([mb.getAttribute("aria-pressed"), mb.getAttribute("aria-label"), mb.title]).toEqual(["true", "Hide media", "Hide media (F4)"]);
+    expect([ib.getAttribute("aria-pressed"), ib.getAttribute("aria-label"), ib.title]).toEqual([
+      "true",
+      "Hide properties",
+      "Hide properties (Shift+F4)",
+    ]);
+    expect(mb.classList.contains("panel-handle--closed")).toBe(false);
+    expect(ib.classList.contains("panel-handle--closed")).toBe(false);
+  });
+
+  it("a click on the left handle hides the bin and a second shows it again", async () => {
+    const { root } = await mount();
+    const mb = root.querySelector(MEDIA_BTN);
+    click(mb);
+    expect(collapsed(root, MEDIA, "ed-media--collapsed")).toBe(true);
+    expect([mb.getAttribute("aria-pressed"), mb.getAttribute("aria-label"), mb.title]).toEqual(["false", "Show media", "Show media (F4)"]);
+    expect(mb.classList.contains("panel-handle--closed")).toBe(true);
+    // the inspector is a separate panel
+    expect(collapsed(root, INSP, "ed-inspector--collapsed")).toBe(false);
+    click(mb);
+    expect(collapsed(root, MEDIA, "ed-media--collapsed")).toBe(false);
+    expect([mb.getAttribute("aria-label"), mb.title]).toEqual(["Hide media", "Hide media (F4)"]);
+    expect(mb.classList.contains("panel-handle--closed")).toBe(false);
+  });
+
+  it("a click on the right handle hides the inspector, putting its popovers away with one scroll", async () => {
+    const { root } = await mount();
+    const host = root.querySelector(INSP);
+    const ib = root.querySelector(INSP_BTN);
+    click(ib);
+    expect(collapsed(root, INSP, "ed-inspector--collapsed")).toBe(true);
+    expect([ib.getAttribute("aria-pressed"), ib.getAttribute("aria-label"), ib.title]).toEqual([
+      "false",
+      "Show properties",
+      "Show properties (Shift+F4)",
+    ]);
+    expect(ib.classList.contains("panel-handle--closed")).toBe(true);
+    expect(host.dispatched.get("scroll")).toBe(1);
+    expect(collapsed(root, MEDIA, "ed-media--collapsed")).toBe(false);
+    click(ib);
+    expect(collapsed(root, INSP, "ed-inspector--collapsed")).toBe(false);
+    // showing it dispatches nothing
+    expect(host.dispatched.get("scroll")).toBe(1);
+  });
+
+  it("F4 and Shift+F4 do what the handles do", async () => {
+    const { root } = await mount();
+    m.keys.get("editorMedia")!();
+    expect(collapsed(root, MEDIA, "ed-media--collapsed")).toBe(true);
+    expect(collapsed(root, INSP, "ed-inspector--collapsed")).toBe(false);
+    expect(root.querySelector(MEDIA_BTN).title).toBe("Show media (F4)");
+    m.keys.get("editorProperties")!();
+    expect(collapsed(root, INSP, "ed-inspector--collapsed")).toBe(true);
+    expect(root.querySelector(INSP_BTN).title).toBe("Show properties (Shift+F4)");
+    m.keys.get("editorMedia")!();
+    m.keys.get("editorProperties")!();
+    expect(collapsed(root, MEDIA, "ed-media--collapsed")).toBe(false);
+    expect(collapsed(root, INSP, "ed-inspector--collapsed")).toBe(false);
+  });
+
+  it("remembers the state for the next editor opened in the same app session", async () => {
+    const first = await mount();
+    click(first.root.querySelector(MEDIA_BTN));
+    await first.handle.dispose();
+    const { root } = await mount();
+    expect(collapsed(root, MEDIA, "ed-media--collapsed")).toBe(true);
+    expect(root.querySelector(MEDIA_BTN).getAttribute("aria-label")).toBe("Show media");
+    expect(root.querySelector(MEDIA_BTN).title).toBe("Show media (F4)");
+    expect(collapsed(root, INSP, "ed-inspector--collapsed")).toBe(false);
+  });
+
+  it("moves focus held inside a closing panel to its handle, and leaves focus elsewhere alone", async () => {
+    const { root } = await mount();
+    const host = root.querySelector(INSP);
+    const ib = root.querySelector(INSP_BTN);
+    const field = new FakeEl();
+    (host as unknown as { contains(x: unknown): boolean }).contains = (x) => x === field;
+    const doc = document as unknown as { activeElement: unknown };
+    try {
+      doc.activeElement = field;
+      click(ib); // hide: focus was in the inspector
+      expect(ib.focuses).toBe(1);
+      click(ib); // show: focus is not touched
+      expect(ib.focuses).toBe(1);
+      // focus outside the bin: hiding the bin does not move it
+      const mb = root.querySelector(MEDIA_BTN);
+      doc.activeElement = new FakeEl();
+      click(mb);
+      expect(mb.focuses).toBe(0);
+    } finally {
+      doc.activeElement = null;
+    }
+  });
+
+  it("a press never takes focus; a pointer click blurs, a keyboard press keeps focus", async () => {
+    const { root } = await mount();
+    const mb = root.querySelector(MEDIA_BTN);
+    expect(mb.fire("mousedown").defaultPrevented).toBe(true);
+    const blurs = mb.blurs;
+    click(mb);
+    expect(mb.blurs).toBe(blurs + 1);
+    mb.fire("click", { detail: 0 }); // Enter or Space
+    expect(mb.blurs).toBe(blurs + 1);
+    expect(collapsed(root, MEDIA, "ed-media--collapsed")).toBe(false);
+  });
+
+  it("does nothing once the editor is closed", async () => {
+    const { root, handle } = await mount();
+    const mb = root.querySelector(MEDIA_BTN);
+    const ib = root.querySelector(INSP_BTN);
+    const keyMedia = m.keys.get("editorMedia")!;
+    const keyInsp = m.keys.get("editorProperties")!;
+    await handle.dispose();
+    click(mb);
+    click(ib);
+    keyMedia();
+    keyInsp();
+    expect(collapsed(root, MEDIA, "ed-media--collapsed")).toBe(false);
+    expect(collapsed(root, INSP, "ed-inspector--collapsed")).toBe(false);
+    expect(mb.getAttribute("aria-label")).toBe("Hide media");
+    expect(root.querySelector(INSP).dispatched.get("scroll")).toBeUndefined();
+  });
+
+  it("gives both slots the timeline's height as the floor the handles keep clear of", async () => {
+    // A stored height that is not the stylesheet's 280 px, so a floor stuck at
+    // the default cannot pass for one that follows the timeline.
+    const saved = settingsStore.get();
+    settingsStore.set({ ...saved, timelineHeight: 347 });
+    try {
+      const { root } = await mount();
+      const h = root.querySelector(".timeline-panel").style.height;
+      expect(h).toBe("347px");
+      expect(root.querySelector(".panel-edge--left").style["--panel-edge-floor"]).toBe(h);
+      expect(root.querySelector(".panel-edge--right").style["--panel-edge-floor"]).toBe(h);
+    } finally {
+      settingsStore.set(saved);
+    }
+  });
+
+  it("the floor follows a divider drag frame by frame and goes back with a cancelled one", async () => {
+    const frames: (() => void)[] = [];
+    vi.stubGlobal("requestAnimationFrame", (fn: () => void) => frames.push(fn));
+    vi.stubGlobal("cancelAnimationFrame", () => {});
+    const { root } = await mount();
+    const panel = root.querySelector(".timeline-panel");
+    const before = panel.style.height;
+    panel.getBoundingClientRect = () => ({ left: 0, top: 500, right: 800, bottom: 900, width: 800, height: 400 });
+    root.querySelector(".editor__main").getBoundingClientRect = () => ({ left: 0, top: 0, right: 800, bottom: 900, width: 800, height: 900 });
+    const divider = root.querySelector("#ed-tl-resize");
+    divider.fire("pointerdown", { button: 0, pointerId: 7 } as never);
+    divider.fire("pointermove", { clientY: 437 } as never); // 900 - 437 = 463 px
+    frames.splice(0).forEach((f) => f());
+    const left = root.querySelector(".panel-edge--left");
+    const right = root.querySelector(".panel-edge--right");
+    expect(panel.style.height).toBe("463px");
+    expect([left.style["--panel-edge-floor"], right.style["--panel-edge-floor"]]).toEqual(["463px", "463px"]);
+    divider.fire("pointercancel");
+    expect(panel.style.height).toBe(before);
+    expect([left.style["--panel-edge-floor"], right.style["--panel-edge-floor"]]).toEqual([before, before]);
+  });
+
+  it("puts each slot between its panel and the main column in the frame", async () => {
+    const { root } = await mount();
+    const html = root.innerHTML;
+    const slotL = panelEdgeHtml({ side: "left", id: "ed-media-toggle", controls: "ed-media" });
+    const slotR = panelEdgeHtml({ side: "right", id: "ed-insp-toggle", controls: "ed-inspector" });
+    const at = (s: string): number => html.indexOf(s);
+    expect(at('id="ed-media"')).toBeGreaterThan(-1);
+    expect(at('id="ed-media"')).toBeLessThan(at(slotL));
+    expect(at(slotL)).toBeLessThan(at('class="editor__main"'));
+    expect(at('class="editor__main"')).toBeLessThan(at(slotR));
+    expect(at(slotR)).toBeLessThan(at('id="ed-inspector"'));
+    expect(html.split(slotL).length).toBe(2);
+    expect(html.split(slotR).length).toBe(2);
+    // nothing was added to the transport row
+    const transport = html.slice(at('class="transport'), at('id="ed-timeline"'));
+    expect(transport).not.toContain("ed-media-toggle");
+    expect(transport).not.toContain("ed-insp-toggle");
   });
 });
