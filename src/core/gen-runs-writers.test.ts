@@ -29,6 +29,8 @@ const ALLOWED: Record<string, readonly string[]> = {
     "stack = stack.map((x) => ({ ...x, runs: clearRunFields(base, x.runs, fields) }));",
     "const g = withRunsKey({ ...cur, text: s.text }, normalizeRuns(s.text, genRunBase(cur), s.runs));",
   ],
+  // The Text tool's size in the tool state's sizes, not a generator.
+  "src/image/toolbar.ts": ["ctx.tools.update((st) => (st.sizes.text === s ? st : { ...st, sizes: { ...st.sizes, text: s } }));"],
   // A font request with the text it must cover, not a generator.
   "src/editor/export/export-dialog.ts": ["const answer = await ipc.fontsMissingGlyphs(present.map((i) => ({ ...i.req, text: i.gen.text })));"],
 };

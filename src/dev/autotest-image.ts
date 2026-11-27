@@ -626,10 +626,16 @@ export async function runImageBlocks(ctx: ImageCtx): Promise<void> {
         const info = await probe(fx(GRID));
         const dev = await mountImage(createPhotoImageProject("Autotest image pen", info), "Autotest image pen", paths);
         const photo = await photoReady(dev);
-        const penBtn = $<HTMLButtonElement>('#imged-tools [data-tool="pen"]');
-        assert(rendered(penBtn), 'the pen button [data-tool="pen"] is not rendered');
-        penBtn!.click();
-        const surface = await until(() => $(".imged-ink"), 1_000, () => `the ink surface after choosing the pen (tool ${dev.tools.get().tool})`);
+        // The Brush button, clicked from Select, picks the preset in hand: the
+        // Pen on a fresh editor.
+        const brushBtn = $<HTMLButtonElement>('#imged-tools [data-tool="brush"]');
+        assert(rendered(brushBtn), 'the Brush button [data-tool="brush"] is not rendered');
+        brushBtn!.click();
+        const surface = await until(
+          () => (dev.tools.get().tool === "pen" ? $(".imged-ink") : null),
+          1_000,
+          () => `the ink surface with the pen in hand after the Brush click (tool ${dev.tools.get().tool})`,
+        );
 
         // A region of the TL quadrant (flat 224,64,32) around the whole stroke.
         const v0 = dev.view.store.get();
@@ -1545,10 +1551,23 @@ export async function runImageBlocks(ctx: ImageCtx): Promise<void> {
           () => "a Solid color item in the Add layer menu",
         );
         item.click();
-        const dlg = await until(() => $(".modal-backdrop .gen-color")?.closest<HTMLElement>(".modal-backdrop"), 2_000, () => "the Add solid dialog");
-        const colour = dlg.querySelector<HTMLInputElement>(".gen-color")!;
-        colour.value = SOLID_HEX;
-        colour.dispatchEvent(new Event("input", { bubbles: true }));
+        const dlg = await until(() => $(".modal-backdrop .colorbtn")?.closest<HTMLElement>(".modal-backdrop"), 2_000, () => "the Add solid dialog");
+        // The dialog's colour is the shared colour button: its picker opens
+        // over the dialog with the hex field focused.
+        dlg.querySelector<HTMLButtonElement>(".colorbtn")!.click();
+        const cpHex = await until(
+          () => {
+            const h = $<HTMLInputElement>(".cp .cp__hex");
+            return h && document.activeElement === h ? h : null;
+          },
+          2_000,
+          () => "the colour picker's hex field",
+        );
+        cpHex.value = SOLID_HEX;
+        cpHex.dispatchEvent(new Event("input", { bubbles: true }));
+        cpHex.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+        $<HTMLButtonElement>(".cp .cp__done")!.click();
+        await until(() => !$(".cp"), 1_000, () => "the colour picker to close");
         const [wIn, hIn] = Array.from(dlg.querySelectorAll<HTMLInputElement>(".gen-num"));
         assert(wIn !== undefined && hIn !== undefined, "the Add solid dialog has no width/height fields");
         wIn!.value = "97";
@@ -2017,8 +2036,10 @@ export async function runImageBlocks(ctx: ImageCtx): Promise<void> {
           `precondition: ${dev.layers().length} layer(s), canUndo ${dev.session.history.canUndo}`,
         );
 
-        const penBtn = $<HTMLButtonElement>('#imged-tools [data-tool="pen"]');
-        assert(rendered(penBtn), 'the pen button [data-tool="pen"] is not rendered');
+        // The Brush button, clicked from Select, picks the preset in hand: the
+        // Pen on a fresh editor.
+        const penBtn = $<HTMLButtonElement>('#imged-tools [data-tool="brush"]');
+        assert(rendered(penBtn), 'the Brush button [data-tool="brush"] is not rendered');
         penBtn!.click();
         const swatchBtn = await until(
           () => (dev.tools.get().tool === "pen" && rendered($(".imged-swatch-btn")) ? $<HTMLButtonElement>(".imged-swatch-btn") : null),
@@ -2076,7 +2097,7 @@ export async function runImageBlocks(ctx: ImageCtx): Promise<void> {
         assert(dev.tools.get().tool === "pen", `Escape in the picker put the pen down: the tool is ${dev.tools.get().tool}`);
         assert(
           penBtn!.getAttribute("aria-pressed") === "true",
-          `the pen button reads aria-pressed=${String(penBtn!.getAttribute("aria-pressed"))} after Escape`,
+          `the Brush button reads aria-pressed=${String(penBtn!.getAttribute("aria-pressed"))} after Escape`,
         );
         assert(
           dev.tools.get().colors.pen === opened,
