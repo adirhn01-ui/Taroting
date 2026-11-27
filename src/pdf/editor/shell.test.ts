@@ -104,6 +104,35 @@ describe("defaultToolState", () => {
     expect(s.sizes.marker).toBe(18);
     expect([s.shape, s.font, s.textBg, s.textBorder]).toEqual(["ellipse", "Georgia", "#fff3a0", null]);
   });
+
+  it("0.9.6: opacity, pressure, smoothing, the eraser mode and the shape look start at their defaults", () => {
+    const s = shell.defaultToolState();
+    expect(s.brush).toBe("pen");
+    expect(s.opacity).toEqual({ pen: 1, pencil: 1, marker: 0.4, shape: 1, text: 1 });
+    expect(s.pressure).toEqual({ pen: "size", pencil: "both", marker: "off" });
+    expect([s.smoothing, s.eraserMode, s.shapeFill, s.shapeDashed, s.shapeRounded]).toEqual(["medium", "stroke", null, false, false]);
+    expect(shell.defaultToolState().opacity).not.toBe(s.opacity);
+  });
+
+  it("0.9.6: brings the remembered ones back, clamped; the Brush preset in hand is never remembered", () => {
+    const s = shell.defaultToolState({
+      opacity: { shape: 0.3, pen: 0.004, marker: 0.55 },
+      pressure: { pen: "off", marker: "both" },
+      smoothing: "high",
+      eraserMode: "pixel",
+      shapeFill: "#ABCDEF",
+      shapeDashed: true,
+      shapeRounded: true,
+      sizes: { pen: 2.25, shape: 5000 },
+    } as never);
+    expect(s.opacity).toEqual({ pen: 0.01, pencil: 1, marker: 0.55, shape: 0.3, text: 1 });
+    // a marker cannot follow pressure with its width: "both" reads as opacity
+    expect(s.pressure).toEqual({ pen: "off", pencil: "both", marker: "opacity" });
+    expect([s.smoothing, s.eraserMode, s.shapeFill, s.shapeDashed, s.shapeRounded]).toEqual(["high", "pixel", "#abcdef", true, true]);
+    expect([s.sizes.pen, s.sizes.shape]).toEqual([2.3, 1000]);
+    expect(shell.defaultToolState({ opacity: { shape: 0.3 } }).opacity).toEqual({ pen: 1, pencil: 1, marker: 0.4, shape: 0.3, text: 1 });
+    expect(s.brush).toBe("pen");
+  });
 });
 
 describe("viewPagesOf", () => {
@@ -183,6 +212,24 @@ describe("sources", () => {
     expect(relinkSource(p, id, { ...ok, pages: 1.5 })).toBe(p);
     expect(relinkSource(p, id, { path: "C:/a.pdf", size: 10, mtimeMs: 2, pages: 4 })).toBe(p);
     expect(relinkSource({ ...p, kind: "image" }, id, ok)).toEqual({ ...p, kind: "image" });
+  });
+
+  it("0.9.6: a cut-out's source page counts as used, so a shorter file is refused for it", () => {
+    let n = 0;
+    const base = createPdfProject("C", { path: "C:/a.pdf", size: 10, mtimeMs: 2, pages: 5 }, { id: () => `i${n++}` });
+    const id = base.pdf!.sources[0]!.id;
+    // pages show source pages 0..2 only; a piece on the first reads page 4
+    const pages = base.pdf!.pages.slice(0, 3);
+    const piece = { id: "c1", t: "cutout", x: 1, y: 2, w: 30, h: 40, src: id, page: 4, cut: [0, 0, 30, 40] } as const;
+    const annots = Object.assign(Object.create(null) as Record<string, never[]>, { [pages[0]!.id]: [piece] });
+    const p = { ...base, pdf: { ...base.pdf!, pages, annots } } as ProjectFile;
+    expect(maxPageUsed({ ...p, pdf: { ...p.pdf!, annots: Object.create(null) } }, id)).toBe(2);
+    expect(maxPageUsed(p, id)).toBe(4);
+    // a piece of another source does not count
+    expect(maxPageUsed(p, "other")).toBe(-1);
+    const four = { path: "D:/b.pdf", size: 5, mtimeMs: 7, pages: 4 };
+    expect(relinkSource(p, id, four)).toBe(p);
+    expect(relinkSource(p, id, { ...four, pages: 5 })).not.toBe(p);
   });
 });
 

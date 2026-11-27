@@ -18,6 +18,8 @@ import {
   newId,
   pageAnnots,
   pasteAnnots,
+  setMarkOpacity,
+  setShapeLook,
   setTextBox,
   setTextFont,
   setTextRuns,
@@ -769,5 +771,111 @@ describe("pasteAnnots", () => {
     const p = doc();
     expect(pasteAnnots(p, "nope", [box("z")], 0, 0, []).project).toBe(p);
     expect(pasteAnnots(p, "P1", [], 0, 0, []).project).toBe(p);
+  });
+
+  it("0.9.6: a pasted filled rect keeps its fill, dash, corners and opacity", () => {
+    const look = { f: "#00ff00", d: true as const, r: 0.15, o: 0.5 };
+    const s: PdfAnnot = { id: "s", t: "rect", c: "#112233", w: 3, a: [10, 20], b: [60, 50], ...look };
+    const out = pasteAnnots(doc(), "P3", [s], 5, 5, [], () => "n0");
+    expect(pageAnnots(out.project, "P3")[0]).toStrictEqual({ ...s, id: "n0", a: [15, 25], b: [65, 55] });
+    // and so does a moved, resized or refitted one
+    expect(translateAnnot(s, 1, 1)).toMatchObject(look);
+    expect(scaleAnnot(s, [10, 20, 50, 30], [0, 0, 100, 10])).toMatchObject(look);
+    clean(out.project);
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/* 0.9.6: a mark's opacity and a shape's look                          */
+/* ------------------------------------------------------------------ */
+
+describe("setMarkOpacity", () => {
+  const rect = (extra: Record<string, unknown> = {}): PdfAnnot => ({ id: "r", t: "rect", c: "#112233", w: 3, a: [10, 20], b: [60, 50], ...extra }) as PdfAnnot;
+  const white = box("w");
+  const bg: PdfAnnot = { id: "b", t: "image", x: 0, y: 0, w: 10, h: 10, media: "m1", bg: true };
+  const fixture = () => deepFreeze(withMarks(doc(), "P3", [rect(), white, ink("k", 0, 0, 1, 5, 5, 1), textMark("t")]));
+
+  it("gives a rect without o one (updateAnnot cannot), in one new project, others untouched", () => {
+    const p = fixture();
+    expect(updateAnnot(p, "P3", "r", { o: 0.5 } as never)).toBe(p);
+    const out = setMarkOpacity(p, "P3", "r", 0.5);
+    expect(pageAnnots(out, "P3")[0]).toStrictEqual(rect({ o: 0.5 }));
+    expect(pageAnnots(out, "P3")[1]).toBe(pageAnnots(p, "P3")[1]);
+    expect(out.pdf!.annots.P1).toBe(p.pdf!.annots.P1);
+    expect(out.pdf!.pages).toBe(p.pdf!.pages);
+    expect(checkInvariants(out)).toEqual([]);
+  });
+
+  it("back to 1 takes the key OFF: the mark is exactly the original", () => {
+    const p = fixture();
+    const half = setMarkOpacity(p, "P3", "r", 0.5);
+    const back = setMarkOpacity(half, "P3", "r", 1);
+    expect(pageAnnots(back, "P3")[0]).toStrictEqual(rect());
+    expect("o" in pageAnnots(back, "P3")[0]!).toBe(false);
+    expect(checkInvariants(back)).toEqual([]);
+    // a text box the same way; above 1 clamps to 1, below 0 to 0
+    const t = setMarkOpacity(p, "P3", "t", 7);
+    expect(t).toBe(p);
+    expect(pageAnnots(setMarkOpacity(p, "P3", "t", -2), "P3")[3]).toMatchObject({ o: 0 });
+  });
+
+  it("ink keeps its required o, even at 1", () => {
+    const p = fixture();
+    const a = setMarkOpacity(p, "P3", "k", 0.3);
+    expect(pageAnnots(a, "P3")[2]).toMatchObject({ o: 0.3 });
+    expect(pageAnnots(setMarkOpacity(a, "P3", "k", 1), "P3")[2]).toMatchObject({ o: 1 });
+  });
+
+  it("refuses whiteout, a page picture, NaN, an unknown mark or page, and no change (the input itself)", () => {
+    const p = fixture();
+    expect(setMarkOpacity(p, "P3", "w", 0.5)).toBe(p);
+    const pic = deepFreeze(withMarks(doc(), "P3", [bg]));
+    expect(setMarkOpacity(pic, "P3", "b", 0.5)).toBe(pic);
+    expect(setMarkOpacity(p, "P3", "r", Number.NaN)).toBe(p);
+    expect(setMarkOpacity(p, "P3", "nope", 0.5)).toBe(p);
+    expect(setMarkOpacity(p, "P9", "r", 0.5)).toBe(p);
+    expect(setMarkOpacity(p, "P3", "r", 1)).toBe(p);
+    expect(setMarkOpacity(p, "P3", "k", 1)).toBe(p);
+    const half = setMarkOpacity(p, "P3", "r", 0.5);
+    expect(setMarkOpacity(half, "P3", "r", 0.5)).toBe(half);
+  });
+});
+
+describe("setShapeLook", () => {
+  const rect: PdfAnnot = { id: "r", t: "rect", c: "#112233", w: 3, a: [10, 20], b: [60, 50] };
+  const line: PdfAnnot = { id: "l", t: "line", c: "#112233", w: 3, a: [10, 20], b: [60, 50] };
+  const ell: PdfAnnot = { id: "e", t: "ellipse", c: "#112233", w: 3, a: [10, 20], b: [60, 50] };
+  const fixture = () => deepFreeze(withMarks(doc(), "P3", [rect, line, ell, box("w")]));
+
+  it("adds a fill, a dash and rounded corners, cleaned, and takes them off again", () => {
+    const p = fixture();
+    const a = setShapeLook(p, "P3", "r", { f: "#00FF00", d: true, r: 0.15 });
+    expect(pageAnnots(a, "P3")[0]).toStrictEqual({ ...rect, f: "#00ff00", d: true, r: 0.15 });
+    expect(pageAnnots(a, "P3")[1]).toBe(line);
+    expect(checkInvariants(a)).toEqual([]);
+    const off = setShapeLook(a, "P3", "r", { f: null, d: false, r: null });
+    expect(pageAnnots(off, "P3")[0]).toStrictEqual(rect);
+    // opacity rides along untouched (it is setMarkOpacity's)
+    const faded = setMarkOpacity(p, "P3", "r", 0.4);
+    expect(pageAnnots(setShapeLook(faded, "P3", "r", { d: true }), "P3")[0]).toStrictEqual({ ...rect, o: 0.4, d: true });
+  });
+
+  it("a radius above the max is capped; a dash on a line is fine", () => {
+    const p = fixture();
+    expect(pageAnnots(setShapeLook(p, "P3", "r", { r: 0.9 }), "P3")[0]).toMatchObject({ r: 0.5 });
+    expect(pageAnnots(setShapeLook(p, "P3", "l", { d: true }), "P3")[1]).toStrictEqual({ ...line, d: true });
+  });
+
+  it("refuses a fill on a line, a radius on an ellipse, a bad colour, a non-shape, an unknown mark and no change", () => {
+    const p = fixture();
+    expect(setShapeLook(p, "P3", "l", { f: "#00ff00" })).toBe(p);
+    expect(setShapeLook(p, "P3", "e", { r: 0.2 })).toBe(p);
+    expect(setShapeLook(p, "P3", "r", { f: "red" })).toBe(p);
+    expect(setShapeLook(p, "P3", "r", { f: "red", d: true })).toBe(p);
+    expect(setShapeLook(p, "P3", "w", { d: true })).toBe(p);
+    expect(setShapeLook(p, "P3", "nope", { d: true })).toBe(p);
+    expect(setShapeLook(p, "P3", "r", { d: false, f: null })).toBe(p);
+    const dashed = setShapeLook(p, "P3", "r", { d: true });
+    expect(setShapeLook(dashed, "P3", "r", { d: true })).toBe(dashed);
   });
 });

@@ -29,6 +29,7 @@ import type {
 import { PDF_MAX_ANNOTS_PER_PAGE, PDF_MAX_PAGES, PDF_TEXT_MAX_RUNS } from "./types";
 import { isFontId } from "./font-id";
 import { normalizeRuns, type PdfRunBase } from "./pdf-runs";
+import { cleanShapeLook, optOpacity } from "./shape-look";
 import { MAX_CANVAS, MIN_CANVAS, ProjectFileError, registerPdfProjectHooks, sanitizeFps, sanitizeMediaRef, uid } from "./project";
 
 /** Blank page side, points (PDF's own user-space limit is 14400). */
@@ -177,6 +178,18 @@ function boxOf(o: Record<string, unknown>): { x: number; y: number; w: number; h
   return isCoord(x) && isCoord(y) && isExtent(w) && isExtent(h) ? { x, y, w, h } : null;
 }
 
+/** The smallest side a cut may have, points. The tool never makes one under
+ *  0.5 pt; the floor keeps a crafted 1e-300 from turning into an infinite
+ *  scale on screen and in the export. */
+export const PDF_CUT_MIN_SIDE = 0.01;
+/** A cut-out's `cut`: [x, y, w, h], finite page-space coordinates, w and h >=
+ *  PDF_CUT_MIN_SIDE. A fresh tuple, or null. */
+function cutRectOf(v: unknown): [number, number, number, number] | null {
+  if (!Array.isArray(v) || v.length !== 4) return null;
+  const [x, y, w, h] = v as unknown[];
+  return isCoord(x) && isCoord(y) && isExtent(w) && isExtent(h) && w >= PDF_CUT_MIN_SIDE && h >= PDF_CUT_MIN_SIDE ? [x, y, w, h] : null;
+}
+
 const PDF_B64_BODY = /^[A-Za-z0-9+/]+$/;
 /** `decodePoints` (src/image/strokes.ts), MIRRORED — core never imports
  *  src/image — plus the page-space bound: unpadded base64 of Float32LE
@@ -274,13 +287,27 @@ export function sanitizePdfRuns(raw: unknown, text: string, base: PdfRunBase): P
   return normalizeRuns(text, base, out);
 }
 
+const NO_SOURCES: ReadonlyMap<string, PdfSource> = new Map();
+
 /**
  * One untrusted mark → a FRESH annot carrying only its kind's fields, or null
  * when it cannot be one. Rules (any failure drops the mark):
- *  - `id` passes `isPdfId`; `t` is one of the eleven kinds
+ *  - `id` passes `isPdfId`; `t` is one of the thirteen kinds
  *  - colours via the hex normaliser (stored lowercase #rrggbb)
  *  - coordinates finite with |v| <= 1e6; box w/h also >= 0
- *  - stroke width in (0, 1000]; opacity finite (clamped into [0, 1])
+ *  - stroke width in (0, 1000]; ink / highlight opacity finite (clamped into
+ *    [0, 1])
+ *  - text, shapes, image, signature: `o` (0.9.6) kept only when a finite
+ *    number below 1 (clamped at 0; `optOpacity`); else left out and the mark
+ *    kept
+ *  - whiteout and a page picture never keep `o`
+ *  - shapes: the 0.9.6 look `o` / `f` / `d` / `r` per `cleanShapeLook` (a bad
+ *    one is left out and the shape kept)
+ *  - cutout (0.9.6): a box with area, `src` a kept source (`sources`), `page`
+ *    within its recorded count, `cut` with sides >= PDF_CUT_MIN_SIDE, `r`
+ *    90/180/270 else absent
+ *  - cutfill (0.9.6): a box, `of` a valid id (sanitizePdfMeta then drops a
+ *    fill whose cut-out is not kept), `c` a colour else absent
  *  - ink: kind pen/pencil/marker, `p` decodes (`decodePdfPoints`)
  *  - highlight: 1..1000 rects of [x, y, w, h]
  *  - text: string <= 20k chars, font on the whitelist, size 4..288, bold and
@@ -301,6 +328,7 @@ export function sanitizePdfAnnot(
   raw: unknown,
   imageMedia: ReadonlySet<string>,
   maxPoints: number = PDF_STROKE_MAX_POINTS,
+  sources: ReadonlyMap<string, PdfSource> = NO_SOURCES,
 ): PdfAnnot | null {
   if (!isRecord(raw)) return null;
   const id = raw.id;
@@ -308,18 +336,42 @@ export function sanitizePdfAnnot(
   const t = raw.t;
   if (typeof t !== "string") return null;
 
+  if (t === "cutout") {
+    const b = boxOf(raw);
+    if (!b || !(b.w > 0) || !(b.h > 0)) return null;
+    const src = raw.src;
+    if (!isPdfId(src)) return null;
+    const source = sources.get(src);
+    if (!source || !isCount(raw.page, 0, source.pages - 1)) return null;
+    const cut = cutRectOf(raw.cut);
+    if (!cut) return null;
+    const r = markTurnOf(raw.r);
+    return { id, t, ...b, src, page: raw.page, cut, ...(r === null ? {} : { r }) };
+  }
+  if (t === "cutfill") {
+    const b = boxOf(raw);
+    if (!b || !isPdfId(raw.of)) return null;
+    // a bad colour is left out and the fill kept (= None), as a text box's bg
+    const c = pdfHexColor(raw.c);
+    return { id, t, ...b, of: raw.of, ...(c === null ? {} : { c }) };
+  }
+
   if (t === "whiteout" || t === "image" || t === "signature" || t === "text") {
     const b = boxOf(raw);
     if (!b) return null;
     // whiteout has no turn; any other value than 90/180/270 is no turn
     const r = t === "whiteout" ? null : markTurnOf(raw.r);
     const turn = r === null ? {} : { r };
+    // the optional opacity (0.9.6): never on whiteout, a cover
+    const op = t === "whiteout" ? undefined : optOpacity(raw.o);
+    const alpha = op === undefined ? {} : { o: op };
     if (t === "image") {
       const media = raw.media;
       if (typeof media !== "string" || !imageMedia.has(media)) return null;
       // a page picture (0.9.5): kept only when literally `true`, so a project
-      // without one keeps exactly the shape it always had
-      return { id, t, ...b, media, ...turn, ...(raw.bg === true ? { bg: true as const } : {}) };
+      // without one keeps exactly the shape it always had; it is the page
+      // itself, so it never keeps an opacity
+      return { id, t, ...b, media, ...turn, ...(raw.bg === true ? { bg: true as const } : alpha) };
     }
     const c = pdfHexColor(raw.c);
     if (c === null) return null;
@@ -336,7 +388,7 @@ export function sanitizePdfAnnot(
         budget -= str.length / 16;
         out.push(str);
       }
-      return { id, t, ...b, c, strokes: out, ...turn };
+      return { id, t, ...b, c, strokes: out, ...turn, ...alpha };
     }
     // text
     const { text, font, size, bold, italic, align } = raw;
@@ -371,6 +423,7 @@ export function sanitizePdfAnnot(
       ...(bg === null ? {} : { bg }),
       ...(border === null ? {} : { border }),
       ...(runs === undefined ? {} : { runs }),
+      ...alpha,
     };
   }
 
@@ -410,7 +463,9 @@ export function sanitizePdfAnnot(
     const a = pairOf(raw.a);
     const b = pairOf(raw.b);
     if (!a || !b) return null;
-    return { id, t: t as "line" | "rect" | "ellipse" | "arrow", c, w, a, b };
+    // the 0.9.6 look (opacity, fill, dash, corners): only what is valid is
+    // kept, the shape always; a 0.9.5 shape comes back with exactly its keys
+    return { id, t: t as "line" | "rect" | "ellipse" | "arrow", c, w, a, b, ...cleanShapeLook(raw, t) };
   }
   return null;
 }
@@ -458,6 +513,29 @@ function sanitizePdfPage(raw: unknown, sources: ReadonlyMap<string, PdfSource>):
   return { id, src, page, rotate };
 }
 
+/** The orphan pass (0.9.6), in place on a freshly built record: a cut fill
+ *  whose `of` names no kept cut-out is the spot of a piece that is gone, so
+ *  it goes too. A list left empty loses its key. Nothing is walked twice
+ *  when no list holds a fill. */
+function dropOrphanFills(annots: Record<string, PdfAnnot[]>): void {
+  let fills = false;
+  const pieces = new Set<string>();
+  for (const key of Object.keys(annots)) {
+    for (const a of annots[key]!) {
+      if (a.t === "cutout") pieces.add(a.id);
+      else if (a.t === "cutfill") fills = true;
+    }
+  }
+  if (!fills) return;
+  for (const key of Object.keys(annots)) {
+    const list = annots[key]!;
+    if (!list.some((a) => a.t === "cutfill" && !pieces.has(a.of))) continue;
+    const kept = list.filter((a) => !(a.t === "cutfill" && !pieces.has(a.of)));
+    if (kept.length > 0) annots[key] = kept;
+    else delete annots[key];
+  }
+}
+
 /**
  * Rebuild an untrusted `pdf` block (see the section header). `media` is the
  * project's (already sanitized) media list: an image mark must name one of
@@ -473,6 +551,11 @@ function sanitizePdfPage(raw: unknown, sources: ReadonlyMap<string, PdfSource>):
  *  - annots: only under kept page ids, each mark per `sanitizePdfAnnot`, ids
  *    unique across the document, at most PDF_MAX_ANNOTS_PER_PAGE per page and
  *    PDF_TOTAL_MAX_POINTS ink points in all; an empty list is left out
+ *  - cutout (0.9.6): a kept source, `page` within its recorded count, `cut`
+ *    with area, `r` 90/180/270 else absent
+ *  - cutfill (0.9.6): `of` a valid id naming a KEPT cut-out (else the fill
+ *    is dropped, and a list left empty loses its key), `c` a colour else
+ *    absent
  *  - forms: only under kept source ids, field ids pdf.js widget ids
  *    (`isPdfFieldId`), values per
  *    `sanitizePdfFormValue`, at most PDF_FORM_MAX_FIELDS per source
@@ -530,7 +613,7 @@ export function sanitizePdfMeta(raw: unknown, media: readonly MediaRef[] = []): 
       const kept: PdfAnnot[] = [];
       for (const r of list as unknown[]) {
         if (kept.length >= PDF_MAX_ANNOTS_PER_PAGE) break;
-        const a = sanitizePdfAnnot(r, imageMedia, PDF_TOTAL_MAX_POINTS - points);
+        const a = sanitizePdfAnnot(r, imageMedia, PDF_TOTAL_MAX_POINTS - points, byId);
         if (!a || annotIds.has(a.id)) continue;
         points += pdfAnnotPointCount(a);
         annotIds.add(a.id);
@@ -538,6 +621,7 @@ export function sanitizePdfMeta(raw: unknown, media: readonly MediaRef[] = []): 
       }
       if (kept.length > 0) annots[page.id] = kept;
     }
+    dropOrphanFills(annots);
   }
 
   const forms = Object.create(null) as Record<string, Record<string, PdfFormValue>>;
@@ -675,6 +759,13 @@ export function checkPdfInvariants(p: ProjectFile): string[] {
     pageIds.add(pg.id);
   }
   const imageMedia = new Set(p.media.filter((m) => m.kind === "image").map((m) => m.id));
+  // the cut-outs of the whole document: a fill must name one of them
+  const pieces = new Set<string>();
+  for (const key of Object.keys(pdf.annots)) {
+    const list: unknown = pdf.annots[key];
+    if (!Array.isArray(list)) continue;
+    for (const a of list as PdfAnnot[]) if (isRecord(a) && a.t === "cutout") pieces.add(a.id);
+  }
   const annotIds = new Set<string>();
   for (const key of Object.keys(pdf.annots)) {
     if (!pageIds.has(key)) errors.push(`annots keyed by unknown page ${key}`);
@@ -685,14 +776,25 @@ export function checkPdfInvariants(p: ProjectFile): string[] {
     }
     if (list.length > PDF_MAX_ANNOTS_PER_PAGE) errors.push(`page ${key}: too many marks`);
     for (const a of list as PdfAnnot[]) {
-      const clean = sanitizePdfAnnot(a, imageMedia);
+      const clean = sanitizePdfAnnot(a, imageMedia, PDF_STROKE_MAX_POINTS, sources);
       if (clean === null) errors.push(`mark ${String(a.id)}: invalid`);
-      else if (a.t === "text" && clean.t === "text") {
-        // the optional parts are dropped alone, not with the box
-        const lost = (["bg", "border", "fontId", "runs"] as const).filter((k) => k in a && !(k in clean));
+      else {
+        // the optional parts are dropped alone, not with the mark: each must
+        // be exactly what loading keeps (a clamped or lowercased value is
+        // not what the model may store either)
+        const was = a as unknown as Record<string, unknown>;
+        const now = clean as unknown as Record<string, unknown>;
+        const lostOf = (keys: readonly string[]) => keys.filter((k) => k in was && !(k in now));
+        const changedOf = (keys: readonly string[]) => keys.filter((k) => k in was && (!(k in now) || now[k] !== was[k]));
+        let lost: string[] = [];
+        if (a.t === "text" && clean.t === "text") lost = [...lostOf(["bg", "border", "fontId", "runs"]), ...changedOf(["o"])];
+        else if (a.t === "image" && clean.t === "image") lost = [...lostOf(["bg"]), ...changedOf(["o"])];
+        else if (a.t === "signature" || a.t === "whiteout") lost = changedOf(["o"]);
+        else if (a.t === "line" || a.t === "arrow" || a.t === "rect" || a.t === "ellipse") lost = changedOf(["o", "f", "d", "r"]);
+        else if (a.t === "cutout") lost = changedOf(["r"]);
+        else if (a.t === "cutfill") lost = changedOf(["c"]);
         if (lost.length) errors.push(`mark ${String(a.id)}: invalid ${lost.join(", ")}`);
-      } else if (a.t === "image" && clean.t === "image" && "bg" in a && !("bg" in clean)) {
-        errors.push(`mark ${String(a.id)}: invalid bg`);
+        if (a.t === "cutfill" && !pieces.has(a.of)) errors.push(`mark ${String(a.id)}: fill of unknown cut-out ${String(a.of)}`);
       }
       if (annotIds.has(a.id)) errors.push(`mark ${a.id}: duplicate id`);
       annotIds.add(a.id);

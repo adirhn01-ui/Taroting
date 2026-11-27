@@ -16,6 +16,7 @@ import { PDF_MAX_PAGES } from "../../core/types";
 import type { PdfSource, ProjectFile } from "../../core/types";
 import { focusFirst, trapTab } from "../../ui/focus";
 import { icon } from "../../ui/icons";
+import { pageAnnots } from "../model";
 import type { PdfDoc } from "../types";
 import { isPdfOpenError, openPdf } from "../view";
 import { button, el } from "./el";
@@ -46,10 +47,15 @@ export function statProblem(src: PdfSource, stat: SourceStat | null): "missing" 
   return stat.size === src.size && stat.mtimeMs === src.mtimeMs ? null : "changed";
 }
 
-/** The highest 0-based page index the project shows from `srcId`, or -1. */
+/** The highest 0-based page index the project shows from `srcId` — as a page
+ *  or through a cut-out (0.9.6) that reads it — or -1. Walks every mark once:
+ *  called on open, relink and Locate only. */
 export function maxPageUsed(p: ProjectFile, srcId: string): number {
   let max = -1;
-  for (const pg of p.pdf?.pages ?? []) if (pg.src === srcId && pg.page > max) max = pg.page;
+  for (const pg of p.pdf?.pages ?? []) {
+    if (pg.src === srcId && pg.page > max) max = pg.page;
+    for (const a of pageAnnots(p, pg.id)) if (a.t === "cutout" && a.src === srcId && a.page > max) max = a.page;
+  }
   return max;
 }
 

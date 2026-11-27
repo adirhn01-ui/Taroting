@@ -35,6 +35,8 @@ import type {
   MediaRef,
   PdfAnnot,
   PdfAnnotKind,
+  PdfCutFill,
+  PdfCutout,
   PdfExportPreset,
   PdfFormValue,
   PdfMeta,
@@ -58,7 +60,9 @@ import {
   isPdfFilePath,
   isPdfFieldId,
   isPdfId,
+  pdfHexColor,
   sanitizePdfFormValue,
+  sanitizePdfSource,
 } from "../core/pdf-sanitize";
 import { decodePoints, encodePoints } from "../image/strokes";
 import { PICTURE_PAGE_SIZINGS, picturePageLayout, type PicturePageSizing } from "../core/picture-page";
@@ -361,7 +365,8 @@ export function setShapeLook(
 }
 
 /** Remove marks. Unknown refs are ignored; a page left with none loses its
- *  entry. Refused when nothing matched. */
+ *  entry. A removed cut-out takes every fill it left (`of` = its id) with it,
+ *  on any page, in the same project. Refused when nothing matched. */
 export function removeAnnots(p: ProjectFile, refs: readonly AnnotRef[]): ProjectFile {
   const pdf = pdfOf(p);
   if (!pdf || refs.length === 0) return p;
@@ -372,13 +377,34 @@ export function removeAnnots(p: ProjectFile, refs: readonly AnnotRef[]): Project
     s.add(r.id);
   }
   let annots = pdf.annots;
+  const pieces = new Set<string>();
   for (const [pageId, ids] of byPage) {
     const list = pageAnnots(p, pageId);
-    const kept = list.filter((a) => !ids.has(a.id));
+    const kept = list.filter((a) => {
+      if (!ids.has(a.id)) return true;
+      if (a.t === "cutout") pieces.add(a.id);
+      return false;
+    });
     if (kept.length === list.length) continue;
     annots = setKey(annots, pageId, kept.length > 0 ? kept : undefined);
   }
+  // the whole document is walked only when a cut-out went
+  if (pieces.size > 0) annots = dropFillsOf(annots, pieces);
   return annots === pdf.annots ? p : withPdf(p, { ...pdf, annots });
+}
+
+/** `annots` without the cut fills of the cut-outs `pieces`, on any page (a
+ *  list left empty loses its key); `annots` itself when there are none. */
+function dropFillsOf(annots: Readonly<Record<string, PdfAnnot[]>>, pieces: ReadonlySet<string>): Record<string, PdfAnnot[]> {
+  const orphan = (a: PdfAnnot): boolean => a.t === "cutfill" && pieces.has(a.of);
+  let out = annots;
+  for (const key of Object.keys(annots)) {
+    const list = annots[key]!;
+    if (!list.some(orphan)) continue;
+    const kept = list.filter((a) => !orphan(a));
+    out = setKey(out, key, kept.length > 0 ? kept : undefined);
+  }
+  return out;
 }
 
 /** Move one mark to the top of another page's marks, unchanged (same id, same
@@ -502,27 +528,52 @@ export function setTextRuns(p: ProjectFile, pageId: string, id: string, runs: re
  * Paste copies of `marks` on top of page `pageId`, each moved by (dx, dy),
  * with fresh ids (`ids()`), in ONE new project. A picture whose
  * MediaRef the project lacks brings it along from `media` (reusing a ref of
- * the same file when there is one). Refused (returns `p`, no ids): not a PDF
- * project, unknown page, nothing to paste, or not all of them fit on it.
+ * the same file when there is one). A cut-out (0.9.6) has its `src` mapped
+ * through `srcMap` (`pasteSourcesFor`), or kept when the project already has
+ * that source id; a mapped source the project lacks (by id) is added to its
+ * sources. A cut fill is never pasted (fills are never selected, so never
+ * copied; one given is skipped). Refused (returns `p`, no ids): not a PDF
+ * project, unknown page, nothing to paste, not all of them fit on it, or a
+ * cut-out whose source is found in neither or lacks its page.
  */
 export function pasteAnnots(
   p: ProjectFile,
   pageId: string,
-  marks: readonly PdfAnnot[],
+  given: readonly PdfAnnot[],
   dx: number,
   dy: number,
   media: readonly MediaRef[],
   ids: () => string = newId,
+  srcMap?: ReadonlyMap<string, PdfSource>,
 ): { project: ProjectFile; ids: string[] } {
   const none = { project: p, ids: [] as string[] };
   const pdf = pdfOf(p);
+  const marks = given.some((a) => a.t === "cutfill") ? given.filter((a) => a.t !== "cutfill") : given;
   if (!pdf || marks.length === 0 || !canAddAnnots(p, pageId, marks.length)) return none;
   let mediaList = p.media;
   const mediaMap = new Map<string, string>();
+  let sources = pdf.sources;
   const out: PdfAnnot[] = [];
   const newIds: string[] = [];
   for (const m of marks) {
     let a = translateAnnot(m, dx, dy);
+    if (a.t === "cutout") {
+      const want = a.src;
+      const id = srcMap?.get(want)?.id ?? want;
+      // the project's own record wins over the clip's under the same id
+      let src = sources.find((s) => s.id === id);
+      if (!src) {
+        // a source record the loader would refuse is never written
+        const add = srcMap?.get(want);
+        const ok = add ? sanitizePdfSource(add) : null;
+        if (!ok) return none;
+        src = ok;
+        sources = [...sources, ok];
+      }
+      // a piece must read a page its source has (else loading drops it)
+      if (!(a.page < src.pages)) return none;
+      if (src.id !== want) a = { ...a, src: src.id };
+    }
     if (a.t === "image" && !mediaMap.has(a.media)) {
       const want = a.media;
       if (mediaList.some((r) => r.id === want)) mediaMap.set(want, want);
@@ -544,7 +595,169 @@ export function pasteAnnots(
   }
   const list = pageAnnots(p, pageId);
   const next: ProjectFile = mediaList === p.media ? p : { ...p, media: mediaList };
-  return { project: withPdf(next, { ...pdf, annots: setKey(pdf.annots, pageId, [...list, ...out]) }), ids: newIds };
+  return { project: withPdf(next, { ...pdf, sources, annots: setKey(pdf.annots, pageId, [...list, ...out]) }), ids: newIds };
+}
+
+/**
+ * The source records a paste needs for its cut-outs, keyed by the CLIP's
+ * source id: a project source with the same file identity (path + size +
+ * mtimeMs) when there is one, else the clip's source under its own id when
+ * that id is valid and free, else under `ids()`. Pure.
+ */
+export function pasteSourcesFor(p: ProjectFile, sources: readonly PdfSource[], ids: () => string = newId): Map<string, PdfSource> {
+  const out = new Map<string, PdfSource>();
+  const have = pdfOf(p)?.sources ?? [];
+  const taken = new Set(have.map((s) => s.id));
+  for (const s of sources) {
+    if (out.has(s.id)) continue;
+    const same = have.find((h) => h.path === s.path && h.size === s.size && h.mtimeMs === s.mtimeMs);
+    if (same) {
+      out.set(s.id, same);
+      continue;
+    }
+    let id = s.id;
+    if (!isPdfId(id) || taken.has(id)) {
+      do id = ids();
+      while (taken.has(id));
+    }
+    taken.add(id);
+    out.set(s.id, { id, path: s.path, size: s.size, mtimeMs: s.mtimeMs, pages: s.pages });
+  }
+  return out;
+}
+
+/* ---------------- cut-outs (0.9.6) ---------------- */
+
+/** Put a cut on page `pageId` as ONE new project: its `fill` first, then the
+ *  `piece` (both on top of the page's marks; they draw as part of the page,
+ *  `drawOrder`). Refused: unknown page, the two do not fit
+ *  (PDF_MAX_ANNOTS_PER_PAGE), an id already used on the page, the two sharing
+ *  an id, or `fill.of !== piece.id`. */
+export function addCutout(p: ProjectFile, pageId: string, piece: PdfCutout, fill: PdfCutFill): ProjectFile {
+  const pdf = pdfOf(p);
+  if (!pdf || pageIndex(pdf, pageId) < 0) return p;
+  if (piece.t !== "cutout" || fill.t !== "cutfill" || fill.of !== piece.id || fill.id === piece.id) return p;
+  const list = pageAnnots(p, pageId);
+  if (list.length + 2 > PDF_MAX_ANNOTS_PER_PAGE) return p;
+  if (list.some((a) => a.id === piece.id || a.id === fill.id)) return p;
+  return withPdf(p, { ...pdf, annots: setKey(pdf.annots, pageId, [...list, fill, piece]) });
+}
+
+/** The cut fills of one page list, computed once per (immutable) list object:
+ *  an update keeps untouched lists by reference, so during a drag only the
+ *  changed page's list is scanned again. */
+const fillsByList = new WeakMap<readonly PdfAnnot[], readonly PdfCutFill[]>();
+const NO_FILLS: readonly PdfCutFill[] = Object.freeze([]);
+
+function fillsOf(list: readonly PdfAnnot[]): readonly PdfCutFill[] {
+  let fills = fillsByList.get(list);
+  if (fills === undefined) {
+    const found = list.filter((a): a is PdfCutFill => a.t === "cutfill");
+    fills = found.length > 0 ? found : NO_FILLS;
+    fillsByList.set(list, fills);
+  }
+  return fills;
+}
+
+/** The first fill (in page order) of cut-out `pieceId` anywhere in the
+ *  document, or null. Read on every project change while a piece is
+ *  selected, so it costs O(pages) lookups plus a scan of the lists that
+ *  changed (`fillsOf`). */
+export function cutFillOf(p: ProjectFile, pieceId: string): PdfCutFill | null {
+  const pdf = pdfOf(p);
+  if (!pdf) return null;
+  for (const pg of pdf.pages) {
+    const list = pageAnnots(p, pg.id);
+    if (list.length === 0) continue;
+    for (const f of fillsOf(list)) if (f.of === pieceId) return f;
+  }
+  return null;
+}
+
+/** Set (`c` = a colour, normalised to lowercase #rrggbb) or take off (`null`
+ *  = None: the original shows and the piece is a copy) the colour of EVERY
+ *  fill of cut-out `pieceId`, rebuilding each fill (updateAnnot cannot add or
+ *  drop `c`). Refused: no fill, an unreadable colour, nothing changes. */
+export function setCutFill(p: ProjectFile, pieceId: string, c: string | null): ProjectFile {
+  const pdf = pdfOf(p);
+  if (!pdf) return p;
+  const want = c === null ? null : pdfHexColor(c);
+  if (c !== null && want === null) return p;
+  let annots = pdf.annots;
+  for (const pg of pdf.pages) {
+    const list = pageAnnots(p, pg.id);
+    if (list.length === 0 || !fillsOf(list).some((f) => f.of === pieceId)) continue;
+    let out: PdfAnnot[] | null = null;
+    for (let i = 0; i < list.length; i++) {
+      const a = list[i]!;
+      if (a.t !== "cutfill" || a.of !== pieceId) continue;
+      if (want === null ? !hasOwn(a, "c") : a.c === want) continue;
+      const next: Record<string, unknown> = { ...a };
+      if (want === null) delete next.c;
+      else next.c = want;
+      out ??= list.slice();
+      out[i] = next as unknown as PdfAnnot;
+    }
+    if (out) annots = setKey(annots, pg.id, out);
+  }
+  return annots === pdf.annots ? p : withPdf(p, { ...pdf, annots });
+}
+
+/** Replace mark `a.id` on `pageId` by `a` (same id and kind) where a change
+ *  adds or drops an optional key (a cut-out's `r`), which updateAnnot cannot.
+ *  Refused: unknown page or mark, another kind, the same object. */
+export function replaceAnnot(p: ProjectFile, pageId: string, a: PdfAnnot): ProjectFile {
+  const pdf = pdfOf(p);
+  if (!pdf) return p;
+  const list = pageAnnots(p, pageId);
+  const i = list.findIndex((x) => x.id === a.id);
+  if (i < 0) return p;
+  const cur = list[i]!;
+  if (cur === a || cur.t !== a.t) return p;
+  const out = list.slice();
+  out[i] = a;
+  return withPdf(p, { ...pdf, annots: setKey(pdf.annots, pageId, out) });
+}
+
+/** A cut-out shown on a page turned `delta` degrees (clockwise) more than the
+ *  page it came from: `r` += delta (normalised; absent at 0) and, for a
+ *  quarter turn, w / h swapped about the box centre, so it shows the same
+ *  size on screen. `a` itself for delta 0 or a delta that is not a quarter
+ *  turn. */
+export function turnCutout(a: PdfCutout, delta: number): PdfCutout {
+  if (!Number.isFinite(delta)) return a;
+  const d = ((Math.round(delta) % 360) + 360) % 360;
+  if (d === 0 || d % 90 !== 0) return a;
+  const r = ((a.r ?? 0) + d) % 360;
+  const next: Record<string, unknown> = { ...a };
+  if (r === 0) delete next.r;
+  else next.r = r as PdfRotation;
+  if (d !== 180) {
+    const cx = a.x + a.w / 2;
+    const cy = a.y + a.h / 2;
+    next.x = clampCoord(cx - a.h / 2);
+    next.y = clampCoord(cy - a.w / 2);
+    next.w = a.h;
+    next.h = a.w;
+  }
+  return next as unknown as PdfCutout;
+}
+
+/** The cut-outs whose source page is past the end of what their source now
+ *  has (`numPagesOf` = the opened document's page count, null = not open),
+ *  in page order. */
+export function cutoutsPastEnd(p: ProjectFile, numPagesOf: (srcId: string) => number | null): AnnotRef[] {
+  const pdf = pdfOf(p);
+  if (!pdf) return [];
+  const out: AnnotRef[] = [];
+  for (const pg of pdf.pages) {
+    for (const a of pageAnnots(p, pg.id)) {
+      if (a.t !== "cutout") continue;
+      const n = numPagesOf(a.src);
+      if (n !== null && a.page >= n) out.push({ pageId: pg.id, id: a.id });
+    }
+  }
+  return out;
 }
 
 /* ------------------------------------------------------------------ */
@@ -612,8 +825,10 @@ export function rotatePages(p: ProjectFile, pageIds: readonly string[], delta: 9
   return hit ? withPdf(p, { ...pdf, pages }) : p;
 }
 
-/** Delete pages and their marks. Sources stay (see `dropUnusedSources`).
- *  Refused when no page matched or EVERY page would go. */
+/** Delete pages and their marks. Sources stay (see `dropUnusedSources`). A
+ *  cut-out on a deleted page takes its fills on the pages that stay with it
+ *  (fills on deleted pages go with their page). Refused when no page matched
+ *  or EVERY page would go. */
 export function deletePages(p: ProjectFile, pageIds: readonly string[]): ProjectFile {
   const pdf = pdfOf(p);
   if (!pdf) return p;
@@ -621,13 +836,19 @@ export function deletePages(p: ProjectFile, pageIds: readonly string[]): Project
   const pages = pdf.pages.filter((pg) => !ids.has(pg.id));
   if (pages.length === pdf.pages.length || pages.length === 0) return p;
   const gone = new Set(pdf.pages.filter((pg) => ids.has(pg.id)).map((pg) => pg.id));
-  return withPdf(p, { ...pdf, pages, annots: dropKeys(pdf.annots, gone) });
+  const pieces = new Set<string>();
+  for (const id of gone) for (const a of pageAnnots(p, id)) if (a.t === "cutout") pieces.add(a.id);
+  let annots = dropKeys(pdf.annots, gone);
+  if (pieces.size > 0) annots = dropFillsOf(annots, pieces);
+  return withPdf(p, { ...pdf, pages, annots });
 }
 
 /** Duplicate pages: each copy goes right after its original, with a fresh id
  *  and copies of its marks under fresh ids (the marks' nested arrays are
- *  shared — they are immutable). Unknown ids ignored; refused when none
- *  matched or the copies would pass PDF_MAX_PAGES. */
+ *  shared — they are immutable). A copied cut fill whose cut-out is on the
+ *  same page points at the copy's cut-out; one whose cut-out lives elsewhere
+ *  keeps its `of` (one piece, two fills). Unknown ids ignored; refused when
+ *  none matched or the copies would pass PDF_MAX_PAGES. */
 export function duplicatePages(p: ProjectFile, pageIds: readonly string[]): ProjectFile {
   const pdf = pdfOf(p);
   if (!pdf) return p;
@@ -643,7 +864,25 @@ export function duplicatePages(p: ProjectFile, pageIds: readonly string[]): Proj
     pages.push(copy);
     const marks = pageAnnots(p, pg.id);
     if (marks.length > 0) {
-      annots = setKey(annots, copy.id, marks.map((a) => ({ ...a, id: newId() }) as PdfAnnot));
+      // the new ids of the page's cut-outs: a fill follows its piece when
+      // the piece was copied with it
+      const pieces = new Map<string, string>();
+      let fills = false;
+      const copies = marks.map((a) => {
+        const id = newId();
+        if (a.t === "cutout") pieces.set(a.id, id);
+        else if (a.t === "cutfill") fills = true;
+        return { ...a, id } as PdfAnnot;
+      });
+      if (fills && pieces.size > 0) {
+        for (let i = 0; i < copies.length; i++) {
+          const a = copies[i]!;
+          if (a.t !== "cutfill") continue;
+          const of = pieces.get(a.of);
+          if (of !== undefined) copies[i] = { ...a, of };
+        }
+      }
+      annots = setKey(annots, copy.id, copies);
     }
   }
   return withPdf(p, { ...pdf, pages, annots });
@@ -1029,13 +1268,16 @@ export function nextMissingSet(set: ReadonlySet<string>, checked: readonly Media
   return out ?? set;
 }
 
-/** Drop sources no page uses, with their form values. Refused when every
- *  source is in use. */
+/** Drop sources no page and no cut-out uses, with their form values. Refused
+ *  when every source is in use. */
 export function dropUnusedSources(p: ProjectFile): ProjectFile {
   const pdf = pdfOf(p);
   if (!pdf) return p;
   const used = new Set<string>();
-  for (const pg of pdf.pages) if (pg.src !== null) used.add(pg.src);
+  for (const pg of pdf.pages) {
+    if (pg.src !== null) used.add(pg.src);
+    for (const a of pageAnnots(p, pg.id)) if (a.t === "cutout") used.add(a.src);
+  }
   const sources = pdf.sources.filter((s) => used.has(s.id));
   if (sources.length === pdf.sources.length) return p;
   const gone = new Set(pdf.sources.filter((s) => !used.has(s.id)).map((s) => s.id));

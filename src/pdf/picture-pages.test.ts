@@ -161,6 +161,12 @@ describe("the page picture in the model", () => {
     expect(drawOrder(none)).toBe(none);
   });
 
+  it("drawOrder (0.9.6): a page picture and a cut fill listed after an ink mark both move below it", () => {
+    const ink: PdfAnnot = { id: "k1", t: "ink", kind: "pen", c: "#000000", w: 2, o: 1, p: "" };
+    const fill: PdfAnnot = { id: "f1", t: "cutfill", x: 1, y: 1, w: 5, h: 5, of: "c1" };
+    expect(drawOrder([ink, fill, bg("b1")]).map((a) => a.id)).toEqual(["b1", "f1", "k1"]);
+  });
+
   it("travels with its page: duplicate copies it (flag kept, fresh id), rotate and reorder keep it, delete takes it", () => {
     let p = insertPicturePages(doc(), 1, [still("C:\\p\\a.jpg", 640, 480)], "picture", seq());
     const id = "i2";
