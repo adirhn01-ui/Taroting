@@ -10,6 +10,7 @@ import {
   driveRootFolder,
   exportHasAudio,
   fontHasGlyph,
+  hasStyledText,
   HW_FALLBACK_NOTE,
   missingGlyphNote,
   sanitizeExportPreset,
@@ -915,11 +916,50 @@ describe("unsupportedTextSamples", () => {
     const media = [text("bin", "🎉"), text("used", "plain")];
     expect(unsupportedTextSamples({ media, timeline: placed("used") })).toEqual([]);
   });
+  it("skips a styled text (drawn by the WebView as a picture), but not the same text plain", () => {
+    const plain = text("plain", "Party 🎉 time");
+    const styled = {
+      ...plain,
+      id: "styled",
+      generator: { ...plain.generator!, runs: [{ s: 0, e: 5, c: "#ff3300" }] },
+    } as T["media"][number];
+    expect(unsupportedTextSamples({ media: [plain, styled], timeline: placed("styled") })).toEqual([]);
+    expect(unsupportedTextSamples({ media: [plain, styled], timeline: placed("plain") })).toEqual(["🎉"]);
+    // A right-to-left text keeps its runs but exports in its base style
+    // through drawtext, so the font's table still speaks for it.
+    const rtl = { ...styled, id: "rtl", generator: { ...styled.generator!, text: "שלום 🎉" } } as T["media"][number];
+    expect(unsupportedTextSamples({ media: [rtl], timeline: placed("rtl") })).toEqual(["🎉"]);
+  });
   it("words the note around the samples, and says nothing without them", () => {
     expect(missingGlyphNote([])).toBeNull();
     expect(missingGlyphNote(["🎉", "★"])).toBe(
       "Some characters in your text, like 🎉 ★, aren't in the text's font, so the export will show empty boxes in their place.",
     );
+  });
+});
+
+describe("hasStyledText", () => {
+  type M = Parameters<typeof hasStyledText>[0][number];
+  const gen = (over: Record<string, unknown>): M =>
+    ({
+      id: "t",
+      path: "Text",
+      size: 0,
+      mtimeMs: 0,
+      kind: "image",
+      duration: 5,
+      hasAudio: false,
+      generator: { type: "text", text: "Hello world", fontFamily: "Arial", sizePx: 64, color: "#ffffff", bold: false, italic: false, ...over },
+    }) as M;
+  it("is true only for a text with active styled parts", () => {
+    expect(hasStyledText([])).toBe(false);
+    expect(hasStyledText([gen({})])).toBe(false);
+    expect(hasStyledText([gen({ runs: [] })])).toBe(false);
+    // right-to-left: drawn in its base style, so no picture is needed
+    expect(hasStyledText([gen({ text: "שלום world", runs: [{ s: 0, e: 4, c: "#ff3300" }] })])).toBe(false);
+    const solid = { ...gen({}), generator: { type: "solid", color: "#000000" } } as M;
+    expect(hasStyledText([solid])).toBe(false);
+    expect(hasStyledText([solid, gen({ runs: [{ s: 6, e: 11, c: "#ff3300" }] })])).toBe(true);
   });
 });
 

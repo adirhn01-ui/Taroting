@@ -22,6 +22,7 @@ import {
   styleGenRange,
   styleGenRangeChecked,
   styleGenWhole,
+  textRunsKey,
   withGenText,
   withRunsKey,
   type TextGen,
@@ -207,5 +208,24 @@ describe("reading", () => {
     expect(runsKey(a)).toBe(runsKey(a));
     expect(runsKey([RUN1])).not.toBe(runsKey([{ ...RUN1, c: "#aa5501" }]));
     expect(runsKey([RUN1])).not.toBe(runsKey([{ ...RUN1, e: 4 }]));
+  });
+});
+
+describe("textRunsKey (0.9.6: the video stage's content key)", () => {
+  it("adds nothing for a text drawn plain, so a plain key stays byte-identical", () => {
+    const plain = gen();
+    delete plain.runs;
+    expect(textRunsKey(plain)).toBe("");
+    expect(textRunsKey(gen({ runs: [] }))).toBe("");
+    // a right-to-left text keeps its runs but is drawn in its base style
+    expect(textRunsKey(gen({ text: "שלום עולם", runs: [{ s: 0, e: 4, c: "#ff0000" }] }))).toBe("");
+  });
+
+  it("adds the run key for a styled text, the same string for the same array", () => {
+    const runs = [RUN1, RUN2];
+    const g = gen({ runs });
+    expect(textRunsKey(g)).toBe(`|r${runsKey(runs)}`);
+    expect(textRunsKey(gen({ runs }))).toBe(textRunsKey(g));
+    expect(textRunsKey(gen({ runs: [RUN1] }))).not.toBe(textRunsKey(g));
   });
 });

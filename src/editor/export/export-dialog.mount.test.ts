@@ -25,6 +25,18 @@ const h = vi.hoisted(() => ({
   fontsGone: new Set<string>(),
   glyphAsks: [] as unknown[],
   glyphsLacking: [] as number[],
+  /** startExport's arguments, per call */
+  starts: [] as unknown[][],
+  discards: [] as string[][],
+  /** the window-close tasks the dialog registered */
+  closeTasks: [] as (() => void | Promise<void>)[],
+  /** how often ./text-rasters was loaded, and the preparations it was asked for */
+  rasterLoads: 0,
+  preps: [] as {
+    aborted: () => boolean;
+    release: (refs: { mediaId: string; key: string }[]) => void;
+    fail: (message: string) => void;
+  }[],
 }));
 vi.mock("../../fonts", () => ({
   ensureFonts: (reqs: unknown) => {
@@ -42,7 +54,15 @@ vi.mock("./export-ipc", () => ({
   },
   pathExists: (p: string) => Promise.resolve(h.onDisk.has(p)),
   saveFileDialog: () => Promise.resolve(null),
-  startExport: () => Promise.resolve(7),
+  startExport: (...args: unknown[]) => {
+    h.starts.push(args);
+    return Promise.resolve(7);
+  },
+  putTextRaster: () => Promise.reject(new Error("the preparation is faked")),
+  discardTextRasters: (keys: string[]) => {
+    h.discards.push([...keys]);
+    return Promise.resolve();
+  },
   cancelJob: () => Promise.resolve(true),
   revealInExplorer: () => Promise.resolve(),
   setTaskbarProgress: () => Promise.resolve(),
@@ -73,7 +93,26 @@ vi.mock("../../core/session", () => ({
   },
   ProjectSession: class {},
 }));
-vi.mock("../../core/app-close", () => ({ registerCloseTask: () => () => {} }));
+vi.mock("../../core/app-close", () => ({
+  registerCloseTask: (task: () => void | Promise<void>) => {
+    h.closeTasks.push(task);
+    return () => {
+      h.closeTasks = h.closeTasks.filter((t) => t !== task);
+    };
+  },
+}));
+// The preparation of styled texts, held open until the test releases it; at
+// release it answers as the real one does at its last check (null once
+// aborted).
+vi.mock("./text-rasters", () => {
+  h.rasterLoads++;
+  return {
+    prepareTextRasters: (_media: unknown, _timeline: unknown, aborted: () => boolean) =>
+      new Promise((resolve, reject) => {
+        h.preps.push({ aborted, release: (refs) => resolve(aborted() ? null : refs), fail: (message) => reject(new Error(message)) });
+      }),
+  };
+});
 vi.mock("../../ui/icons", () => ({ icon: () => "" }));
 vi.mock("../../ui/errors", () => ({
   detailPane: () => (globalThis as unknown as { document: FakeDocument }).document.createElement("div"),
@@ -106,6 +145,10 @@ beforeEach(() => {
   h.fontsGone = new Set();
   h.glyphAsks = [];
   h.glyphsLacking = [];
+  h.starts = [];
+  h.discards = [];
+  h.closeTasks = [];
+  h.preps = [];
 });
 afterEach(() => {
   closer?.();
@@ -419,5 +462,102 @@ describe("export dialog: text in a library or installed font", () => {
     // A font with no file is not asked about.
     expect(h.glyphAsks).toEqual([]);
     expect(h.fontEnsures).toHaveLength(1);
+  });
+});
+
+describe("export dialog: styled texts are drawn as pictures first (0.9.6)", () => {
+  const styled = (): MediaRef => {
+    const m = textMedia("t", "Hello world");
+    return { ...m, generator: { ...m.generator!, runs: [{ s: 6, e: 11, c: "#ff3300" }] } } as MediaRef;
+  };
+  const REFS = [{ mediaId: "t", key: "0123456789abcdef" }];
+  async function run(d: ReturnType<typeof open>): Promise<void> {
+    h.onDisk.add("E:\\Out");
+    await exportTo(d, "E:\\Out");
+  }
+
+  // First in this describe on purpose: nothing earlier in the file exports a
+  // styled text, so the module has never been loaded when this runs.
+  it("never loads the picture code for a project without styled text, and sends the spec alone", async () => {
+    const d = open(project({ media: [textMedia("t", "Hello world")] }));
+    await run(d);
+    expect(h.rasterLoads).toBe(0);
+    expect(h.preps).toEqual([]);
+    expect(h.starts).toHaveLength(1);
+    expect(h.starts[0]).toHaveLength(1);
+    expect(d.$("#ex-cancel")).toBeTruthy();
+  });
+
+  it("prepares the pictures before the job starts, and hands their refs to it", async () => {
+    const d = open(project({ media: [styled()] }));
+    await run(d);
+    expect(h.rasterLoads).toBe(1);
+    expect(h.preps).toHaveLength(1);
+    // The progress view is up, no job yet.
+    expect(h.starts).toEqual([]);
+    expect(d.$("#ex-cancel")).toBeTruthy();
+    h.preps[0]!.release(REFS);
+    await settle();
+    expect(h.starts).toHaveLength(1);
+    expect(h.starts[0]![1]).toEqual(REFS);
+    expect(h.discards).toEqual([]);
+  });
+
+  it("Cancel while preparing returns to the form with a toast and starts nothing", async () => {
+    const d = open(project({ media: [styled()] }));
+    await run(d);
+    d.$("#ex-cancel").click();
+    await settle();
+    expect(h.preps[0]!.aborted()).toBe(true);
+    h.preps[0]!.release(REFS);
+    await settle();
+    expect(h.starts).toEqual([]);
+    expect(h.toasts).toEqual([{ kind: "info", message: "Export canceled" }]);
+    expect(d.$("#ex-run")).toBeTruthy();
+    expect(d.s.blockLeave).toBeNull();
+    // The hold's close task went with it.
+    expect(h.closeTasks).toEqual([]);
+  });
+
+  it("Cancel while a picture that then fails is drawn still returns to the form", async () => {
+    const d = open(project({ media: [styled()] }));
+    await run(d);
+    d.$("#ex-cancel").click();
+    await settle();
+    h.preps[0]!.fail("A styled text is too large to export. Make it smaller, or remove the styles from part of it.");
+    await settle();
+    expect(h.starts).toEqual([]);
+    expect(h.toasts).toEqual([{ kind: "info", message: "Export canceled" }]);
+    expect(d.$("#ex-run")).toBeTruthy();
+    expect(d.s.blockLeave).toBeNull();
+  });
+
+  it("a window close while preparing starts no job", async () => {
+    const d = open(project({ media: [styled()] }));
+    await run(d);
+    expect(h.closeTasks).toHaveLength(1);
+    const closing = h.closeTasks[0]!();
+    await settle();
+    expect(h.preps[0]!.aborted()).toBe(true);
+    h.preps[0]!.release(REFS);
+    await closing;
+    await settle();
+    expect(h.starts).toEqual([]);
+    expect(h.toasts).toEqual([]);
+    expect(d.$("#ex-run")).toBeTruthy();
+  });
+
+  it("a window close landing after the preparation's last check starts no job and drops its pictures", async () => {
+    const d = open(project({ media: [styled()] }));
+    await run(d);
+    // The preparation answers its refs (not aborted yet) and the close task
+    // runs before the dialog has seen that answer.
+    h.preps[0]!.release(REFS);
+    const closing = h.closeTasks[0]!();
+    await closing;
+    await settle();
+    expect(h.starts).toEqual([]);
+    expect(h.discards).toEqual([["0123456789abcdef"]]);
+    expect(d.$("#ex-run")).toBeTruthy();
   });
 });

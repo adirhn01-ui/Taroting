@@ -172,11 +172,20 @@ describe("R1: a text without runs is untouched", () => {
 
 });
 
-describe("a video text carries its styled parts unused", () => {
-  it("asks only for its base font: a font only a styled part names is neither loaded nor reported", () => {
+describe("a video text draws its styled parts (0.9.6)", () => {
+  it("a video text asks for the fonts its styled parts name", () => {
     const g = gen({ fontFamily: "Arial", runs: [{ s: 0, e: 1, font: "Georgia", fontId: "lib:Gone" }] });
-    expect(videoFontRequests([{ generator: g }])).toEqual([]);
+    expect(videoFontRequests([{ generator: g }]).map((r) => r.id)).toEqual(["lib:Gone"]);
     const lib = gen({ fontFamily: "Arial", fontId: "lib:Base Sans", runs: [{ s: 0, e: 1, font: "Georgia", fontId: "lib:Gone" }] });
-    expect(videoFontRequests([{ generator: lib }]).map((r) => r.id)).toEqual(["lib:Base Sans"]);
+    expect(videoFontRequests([{ generator: lib }]).map((r) => r.id).sort()).toEqual(["lib:Base Sans", "lib:Gone"]);
+    // two texts naming the same part font ask for it once
+    expect(videoFontRequests([{ generator: g }, { generator: { ...g } }]).map((r) => r.id)).toEqual(["lib:Gone"]);
+  });
+
+  it("a right-to-left text, drawn in its base style, asks for its base font only", () => {
+    const he = gen({ text: "שלום", fontFamily: "Arial", runs: [{ s: 0, e: 1, font: "Georgia", fontId: "lib:Gone" }] });
+    expect(videoFontRequests([{ generator: he }])).toEqual([]);
+    const heLib = gen({ text: "שלום", fontFamily: "Arial", fontId: "lib:Base Sans", runs: [{ s: 0, e: 1, font: "Georgia", fontId: "lib:Gone" }] });
+    expect(videoFontRequests([{ generator: heLib }]).map((r) => r.id)).toEqual(["lib:Base Sans"]);
   });
 });

@@ -81,6 +81,39 @@ pub struct PalettePass {
     pub filter_complex: String,
 }
 
+/// Pictures of styled text generators (0.9.6), by media id. Each path is a
+/// file `text_raster` wrote itself. Empty for every project without a styled
+/// text, and then the build is byte-identical to before.
+#[derive(Debug, Clone, Default)]
+pub struct RasterTable(std::collections::HashMap<String, std::path::PathBuf>);
+
+impl RasterTable {
+    pub fn insert(&mut self, media_id: &str, path: std::path::PathBuf) {
+        self.0.insert(media_id.to_string(), path);
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(crate) fn get(&self, media_id: &str) -> Option<&std::path::PathBuf> {
+        self.0.get(media_id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn paths_for_test(&self) -> Vec<std::path::PathBuf> {
+        self.0.values().cloned().collect()
+    }
+
+    /// Delete every file (best effort). The job runs this when it ends, and a
+    /// refused start runs it at once.
+    pub fn remove_files(&self) {
+        for path in self.0.values() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 /// Sentinel argv entry replaced by `start_export` with either the inline
 /// filter string or the script path.
 pub const FILTER_PLACEHOLDER: &str = "\u{0}TAROTING_FILTER\u{0}";
@@ -847,8 +880,35 @@ fn register_clip_input(
     inputs: &mut Vec<InputEntry>,
     clip: &Clip,
     media: &MediaRef,
+    rasters: &RasterTable,
+    fps: &str,
 ) -> Result<ClipInput> {
     if let Some(gen) = &media.generator {
+        // A styled text the WebView drew (`text_raster`): a PNG at the media's
+        // own size, entering as a still does, but read at the export's own
+        // rate as the drawtext source is (`color=...:r={fps}`). image2 reads a
+        // still at 25 fps by default, and blend / alphamerge emit a frame per
+        // frame of their FIRST input, so a keyframed opacity or scale would
+        // otherwise step at 25 fps in a 60 fps export where the same text
+        // unstyled is smooth. Everything after the head (crop, opacity mask,
+        // scale, overlay) cannot tell it from the generator it replaces.
+        if let (Generator::Text { .. }, Some(path)) = (gen, rasters.get(&media.id)) {
+            let idx = inputs.len();
+            let mut flags: Vec<OsString> = vec![
+                "-framerate".into(),
+                fps.into(),
+                "-loop".into(),
+                "1".into(),
+                "-t".into(),
+                format!("{:.6}", clip.src_out - clip.src_in).into(),
+            ];
+            push_file_input(&mut flags);
+            inputs.push(InputEntry {
+                flags,
+                source: InputSource::File(path.clone().into_os_string()),
+            });
+            return Ok(ClipInput::File(idx));
+        }
         return Ok(ClipInput::Generated(gen.clone()));
     }
     let idx = inputs.len();
@@ -1073,7 +1133,7 @@ fn check_bitrates(spec: &ExportSpec) -> Result<()> {
 /* ------------------------------------------------------------------ */
 
 /// `build_with` for a project whose fonts need no resolving (every caller in
-/// the app goes through `build_with`; the tests pin the legacy path here).
+/// the app goes through `build_full`; the tests pin the legacy path here).
 #[cfg(test)]
 pub fn build(spec: &ExportSpec, encoders: &EncoderReport) -> Result<BuiltExport> {
     build_with(spec, encoders, &FontTable::new())
@@ -1081,7 +1141,21 @@ pub fn build(spec: &ExportSpec, encoders: &EncoderReport) -> Result<BuiltExport>
 
 /// `build` with the project's library / installed fonts already resolved
 /// (`start_export` does that off the UI thread). Pure: no font I/O here.
+/// The app itself goes through `build_full`; this is its no-picture form.
+#[cfg(test)]
 pub fn build_with(spec: &ExportSpec, encoders: &EncoderReport, fonts: &FontTable) -> Result<BuiltExport> {
+    build_full(spec, encoders, fonts, &RasterTable::default())
+}
+
+/// `build_with` plus the pictures of the project's styled texts (`rasters`,
+/// by media id). A text generator with a picture enters as that PNG instead of
+/// a drawtext source; with an empty table this is `build_with` exactly.
+pub fn build_full(
+    spec: &ExportSpec,
+    encoders: &EncoderReport,
+    fonts: &FontTable,
+    rasters: &RasterTable,
+) -> Result<BuiltExport> {
     let preset = &spec.preset;
 
     // --- validation -------------------------------------------------
@@ -1235,7 +1309,7 @@ pub fn build_with(spec: &ExportSpec, encoders: &EncoderReport, fonts: &FontTable
                 // so ffmpeg is not asked to open it at all.
                 continue;
             }
-            let input = register_clip_input(&mut inputs, clip, media)?;
+            let input = register_clip_input(&mut inputs, clip, media, rasters, &fps_str)?;
             segments.push(Segment::Clip(VideoSeg {
                 input,
                 clip: clip.clone(),
@@ -1272,7 +1346,7 @@ pub fn build_with(spec: &ExportSpec, encoders: &EncoderReport, fonts: &FontTable
                         clip.media_id
                     ))
                 })?;
-                let input = register_clip_input(&mut inputs, clip, media)?;
+                let input = register_clip_input(&mut inputs, clip, media, rasters, &fps_str)?;
                 layer.push(OverlayClip { input, clip: clip.clone() });
             }
             overlay_layers.push(layer);
@@ -3572,7 +3646,8 @@ mod tests {
             m.height = info.height;
             m.no_autorotate = info.no_autorotate;
             let mut inputs = Vec::new();
-            register_clip_input(&mut inputs, &clip("c1", "m1", 0.0, 0.0, 1.0), &m).unwrap();
+            register_clip_input(&mut inputs, &clip("c1", "m1", 0.0, 0.0, 1.0), &m, &RasterTable::default(), "60")
+                .unwrap();
             let InputSource::File(src) = &inputs[0].source;
             let bmp = dir.join("decoded.bmp");
             let out = crate::jobs::ffmpeg::command("ffmpeg")
@@ -3732,7 +3807,21 @@ mod tests {
                 gen_media("m1", Generator::Solid { color: "#00ff00".into() }, 854, 482),
                 speed,
             );
-            for (what, b) in [("image", &img), ("video", &vid), ("generator", &gen)] {
+            // A styled text's picture (0.9.6) enters as a still does.
+            let styled = {
+                let mut c = clip("c1", "m1", 0.0, 0.0, 4.0);
+                c.speed = speed;
+                let tl = timeline(1920, 1080, Rational { num: 30, den: 1 }, vec![vtrack(vec![c])]);
+                let m = gen_media("m1", text_gen("Arial", None, 40.0, false, false), 854, 482);
+                let mut t = RasterTable::default();
+                t.insert("m1", std::path::PathBuf::from(r"C:\Temp\taroting-text-rasters\0123456789abcdef.png"));
+                build_full(&spec(vec![m], tl, preset("mp4", "h264"), r"C:\o.mp4"), &enc(), &FontTable::new(), &t).unwrap()
+            };
+            let st = argstr(&styled);
+            let i = st.iter().position(|s| s == "-t").expect("-t on the picture input");
+            assert_eq!(st[i + 1], "4.000000", "picture source span at speed {speed}");
+            assert!(styled.filter_complex.contains(&format!("setpts=(PTS-STARTPTS)/{speed:.6}")), "{}", styled.filter_complex);
+            for (what, b) in [("image", &img), ("video", &vid), ("generator", &gen), ("styled text", &styled)] {
                 assert!(
                     (b.duration_sec - slot).abs() < 1e-9,
                     "{what} at speed {speed}: {} != {slot}", b.duration_sec
@@ -5942,6 +6031,302 @@ mod tests {
         )
         .unwrap();
         assert_eq!(String::from_utf8_lossy(&probe.stdout).trim(), "60");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /* -------- styled text pictures (0.9.6) -------- */
+
+    const RASTER: &str = r"C:\Temp\taroting-text-rasters\0123456789abcdef.png";
+
+    fn rasters(entries: &[(&str, &str)]) -> RasterTable {
+        let mut t = RasterTable::default();
+        for (id, path) in entries {
+            t.insert(id, std::path::PathBuf::from(path));
+        }
+        t
+    }
+
+    /// Everything a build hands on, for a byte-for-byte comparison.
+    fn snapshot(b: &BuiltExport) -> (Vec<OsString>, String, Vec<(String, String)>, Vec<(String, std::path::PathBuf)>, Vec<OsString>) {
+        (b.args.clone(), b.filter_complex.clone(), b.text_payloads.clone(), b.font_copies.clone(), b.sources.clone())
+    }
+
+    /// With no picture for a text, the build is the one before 0.9.6: an empty
+    /// table, and a table naming only media that are not text (a solid, a
+    /// video, an id nothing has), change nothing at all.
+    #[test]
+    fn a_raster_table_without_a_text_picture_builds_byte_identically() {
+        let mut fixtures = vec![
+            text_spec(vec![text_gen("Georgia", None, 48.0, false, false), text_gen("Arial", None, 96.0, true, true)]),
+        ];
+        // a keyframed text over a video, and a solid on top
+        let mut c = clip("c0", "g0", 0.0, 0.0, 3.0);
+        c.keyframes = Some(ClipKeyframes {
+            x: Some(vec![Keyframe { t: 0.0, v: -40.0 }, Keyframe { t: 3.0, v: 40.0 }]),
+            y: None,
+            scale: Some(vec![Keyframe { t: 0.0, v: 0.5 }, Keyframe { t: 3.0, v: 1.5 }]),
+            opacity: Some(vec![Keyframe { t: 0.0, v: 0.0 }, Keyframe { t: 3.0, v: 1.0 }]),
+        });
+        fixtures.push(spec(
+            vec![
+                gen_media("g0", text_gen("Segoe UI", None, 64.0, false, true), 618, 242),
+                gen_media("s1", Generator::Solid { color: "#00ff00".into() }, 300, 100),
+                media("v1", r"C:\v.mp4", 1918, 1078, true),
+            ],
+            timeline(
+                1280,
+                720,
+                Rational { num: 30000, den: 1001 },
+                vec![
+                    vtrack_id("top", vec![clip("cs", "s1", 1.0, 0.0, 1.0)]),
+                    vtrack_id("mid", vec![c]),
+                    vtrack_id("bot", vec![clip("cv", "v1", 0.0, 0.0, 3.0)]),
+                ],
+            ),
+            preset("mp4", "h264"),
+            r"C:\o.mp4",
+        ));
+        for s in &fixtures {
+            let before = snapshot(&build_with(s, &enc(), &FontTable::new()).unwrap());
+            let empty = snapshot(&build_full(s, &enc(), &FontTable::new(), &RasterTable::default()).unwrap());
+            assert!(before == empty, "an empty table changed the build");
+            let others = rasters(&[("s1", RASTER), ("v1", RASTER), ("nope", RASTER)]);
+            let other = snapshot(&build_full(s, &enc(), &FontTable::new(), &others).unwrap());
+            assert!(before == other, "a picture for a non-text media changed the build");
+        }
+    }
+
+    /// The `-i` index of the input that opens `path`, and the `n` argv entries
+    /// before the path (its flags, ending in `-i`).
+    fn input_of(a: &[String], path: &str, n: usize) -> (usize, Vec<String>) {
+        let at = a.iter().position(|s| s == path).unwrap_or_else(|| panic!("{path} not in {a:?}"));
+        assert_eq!(a[at - 1], "-i", "{a:?}");
+        let idx = a[..at].iter().filter(|s| *s == "-i").count() - 1;
+        (idx, a[at - n..at].to_vec())
+    }
+
+    /// The drawtext filter of a graph, from `drawtext=` to its `text_align`.
+    fn drawtext_of(fc: &str) -> &str {
+        let s = fc.find("drawtext=").expect("a drawtext");
+        let e = s + fc[s..].find("text_align=L+M").expect("its text_align");
+        &fc[s..e]
+    }
+
+    /// A styled text enters as its picture, read at the export's own rate; a
+    /// plain text beside it keeps its drawtext, and a picture clip keeps its
+    /// argv (no `-framerate`).
+    #[test]
+    fn a_styled_text_enters_as_its_picture_at_the_export_rate() {
+        let styled = gen_media("g0", text_gen("Georgia", None, 48.0, true, false), 618, 242);
+        let plain = gen_media("g1", Generator::Text {
+            text: "plain words".into(),
+            font_family: "Arial".into(),
+            font_id: None,
+            size_px: 40.0,
+            color: "#ffffff".into(),
+            bold: false,
+            italic: false,
+        }, 300, 70);
+        let still = image_media("p1", r"C:\pics\still.png");
+        let s = spec(
+            vec![styled, plain, still],
+            timeline(
+                1280,
+                720,
+                Rational { num: 30000, den: 1001 },
+                vec![
+                    vtrack_id("top", vec![clip("c0", "g0", 0.5, 0.0, 2.5)]),
+                    vtrack_id("mid", vec![clip("c1", "g1", 0.0, 0.0, 3.0)]),
+                    vtrack_id("bot", vec![clip("c2", "p1", 0.0, 0.0, 3.0)]),
+                ],
+            ),
+            preset("mp4", "h264"),
+            r"C:\o.mp4",
+        );
+        let b = build_full(&s, &enc(), &FontTable::new(), &rasters(&[("g0", RASTER)])).unwrap();
+        let a = argstr(&b);
+        let (idx, flags) = input_of(&a, RASTER, 9);
+        assert_eq!(
+            flags,
+            ["-framerate", "30000/1001", "-loop", "1", "-t", "2.500000", "-protocol_whitelist", "file", "-i"],
+            "{a:?}"
+        );
+        let fc = &b.filter_complex;
+        assert!(fc.contains(&format!("[{idx}:v]setpts=(PTS-STARTPTS)/1.000000")), "{fc}");
+        // one drawtext, the plain text's, on textfile 0
+        assert_eq!(fc.matches("drawtext=").count(), 1, "{fc}");
+        assert_eq!(b.text_payloads.len(), 1);
+        assert_eq!(b.text_payloads[0], (text_placeholder(0), "plain words".to_string()));
+        assert!(fc.contains(&text_placeholder(0)) && !fc.contains(&text_placeholder(1)), "{fc}");
+        // and that drawtext is exactly the one built without the picture (the
+        // plain text is emitted first in both, so it is textfile 0 in both)
+        let unstyled = build(&s, &enc()).unwrap();
+        assert_eq!(unstyled.text_payloads[0], (text_placeholder(0), "plain words".to_string()));
+        assert_eq!(drawtext_of(&unstyled.filter_complex), drawtext_of(fc), "the plain text's source changed");
+        // the picture clip's argv is untouched: exactly what the same spec
+        // builds without the table, and no -framerate but the picture's
+        let (_, still_flags) = input_of(&a, r"C:\pics\still.png", 8);
+        let (_, still_before) = input_of(&argstr(&unstyled), r"C:\pics\still.png", 8);
+        assert_eq!(still_flags, still_before);
+        assert_eq!(&still_flags[1..], ["-loop", "1", "-t", "3.000000", "-protocol_whitelist", "file", "-i"], "{a:?}");
+        assert_eq!(a.iter().filter(|s| *s == "-framerate").count(), 1, "{a:?}");
+        // the picture is a source to check before the export starts
+        assert!(b.sources.contains(&OsString::from(RASTER)), "{:?}", b.sources);
+        // the picture is used for ITS media only: the same table on a spec
+        // where g0 is a solid builds the solid
+        let mut s2 = s.clone();
+        s2.media[0].generator = Some(Generator::Solid { color: "#123456".into() });
+        let b2 = build_full(&s2, &enc(), &FontTable::new(), &rasters(&[("g0", RASTER)])).unwrap();
+        assert!(!argstr(&b2).contains(&RASTER.to_string()));
+    }
+
+    /// The animated opacity multiplies the picture's own alpha, exactly as it
+    /// does a drawtext text's.
+    #[test]
+    fn a_styled_text_with_opacity_keyframes_keeps_the_alpha_multiply() {
+        let g = gen_media("g0", text_gen("Georgia", None, 48.0, false, false), 318, 126);
+        let mut c = clip("c0", "g0", 0.0, 0.0, 3.0);
+        c.keyframes = Some(ClipKeyframes {
+            x: None, y: None, scale: None,
+            opacity: Some(vec![Keyframe { t: 0.0, v: 0.0 }, Keyframe { t: 3.0, v: 1.0 }]),
+        });
+        let s = spec(vec![g], timeline(1920, 1080, Rational { num: 60, den: 1 }, vec![vtrack(vec![c])]), preset("mp4", "h264"), r"C:\o.mp4");
+        let b = build_full(&s, &enc(), &FontTable::new(), &rasters(&[("g0", RASTER)])).unwrap();
+        let fc = &b.filter_complex;
+        assert!(!fc.contains("drawtext="), "{fc}");
+        assert!(fc.contains("[0:v]setpts="), "{fc}");
+        for needed in ["alphaextract", "blend=all_mode=multiply", "alphamerge"] {
+            assert!(fc.contains(needed), "{needed}: {fc}");
+        }
+        let a = argstr(&b);
+        assert!(a.windows(2).any(|w| w[0] == "-framerate" && w[1] == "60"), "{a:?}");
+    }
+
+    /// Every `-i`, the picture's included, is behind the file-only whitelist.
+    #[test]
+    fn a_styled_texts_picture_is_behind_the_file_only_whitelist() {
+        let g = gen_media("g0", text_gen("Arial", None, 48.0, false, false), 318, 126);
+        let v = media("m1", r"C:\clips\a.mp4", 1918, 1078, false);
+        let tl = timeline(
+            1280,
+            720,
+            Rational { num: 30, den: 1 },
+            vec![vtrack_id("top", vec![clip("t", "g0", 0.5, 0.0, 1.0)]), vtrack_id("bot", vec![clip("b", "m1", 0.0, 0.0, 2.0)])],
+        );
+        let b = build_full(&spec(vec![g, v], tl, preset("mp4", "h264"), r"C:\o.mp4"), &enc(), &FontTable::new(), &rasters(&[("g0", RASTER)]))
+            .unwrap();
+        let a = argstr(&b);
+        let inputs: Vec<usize> = a.iter().enumerate().filter(|(_, s)| *s == "-i").map(|(i, _)| i).collect();
+        assert_eq!(inputs.len(), 2, "{a:?}");
+        assert!(inputs.iter().any(|&i| a[i + 1] == RASTER), "{a:?}");
+        for i in inputs {
+            assert_eq!(&a[i - 2..i], INPUT_PROTOCOL_ARGS, "input {} is not behind the whitelist: {a:?}", a[i + 1]);
+        }
+    }
+
+    /// The rate-parity check on the real sidecar: a 160x40 picture, red on its
+    /// left half and transparent on its right, fades 1 -> 0 over a second on a
+    /// blue solid in a 60 fps export. The output is exactly a second long, the
+    /// right half shows the solid throughout, the left half starts red and
+    /// ends near the solid, and the fade changes on EVERY output frame: read
+    /// at image2's default 25 fps the blend would repeat frames (at most 13
+    /// distinct levels in the first 30 frames instead of 30).
+    #[test]
+    fn real_ffmpeg_a_styled_text_picture_fades_at_the_export_rate() {
+        let dir = case_dir("styled text rate");
+        let png = dir.join("styled text.png");
+        ffmpeg_ok(&[
+            "-y", "-hide_banner", "-f", "lavfi", "-i", "color=c=red:s=160x40",
+            "-vf", "format=rgba,geq=r='255':g='0':b='0':a='if(lt(X,80),255,0)'",
+            "-frames:v", "1", png.to_str().unwrap(),
+        ]);
+        let base = gen_media("base", Generator::Solid { color: "#0000ff".into() }, 640, 360);
+        let text = gen_media("g0", text_gen("Arial", None, 30.0, false, false), 160, 40);
+        let mut top = clip("t", "g0", 0.0, 0.0, 1.0);
+        top.keyframes = Some(ClipKeyframes {
+            x: None, y: None, scale: None,
+            opacity: Some(vec![Keyframe { t: 0.0, v: 1.0 }, Keyframe { t: 1.0, v: 0.0 }]),
+        });
+        let tl = timeline(
+            640,
+            360,
+            Rational { num: 60, den: 1 },
+            vec![vtrack_id("top", vec![top]), vtrack_id("bot", vec![clip("b", "base", 0.0, 0.0, 1.0)])],
+        );
+        let out = dir.join("fade.mp4");
+        let mut p = preset("mp4", "h264");
+        p.fps = FpsPreset::Custom(60.0);
+        let s = spec(vec![base, text], tl, p, &out.to_string_lossy());
+        let table = rasters(&[("g0", &png.to_string_lossy())]);
+        // the preset asks for software, so this does not depend on the GPU
+        let b = build_full(&s, &enc(), &FontTable::new(), &table).unwrap();
+        assert!(b.text_payloads.is_empty());
+        encode_built(&b, &out);
+
+        let dur: f64 = String::from_utf8_lossy(
+            &crate::jobs::ffmpeg::run(
+                "ffprobe",
+                &["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=duration", "-of", "default=nw=1:nk=1", out.to_str().unwrap()],
+            )
+            .unwrap()
+            .stdout,
+        )
+        .trim()
+        .parse()
+        .unwrap();
+        assert!((dur - 1.0).abs() < 1.0 / 60.0 + 1e-6, "duration {dur}");
+
+        // Every frame as rgb24.
+        let raw = crate::jobs::ffmpeg::command("ffmpeg")
+            .unwrap()
+            .args(["-hide_banner", "-loglevel", "error", "-i"])
+            .arg(&out)
+            .args(["-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
+            .output()
+            .unwrap()
+            .stdout;
+        let frame = 640 * 360 * 3;
+        assert_eq!(raw.len() % frame, 0);
+        let frames: Vec<&[u8]> = raw.chunks(frame).collect();
+        assert!(frames.len() >= 59, "{} frames", frames.len());
+        // Where the red half landed on frame 0.
+        let f0 = frames[0];
+        let red = |px: &[u8], i: usize| px[i] > 200 && px[i + 1] < 80 && px[i + 2] < 80;
+        let (mut x0, mut y0, mut x1, mut y1) = (640usize, 360usize, 0usize, 0usize);
+        for y in 0..360 {
+            for x in 0..640 {
+                if red(f0, (y * 640 + x) * 3) {
+                    x0 = x0.min(x);
+                    y0 = y0.min(y);
+                    x1 = x1.max(x);
+                    y1 = y1.max(y);
+                }
+            }
+        }
+        assert!(x1 > x0 + 20 && y1 > y0 + 10, "no red half on frame 0: {x0},{y0} {x1},{y1}");
+        let w = x1 - x0 + 1;
+        // inset by 3 px against chroma bleed at the edges
+        let mean = |px: &[u8], xs: std::ops::Range<usize>, ch: usize| -> f64 {
+            let (mut sum, mut n) = (0u64, 0u64);
+            for y in y0 + 3..y1 - 2 {
+                for x in xs.clone() {
+                    sum += px[(y * 640 + x) * 3 + ch] as u64;
+                    n += 1;
+                }
+            }
+            sum as f64 / n as f64
+        };
+        let left = x0 + 3..x1 - 2;
+        let right = x1 + 4..(x1 + w - 3).min(640);
+        for (i, f) in frames.iter().enumerate() {
+            assert!(mean(f, right.clone(), 2) > 180.0 && mean(f, right.clone(), 0) < 60.0, "right half not the solid at frame {i}");
+        }
+        assert!(mean(frames[0], left.clone(), 0) > 200.0, "the left half starts red");
+        let last = frames[frames.len() - 1];
+        assert!(mean(last, left.clone(), 0) < 40.0 && mean(last, left.clone(), 2) > 180.0, "the left half ends near the solid");
+        let levels: std::collections::BTreeSet<i64> =
+            frames[..30].iter().map(|f| mean(f, left.clone(), 0).round() as i64).collect();
+        assert!(levels.len() >= 24, "the fade repeats frames: {} distinct levels {levels:?}", levels.len());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

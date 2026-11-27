@@ -398,6 +398,8 @@ fn main() {
         .manage(crash::Notes::default())
         // An empty map until an image save begins: no thread, no timer.
         .manage(Arc::new(image_save::ImageSaves::default()))
+        // An empty map and a timestamp until an export with a styled text.
+        .manage(Arc::new(export::text_raster::TextRasters::default()))
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { .. } = event {
                 os::on_close_requested(window, &window.state::<os::CloseWatch>());
@@ -438,6 +440,8 @@ fn main() {
             hw::detect_encoders,
             export::estimate::estimate_export,
             export::start_export,
+            export::text_raster::export_text_raster,
+            export::text_raster::export_text_raster_discard,
             export::export_failure_report,
             export::system_font_path,
             fonts::fonts_list,

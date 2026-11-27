@@ -12,7 +12,8 @@ import type { JobDone, JobFailed, JobProgress } from "../../core/ipc";
 import { ProjectSession, settingsStore, updateSettings } from "../../core/session";
 import { timelineDuration } from "../../core/time";
 import { fontDisplayName, fontRequestOf } from "../../core/font-id";
-import type { ExportPreset, FontFamily, FontId, FontRequest, Generator, ProjectFile, ResolutionPreset } from "../../core/types";
+import { activeRuns } from "../../core/gen-text-runs";
+import type { ExportPreset, FontFamily, FontId, FontRequest, Generator, MediaRef, ProjectFile, ResolutionPreset } from "../../core/types";
 import { detailPane, recentErrors, recordError } from "../../ui/errors";
 import { focusFirst, trapTab } from "../../ui/focus";
 import { icon } from "../../ui/icons";
@@ -21,6 +22,7 @@ import {
   cancelJob,
   clearTaskbarProgress,
   detectEncoders,
+  discardTextRasters,
   estimateExport,
   pathExists,
   revealInExplorer,
@@ -29,6 +31,7 @@ import {
   startExport,
   type EncoderReport,
   type ExportSpec,
+  type TextRasterRef,
 } from "./export-ipc";
 
 type Format = ExportPreset["format"];
@@ -306,6 +309,13 @@ export function nothingToExport(p: ProjectFile): string | null {
   return p.timeline.tracks.every((t) => t.clips.length === 0) ? "Add a clip to the timeline first." : null;
 }
 
+/** Whether some text in the project has styled parts the export must draw as
+ *  a picture (core/gen-text-runs `activeRuns`). False for every project
+ *  without one, and then the export runs exactly as it always did. */
+export function hasStyledText(media: readonly MediaRef[]): boolean {
+  return media.some((m) => m.generator?.type === "text" && activeRuns(m.generator) !== undefined);
+}
+
 /**
  * Whether the export will carry any sound: some placed clip is audible. The
  * exact rule of the backend's `clip_audible` (media has audio, the clip is
@@ -430,6 +440,9 @@ export function unsupportedTextSamples(p: Pick<ProjectFile, "media" | "timeline"
   for (const m of p.media) {
     const g = m.generator;
     if (g?.type !== "text" || !used.has(m.id) || typeof g.text !== "string") continue;
+    // A styled text is exported as a picture the WebView draws, which borrows
+    // a missing glyph exactly as the stage does: no empty boxes to warn about.
+    if (activeRuns(g)) continue;
     // A font from the library or this PC is not in the table: it is checked
     // against its real file instead (libraryFontTextCheck).
     if (fontRequestOf(g.fontFamily, g.fontId, g.bold, g.italic) !== null) continue;
@@ -476,6 +489,9 @@ export function libraryFontTexts(p: Pick<ProjectFile, "media" | "timeline">): { 
   for (const m of p.media) {
     const g = m.generator;
     if (g?.type !== "text" || !used.has(m.id) || typeof g.text !== "string") continue;
+    // Drawn by the WebView (see unsupportedTextSamples): no font file of its
+    // own goes to the export, so there is nothing to check it against.
+    if (activeRuns(g)) continue;
     const req = fontRequestOf(g.fontFamily, g.fontId, g.bold, g.italic);
     if (req) out.push({ gen: g, req });
   }
@@ -929,6 +945,10 @@ export function openExportDialog(ctx: { session: ProjectSession }): () => void {
   /** Set by the window close. A run still registering its job listener (before
    *  startExport was even called) sees it and never starts the job at all. */
   let closeCanceled = false;
+  /** True while the pictures of styled texts are being drawn, before any job
+   *  exists; `prepCanceled` is the progress view's Cancel pressed then. */
+  let preparing = false;
+  let prepCanceled = false;
   const runHold = createExportRunHold(session, registerCloseTask, async () => {
     closeCanceled = true;
     if (jobId === null && starting) await starting.catch(() => {});
@@ -1615,32 +1635,84 @@ export function openExportDialog(ctx: { session: ProjectSession }): () => void {
 
     if (closeCanceled) {
       // The window is closing; there is no job to cancel yet, so start none.
-      exporting = false;
-      runHold.release();
-      if (unlistenJobs) {
-        unlistenJobs();
-        unlistenJobs = null;
-      }
+      finishWithoutJob();
       // Back to the form, not a progress view with nothing behind it, in case
       // the window stays after all.
       renderForm();
       return;
     }
 
+    // A text with styled parts is exported as a picture the WebView draws
+    // (text-rasters, loaded only for such a project). Without one nothing
+    // here runs and start_export gets `{ spec }`, as it always did.
+    let textRasters: TextRasterRef[] = [];
+    if (hasStyledText(live.media)) {
+      prepCanceled = false;
+      preparing = true;
+      const prep = import("./text-rasters").then((m) =>
+        m.prepareTextRasters(live.media, live.timeline, () => closed || closeCanceled || prepCanceled),
+      );
+      // A window close waits for this, then sees closeCanceled.
+      starting = prep;
+      let got: TextRasterRef[] | null;
+      try {
+        got = await prep;
+      } catch (e) {
+        finishWithoutJob();
+        // Canceled while the failing picture was being drawn: the user asked
+        // for the form back, not for the reason a picture they dropped failed.
+        if (prepCanceled || closeCanceled) {
+          if (prepCanceled) toast.info("Export canceled");
+          renderForm();
+        } else renderError(errorDetail(e), []);
+        return;
+      } finally {
+        preparing = false;
+        starting = null;
+      }
+      if (got === null) {
+        finishWithoutJob();
+        if (prepCanceled) toast.info("Export canceled");
+        renderForm();
+        return;
+      }
+      textRasters = got;
+      // A window close can land after the preparation's last check but before
+      // its promise settled: the close task then awaited the preparation, saw
+      // no job id and returned, so nothing would cancel a job started below.
+      // Without styled text there is no await between the check above and
+      // startExport; this keeps that guarantee.
+      if (closeCanceled) {
+        void discardTextRasters(textRasters.map((r) => r.key)).catch(() => {});
+        finishWithoutJob();
+        renderForm();
+        return;
+      }
+    }
+
     try {
-      const pending = startExport(spec);
+      const pending = textRasters.length > 0 ? startExport(spec, textRasters) : startExport(spec);
       starting = pending;
       jobId = await pending;
     } catch (e) {
-      exporting = false;
-      runHold.release();
-      if (unlistenJobs) {
-        unlistenJobs();
-        unlistenJobs = null;
-      }
+      // The backend deletes what it took when it refuses; this is for a
+      // refusal before it took them.
+      if (textRasters.length > 0) void discardTextRasters(textRasters.map((r) => r.key)).catch(() => {});
+      finishWithoutJob();
       renderError(errorDetail(e), []);
     } finally {
       starting = null;
+    }
+  }
+
+  /** A run that ends before any job exists: the dialog is free again, the
+   *  session's hold is released and the job listener dropped. */
+  function finishWithoutJob(): void {
+    exporting = false;
+    runHold.release();
+    if (unlistenJobs) {
+      unlistenJobs();
+      unlistenJobs = null;
     }
   }
 
@@ -1716,7 +1788,12 @@ export function openExportDialog(ctx: { session: ProjectSession }): () => void {
   }
 
   async function onCancelExport(): Promise<void> {
-    if (jobId === null) return;
+    if (jobId === null) {
+      // Still drawing styled texts: the preparation sees this at its next
+      // step, discards what it handed over and returns to the form.
+      if (preparing) prepCanceled = true;
+      return;
+    }
     const id = jobId;
     try {
       await cancelJob(id);

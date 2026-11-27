@@ -8,22 +8,24 @@
 //  - a preloaded element is adopted after a still, a long gap or a loop wrap;
 //  - a <video> error reaches the media manager (id, url, code), but only
 //    while still current;
-//  - the text layer keeps the export's 1.25 line height;
+//  - the text layer keeps the export's 1.25 line height, and a text with
+//    styled parts is drawn as rows once per content, never per tick;
 //  - the per-tick queries stop allocating where they safely can;
 //  - a damaged video's unreadable section is covered (or labelled) on stage,
 //    at no per-tick cost when nothing damaged is on it;
 //  - a repaired copy swapped in mid-playback reloads at the playhead and
 //    plays on.
 
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { sourceTime, timelineTime } from "../../core/time";
-import type { Clip, MediaRef } from "../../core/types";
+import type { Clip, Generator, MediaRef, PdfTextRun } from "../../core/types";
 import { cssFont } from "../media/generators";
 import type { DamageState, MediaState } from "../media/media";
 import { PlaybackEngine } from "./engine";
 import { NUDGE_SEC, Scheduler, slaveRate } from "./scheduler";
 import {
   clipOf,
+  fakeDomDocument,
   fakeMedia,
   fakeStage,
   manualFrames,
@@ -534,6 +536,108 @@ describe("text layer styling", () => {
     expect(gen.style.font).toBe(cssFont(g));
     // the shorthand reset is modelled by the fake style, as a browser does it
     expect(gen.style.lineHeight).toBe("1.25");
+    // a plain text is one text node, never rows
+    expect(gen.childNodes).toHaveLength(1);
+    expect(gen.replaceChildrenCalls + gen.appendChildCalls).toBe(0);
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/* 0.9.6 — a text with styled parts on the stage                       */
+/* ------------------------------------------------------------------ */
+
+describe("a styled text layer", () => {
+  let dom: ReturnType<typeof fakeDomDocument>;
+  beforeEach(() => {
+    dom = fakeDomDocument();
+    vi.stubGlobal("document", dom.doc);
+  });
+  afterEach(() => vi.unstubAllGlobals());
+
+  const textGen = (runs: PdfTextRun[] | undefined, text = "Hello world"): Generator => ({
+    type: "text",
+    text,
+    fontFamily: "Arial",
+    sizePx: 40,
+    color: "#ffffff",
+    bold: false,
+    italic: false,
+    ...(runs ? { runs } : {}),
+  });
+  const textMedia = (id: string, g: Generator): MediaRef => ({
+    id, path: "", size: 0, mtimeMs: 0, kind: "image", duration: 10,
+    width: 240, height: 50, hasAudio: false, generator: g,
+  });
+  const RED: PdfTextRun[] = [{ s: 6, e: 11, c: "#ff3300" }];
+
+  /** One video track: the given media, each clip 2 s long, back to back. */
+  function stageOf(media: MediaRef[], clips: Clip[]) {
+    let project = projectOf(media, [clips]);
+    const stage = fakeStage();
+    const sched = new Scheduler(stage, () => project, fakeMedia({}));
+    return { sched, stage, set: (p: typeof project) => (project = p), gen: () => stage.sets[0]!.gen };
+  }
+
+  it("draws one row with a span per style", () => {
+    const m = textMedia("m-styled", textGen(RED));
+    const s = stageOf([m], [clipOf(m, 0, 0, 2, 1)]);
+    s.sched.activate(1, false);
+    const gen = s.gen();
+    expect(gen.replaceChildrenCalls).toBe(1);
+    expect(gen.appendChildCalls).toBe(1);
+    const spans = gen.children[0]!.children;
+    expect(spans.map((sp) => [sp.textContent, sp.style.color])).toEqual([["Hello ", "#ffffff"], ["world", "#ff3300"]]);
+    // the box keeps the base font as before (the 1.25 strut)
+    expect(gen.style.lineHeight).toBe("1.25");
+  });
+
+  it("fills once per content: a re-activation draws nothing, a change of styles only redraws", () => {
+    const m = textMedia("m-styled", textGen(RED));
+    const s = stageOf([m], [clipOf(m, 0, 0, 2, 1)]);
+    s.sched.activate(1, false);
+    s.sched.activate(1.5, false);
+    expect(s.gen().replaceChildrenCalls).toBe(1);
+    // only the runs differ: the content key must see them
+    const m2 = { ...m, generator: textGen([{ s: 0, e: 5, c: "#00ff00" }]) };
+    s.set(projectOf([m2], [[clipOf(m2, 0, 0, 2, 1)]]));
+    s.sched.activate(1.5, false);
+    expect(s.gen().replaceChildrenCalls).toBe(2);
+    expect(s.gen().children[0]!.children.map((sp) => sp.style.color)).toEqual(["#00ff00", "#ffffff"]);
+  });
+
+  it("leaves no rows behind when the layer switches to a solid", () => {
+    const m = textMedia("m-styled", textGen(RED));
+    const solid = textMedia("m-solid", { type: "solid", color: "#123456" });
+    const s = stageOf([m, solid], [clipOf(m, 0, 0, 2, 1), clipOf(solid, 2, 0, 2, 1)]);
+    s.sched.activate(1, false);
+    expect(s.gen().children).toHaveLength(1);
+    s.sched.activate(3, false);
+    expect(s.gen().childNodes).toEqual([]);
+  });
+
+  it("never touches the content per tick, keyframes or not", () => {
+    const m = textMedia("m-styled", textGen(RED));
+    const clip: Clip = {
+      ...clipOf(m, 0, 0, 5, 1),
+      keyframes: { scale: [{ t: 0, v: 0.8 }, { t: 5, v: 1.2 }], opacity: [{ t: 0, v: 1 }, { t: 5, v: 0.4 }] },
+    };
+    const s = stageOf([m], [clip]);
+    s.sched.activate(0.5, true);
+    const gen = s.gen();
+    const counts = (): number[] => [gen.replaceChildrenCalls, gen.appendChildCalls, dom.created.length];
+    const after = counts();
+    const firstPose = gen.style.transform;
+    for (let i = 0; i < 100; i++) s.sched.animate(0.5 + (i * 4) / 99);
+    expect(counts()).toEqual(after);
+    // the ticks did pose the layer (the scale keyframes moved it)
+    expect(gen.style.transform).not.toBe(firstPose);
+  });
+
+  it("fills once through a scrub inside the clip", () => {
+    const m = textMedia("m-styled", textGen(RED));
+    const s = stageOf([m], [clipOf(m, 0, 0, 5, 1)]);
+    for (let i = 0; i < 50; i++) s.sched.activate(0.05 + i * 0.09, false, true);
+    expect(s.gen().replaceChildrenCalls).toBe(1);
   });
 });
 

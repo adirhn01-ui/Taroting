@@ -6,6 +6,7 @@ pub mod builder;
 pub mod claims;
 pub mod estimate;
 pub mod model;
+pub mod text_raster;
 
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
@@ -787,9 +788,20 @@ fn plan_export(spec: &ExportSpec, encoders: &hw::EncoderReport) -> Result<BuiltE
 }
 
 /// `plan_export` with the project's fonts already resolved.
+#[cfg(test)]
 fn plan_export_with(spec: &ExportSpec, encoders: &hw::EncoderReport, fonts: &builder::FontTable) -> Result<BuiltExport> {
+    plan_export_full(spec, encoders, fonts, &builder::RasterTable::default())
+}
+
+/// `plan_export_with` with the pictures of the project's styled texts.
+fn plan_export_full(
+    spec: &ExportSpec,
+    encoders: &hw::EncoderReport,
+    fonts: &builder::FontTable,
+    rasters: &builder::RasterTable,
+) -> Result<BuiltExport> {
     refuse_unusable_destination(&spec.out_path)?;
-    let built = builder::build_with(spec, encoders, fonts)?;
+    let built = builder::build_full(spec, encoders, fonts, rasters)?;
     refuse_overwriting_a_source(&spec.out_path, &spec.media)?;
     refuse_missing_sources(&built.sources)?;
     Ok(built)
@@ -850,6 +862,9 @@ struct Prepared {
     part: PathBuf,
     /// The fonts the plan was built with, kept for a software retry.
     fonts: builder::FontTable,
+    /// The styled texts' pictures the plan reads, kept for a software retry
+    /// (they are not attempt temps) and deleted when the job ends.
+    rasters: builder::RasterTable,
 }
 
 /// Everything `start_export` does before the job exists, in the order that
@@ -857,23 +872,47 @@ struct Prepared {
 /// installed fonts (nothing to do without a `fontId`), plan (pure), compose
 /// (pure, incl. the command-line length), claim `<out>.part`, write the temp
 /// files.
+#[cfg(test)]
 fn prepare_export(spec: &ExportSpec, encoders: &hw::EncoderReport, temp: &Path) -> Result<Prepared> {
-    prepare_export_with(spec, encoders, resolve_fonts(spec, crate::fonts::resolve_face), temp)
+    prepare_export_rastered(spec, encoders, temp, builder::RasterTable::default())
+}
+
+/// `prepare_export` with the pictures of the project's styled texts. The
+/// pictures are not deleted here on a refusal: the caller owns them.
+fn prepare_export_rastered(
+    spec: &ExportSpec,
+    encoders: &hw::EncoderReport,
+    temp: &Path,
+    rasters: builder::RasterTable,
+) -> Result<Prepared> {
+    prepare_export_full(spec, encoders, resolve_fonts(spec, crate::fonts::resolve_face), temp, rasters)
 }
 
 /// `prepare_export` with the font table given (the tests inject one).
+#[cfg(test)]
 fn prepare_export_with(
     spec: &ExportSpec,
     encoders: &hw::EncoderReport,
     fonts: builder::FontTable,
     temp: &Path,
 ) -> Result<Prepared> {
-    let built = plan_export_with(spec, encoders, &fonts)?;
+    prepare_export_full(spec, encoders, fonts, temp, builder::RasterTable::default())
+}
+
+/// `prepare_export_with` plus the styled texts' pictures.
+fn prepare_export_full(
+    spec: &ExportSpec,
+    encoders: &hw::EncoderReport,
+    fonts: builder::FontTable,
+    temp: &Path,
+    rasters: builder::RasterTable,
+) -> Result<Prepared> {
+    let built = plan_export_full(spec, encoders, &fonts, &rasters)?;
     let plan = compose(&built, &spec.out_path, temp)?;
     let part = PathBuf::from(format!("{}.part", spec.out_path));
     claim_part(&part)?;
     match plan.materialize() {
-        Ok(temps) => Ok(Prepared { plan, temps, part, fonts }),
+        Ok(temps) => Ok(Prepared { plan, temps, part, fonts, rasters }),
         Err(e) => {
             let _ = std::fs::remove_file(&part);
             claims::release(&part);
@@ -948,7 +987,7 @@ fn run_export(
     canceled: &dyn Fn() -> bool,
     forget: &dyn Fn(&str),
 ) -> Outcome {
-    let Prepared { plan, temps, fonts, .. } = prepared;
+    let Prepared { plan, temps, fonts, rasters, .. } = prepared;
     let result = run_plan(&plan, temps, run);
     let first = Outcome {
         result,
@@ -971,7 +1010,9 @@ fn run_export(
 
     let mut soft = spec.clone();
     soft.preset.use_hardware = false;
-    let retry = builder::build_with(&soft, &hw::software_report(), &fonts)
+    // The pictures are still on disk: they are not in `plan.temps`, so the
+    // first attempt's cleanup left them for this one.
+    let retry = builder::build_full(&soft, &hw::software_report(), &fonts, &rasters)
         .and_then(|built| compose(&built, &soft.out_path, temp))
         .and_then(|plan| plan.materialize().map(|temps| (plan, temps)));
     match retry {
@@ -985,6 +1026,25 @@ fn run_export(
         // failure, which is the one that actually ran.
         Err(_) => first,
     }
+}
+
+/// The job's body: `run_export`, then the styled texts' pictures deleted
+/// whatever the outcome (done, failed or canceled). `run_export` consumes the
+/// prepared export, so the table (a few paths) is cloned first.
+fn run_export_job(
+    spec: &ExportSpec,
+    prepared: Prepared,
+    temp: &Path,
+    run: &mut dyn FnMut(Vec<OsString>, Option<f64>) -> std::result::Result<(), JobFailure>,
+    canceled: &dyn Fn() -> bool,
+    forget: &dyn Fn(&str),
+) -> Outcome {
+    let rasters = prepared.rasters.clone();
+    let outcome = run_export(spec, prepared, temp, run, canceled, forget);
+    if !rasters.is_empty() {
+        rasters.remove_files();
+    }
+    outcome
 }
 
 /// ffmpeg's words for a failure that is NOT the encoder's, whatever else the
@@ -1066,19 +1126,50 @@ fn encoder_failure(failure: &JobFailure, encoder: &str) -> bool {
 /// as a cold probe takes — seconds of test encodes), checks every source on
 /// disk (an unreachable share hangs that) and writes the temp files. The
 /// window froze for all of it.
+///
+/// `text_rasters` (the JS key `textRasters`) names the pictures of the
+/// project's styled texts, put beforehand by `export_text_raster`. It is
+/// optional on the wire: `{ spec }` alone is every export without one.
 #[tauri::command]
 pub async fn start_export(
     app: AppHandle,
     jobs: State<'_, Arc<Jobs>>,
+    rasters: State<'_, Arc<text_raster::TextRasters>>,
     spec: ExportSpec,
+    text_rasters: Option<Vec<text_raster::TextRasterRef>>,
 ) -> Result<JobId> {
     let jobs = Arc::clone(&jobs);
-    tauri::async_runtime::spawn_blocking(move || start_export_blocking(app, jobs, spec))
+    let rasters = Arc::clone(&rasters);
+    tauri::async_runtime::spawn_blocking(move || start_export_blocking(app, jobs, &rasters, spec, text_rasters))
         .await
         .map_err(|e| AppError::Ffmpeg(format!("the export could not start: {e}")))?
 }
 
-fn start_export_blocking(app: AppHandle, jobs: Arc<Jobs>, spec: ExportSpec) -> Result<JobId> {
+/// `start_export`'s steps before the job exists. First every named picture
+/// moves out of the waiting store into this export's table, or the export is
+/// refused with all of them deleted (nothing is locked or read for an export
+/// without styled text). Then `prepare` (`prepare_export_rastered`; the tests
+/// inject a font table); a refusal there deletes the pictures too, so a
+/// refused export leaves none behind.
+fn prepare_started(
+    state: &text_raster::TextRasters,
+    spec: &ExportSpec,
+    refs: Option<Vec<text_raster::TextRasterRef>>,
+    encoders: &hw::EncoderReport,
+    temp: &Path,
+    prepare: impl FnOnce(&ExportSpec, &hw::EncoderReport, &Path, builder::RasterTable) -> Result<Prepared>,
+) -> Result<Prepared> {
+    let rasters = text_raster::rasters_for(state, spec, refs)?;
+    prepare(spec, encoders, temp, rasters.clone()).inspect_err(|_| rasters.remove_files())
+}
+
+fn start_export_blocking(
+    app: AppHandle,
+    jobs: Arc<Jobs>,
+    state: &text_raster::TextRasters,
+    spec: ExportSpec,
+    refs: Option<Vec<text_raster::TextRasterRef>>,
+) -> Result<JobId> {
     // Only an export that asked for hardware needs to know what this machine
     // has; a software one never waits on (or starts) the probe.
     let encoders = if spec.preset.use_hardware {
@@ -1089,7 +1180,7 @@ fn start_export_blocking(app: AppHandle, jobs: Arc<Jobs>, spec: ExportSpec) -> R
     let temp = std::env::temp_dir();
     // Before the job exists: every refusal surfaces here, from the dialog's
     // own await, and leaves nothing on disk.
-    let prepared = prepare_export(&spec, &encoders, &temp)?;
+    let prepared = prepare_started(state, &spec, refs, &encoders, &temp, prepare_export_rastered)?;
 
     let handle = jobs.allocate(JobKind::Export);
     let job_id = handle.id;
@@ -1106,7 +1197,7 @@ fn start_export_blocking(app: AppHandle, jobs: Arc<Jobs>, spec: ExportSpec) -> R
                 let mut run = |args: Vec<OsString>, total: Option<f64>| {
                     jobs::execute_ffmpeg(&app, &handle, args, total, Some(&temp))
                 };
-                run_export(&spec, prepared, &temp, &mut run, &|| handle.is_canceled(), &hw::invalidate)
+                run_export_job(&spec, prepared, &temp, &mut run, &|| handle.is_canceled(), &hw::invalidate)
             };
             let Outcome { result, hw_fallback, argv, filter_complex } = outcome;
 
@@ -4061,6 +4152,209 @@ mod e2e {
         run_built_in(&built, &out_s, &part, &dir);
         let text_band = yavg(&part, 0.5, 0, 130, 640, 100);
         assert!(text_band > 5.0, "the text must render: {text_band}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /* -------- (14) styled text pictures (0.9.6) -------- */
+
+    fn styled_text_media(id: &str, w: u32, h: u32) -> MediaRef {
+        MediaRef {
+            id: id.into(), path: "Text".into(), size: 0, mtime_ms: 0,
+            kind: "image".into(), duration: 0.0, fps: None,
+            width: Some(w), height: Some(h),
+            container: None, vcodec: None, acodec: None, pix_fmt: None,
+            bit_depth: None, has_audio: false, audio_rate: None, audio_channels: None,
+            generator: Some(Generator::Text {
+                text: "Hello world".into(), font_family: "Arial".into(), font_id: None, size_px: 40.0,
+                color: "#ffffff".into(), bold: false, italic: false,
+            }),
+            no_autorotate: None,
+            drop_inband_headers: None,
+        }
+    }
+
+    /// One styled text over a solid, its picture put into `store`; answers
+    /// the spec and the refs `start_export` would be handed.
+    fn styled_spec(dir: &Path, store: &text_raster::TextRasters, hardware: bool) -> (ExportSpec, Vec<text_raster::TextRasterRef>) {
+        let key = store.put_for_test(&text_raster::tests::png_head(160, 40), 160, 40);
+        let tl = Timeline {
+            fps: Rational { num: 30, den: 1 }, width: 640, height: 360,
+            tracks: vec![vtrack("top", vec![clip_at("t", "txt", 0.0, 0.0, 1.0)]), vtrack("bot", vec![clip_at("b", "base", 0.0, 0.0, 1.0)])],
+            markers: vec![],
+        };
+        let mut preset = preset_640(30.0);
+        preset.use_hardware = hardware;
+        let spec = ExportSpec {
+            kind: None,
+            media: vec![solid_media("base", "#000000"), styled_text_media("txt", 160, 40)],
+            timeline: tl,
+            preset,
+            out_path: dir.join("styled.mp4").to_string_lossy().into_owned(),
+        };
+        (spec, vec![text_raster::TextRasterRef { media_id: "txt".into(), key }])
+    }
+
+    /// A hardware failure is redone in software from the SAME picture (it is
+    /// not one of the attempt's temp files), and the job body deletes the
+    /// picture once the job is over. The runner is scripted: nothing encodes.
+    #[test]
+    fn a_styled_texts_picture_outlives_the_hardware_attempt_and_goes_with_the_job() {
+        let dir = case_dir("styled retry");
+        let store = text_raster::TextRasters::in_dir(dir.join("rasters"), 1 << 20);
+        let (spec, refs) = styled_spec(&dir, &store, true);
+        let report = crate::hw::EncoderReport {
+            h264: "h264_nvenc".into(), hevc: "libx265".into(), av1: "libsvtav1".into(), detail: vec![],
+        };
+        let prepared =
+            prepare_started(&store, &spec, Some(refs), &report, &dir, |s, e, t, r| prepare_export_full(s, e, builder::FontTable::new(), t, r))
+                .unwrap();
+        let picture = std::path::PathBuf::from(prepared.rasters.paths_for_test()[0].clone());
+        assert!(picture.exists());
+        let seen = std::cell::RefCell::new(Vec::<(bool, bool)>::new());
+        let mut run = |args: Vec<OsString>, _total: Option<f64>| {
+            let names_it = args.iter().any(|a| Path::new(a) == picture);
+            seen.borrow_mut().push((names_it, picture.exists()));
+            if seen.borrow().len() == 1 {
+                Err(JobFailure {
+                    message: "ffmpeg exited with exit code: 0xffffffea".into(),
+                    log_tail: vec!["[h264_nvenc @ 0x1] OpenEncodeSessionEx failed: unsupported device (2)".into()],
+                })
+            } else {
+                Ok(())
+            }
+        };
+        let outcome = run_export_job(&spec, prepared, &dir, &mut run, &|| false, &|_| {});
+        assert!(outcome.result.is_ok() && outcome.hw_fallback);
+        assert_eq!(*seen.borrow(), [(true, true), (true, true)], "both attempts read the picture, and it was there");
+        assert!(!picture.exists(), "the job deletes the picture when it ends");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A refusal at start deletes the pictures it took; nothing waits.
+    #[test]
+    fn a_refused_styled_export_leaves_no_picture() {
+        let dir = case_dir("styled refused");
+        let store = text_raster::TextRasters::in_dir(dir.join("rasters"), 1 << 20);
+        let (spec, refs) = styled_spec(&dir, &store, false);
+        let key = refs[0].key.clone();
+        // the .part is in the way, so the claim refuses after the pictures were taken
+        std::fs::write(format!("{}.part", spec.out_path), b"someone else's").unwrap();
+        let Err(err) = prepare_started(&store, &spec, Some(refs), &enc(), &dir, |s, e, t, r| {
+            prepare_export_full(s, e, builder::FontTable::new(), t, r)
+        }) else {
+            panic!("the .part is in the way")
+        };
+        assert!(err.to_string().contains("is in the way"), "{err}");
+        let left: Vec<_> = std::fs::read_dir(dir.join("rasters")).unwrap().flatten().collect();
+        assert!(left.is_empty(), "{left:?}");
+        assert!(store.take(&key).is_none(), "nothing waits");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Without refs `prepare_started` is `prepare` exactly: the store is not
+    /// touched (a waiting picture stays waiting).
+    #[test]
+    fn an_unstyled_export_never_touches_the_picture_store() {
+        let dir = case_dir("styled none");
+        let store = text_raster::TextRasters::in_dir(dir.join("rasters"), 1 << 20);
+        let (spec, refs) = styled_spec(&dir, &store, false);
+        let mut got_empty = false;
+        let prepared = prepare_started(&store, &spec, None, &enc(), &dir, |s, e, t, r| {
+            got_empty = r.is_empty();
+            prepare_export_full(s, e, builder::FontTable::new(), t, r)
+        })
+        .unwrap();
+        assert!(got_empty);
+        assert!(argv_snapshot(&prepared.plan.args).iter().all(|a| !a.ends_with(".png")), "drawtext, not a picture");
+        prepared.temps.cleanup();
+        let _ = std::fs::remove_file(&prepared.part);
+        claims::release(&prepared.part);
+        assert!(store.take(&refs[0].key).is_some(), "the waiting picture is untouched");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// TIMING REPORT, not a gate (run by hand: `cargo test -- --ignored
+    /// styled_text_timing`). Ten seconds at 60 fps, 3840x2160, software x264
+    /// ultrafast, over a solid: (a) a full-frame styled text's picture through
+    /// the picture path, (b) the same size of plain drawtext text. Prints both
+    /// wall times; asserts only that both succeed.
+    #[test]
+    #[ignore]
+    fn styled_text_timing_report() {
+        let dir = case_dir("styled timing");
+        let (w, h) = (3840u32, 2160u32);
+        let words = "Styled title line one\nand a second line of text\nthird line here";
+        // A text-like picture: three lines drawn by ffmpeg on a transparent frame.
+        let png = dir.join("title.png");
+        std::fs::write(dir.join("words.txt"), words).unwrap();
+        let out = ffmpeg::command("ffmpeg")
+            .unwrap()
+            .current_dir(&dir)
+            .args(["-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i"])
+            .arg(format!("color=c=black@0.0:s={w}x{h},format=rgba"))
+            .arg("-vf")
+            .arg(format!(
+                "drawtext=fontfile={}:textfile=words.txt:fontsize=220:fontcolor=white:x=200:y=600",
+                builder::escape_filter_value(&builder::font_path("Arial", false, false).unwrap())
+            ))
+            .args(["-frames:v", "1"])
+            .arg(&png)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let bytes = std::fs::read(&png).unwrap();
+        eprintln!("styled picture: {} bytes", bytes.len());
+
+        let spec_for = |name: &str, text: MediaRef| {
+            let tl = Timeline {
+                fps: Rational { num: 60, den: 1 }, width: w, height: h,
+                tracks: vec![vtrack("top", vec![clip_at("t", "txt", 0.0, 0.0, 10.0)]), vtrack("bot", vec![clip_at("b", "base", 0.0, 0.0, 10.0)])],
+                markers: vec![],
+            };
+            let mut base = solid_media("base", "#203040");
+            base.width = Some(w);
+            base.height = Some(h);
+            let preset = ExportPreset {
+                format: "mp4".into(), vcodec: "h264".into(),
+                resolution: ResolutionPreset::Named("original".into()),
+                fps: FpsPreset::Original("original".into()),
+                video_bitrate: BitratePreset::Auto(AutoTag::Auto),
+                audio_bitrate: BitratePreset::Auto(AutoTag::Auto),
+                use_hardware: false,
+            };
+            ExportSpec { kind: None, media: vec![base, text], timeline: tl, preset, out_path: dir.join(name).to_string_lossy().into_owned() }
+        };
+        let mut text = styled_text_media("txt", w, h);
+        if let Some(Generator::Text { text: t, size_px, .. }) = &mut text.generator {
+            *t = words.into();
+            *size_px = 220.0;
+        }
+        // ultrafast, as the report is about the head, not the encoder
+        let timed = |spec: &ExportSpec, rasters: builder::RasterTable| -> f64 {
+            let prepared = prepare_export_full(spec, &enc(), builder::FontTable::new(), &dir, rasters).unwrap();
+            let part = prepared.part.clone();
+            let mut inner = direct_runner(&dir);
+            let mut run = |mut args: Vec<OsString>, total: Option<f64>| {
+                if let Some(i) = args.iter().position(|a| a == "medium") {
+                    args[i] = "ultrafast".into();
+                }
+                inner(args, total)
+            };
+            let t0 = std::time::Instant::now();
+            let outcome = run_export_job(spec, prepared, &dir, &mut run, &|| false, &|_| {});
+            let secs = t0.elapsed().as_secs_f64();
+            assert!(outcome.result.is_ok(), "{:?}", outcome.result.err().map(|f| f.log_tail));
+            let _ = std::fs::remove_file(&part);
+            claims::release(&part);
+            secs
+        };
+        let store = text_raster::TextRasters::in_dir(dir.join("rasters"), 1 << 30);
+        let key = store.put_for_test(&bytes, w, h);
+        let styled = spec_for("styled.mp4", text.clone());
+        let table = text_raster::rasters_for(&store, &styled, Some(vec![text_raster::TextRasterRef { media_id: "txt".into(), key }])).unwrap();
+        let raster_secs = timed(&styled, table);
+        let plain_secs = timed(&spec_for("plain.mp4", text), builder::RasterTable::default());
+        eprintln!("TIMING 4K 60 fps 10 s: picture path {raster_secs:.2} s, drawtext {plain_secs:.2} s, ratio {:.2}", raster_secs / plain_secs);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

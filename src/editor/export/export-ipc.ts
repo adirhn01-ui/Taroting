@@ -86,10 +86,34 @@ export function estimateExport(input: EstimateInput): Promise<ExportEstimate> {
   return invoke<ExportEstimate>("estimate_export", { input });
 }
 
-/** Kick off an export; resolves to the job id. */
-export function startExport(spec: ExportSpec): Promise<number> {
+/** A styled text's picture, written by export_text_raster. */
+export interface TextRasterRef {
+  mediaId: string;
+  /** 16 lowercase hex digits, as export_text_raster answered. */
+  key: string;
+}
+
+/** Kick off an export; resolves to the job id. `textRasters` goes on the wire
+ *  only when there are some, so an export without styled text sends exactly
+ *  the `{ spec }` it always did. */
+export function startExport(spec: ExportSpec, textRasters?: TextRasterRef[]): Promise<number> {
   if (!inTauri) return Promise.reject(new Error("Export is only available in the desktop app"));
-  return invoke<number>("start_export", { spec });
+  return invoke<number>("start_export", textRasters && textRasters.length > 0 ? { spec, textRasters } : { spec });
+}
+
+/** Hand a styled text's PNG to the backend; resolves its key. A RAW body (see
+ *  ipc.imageSaveChunk: a plain array would travel as JSON, one number per
+ *  byte), so the picture's size rides in a header. */
+export function putTextRaster(w: number, h: number, png: Uint8Array): Promise<string> {
+  if (!inTauri) return Promise.reject(new Error("Export is only available in the desktop app"));
+  return invoke<string>("export_text_raster", png, { headers: { "x-taroting-raster": `${w}x${h}` } });
+}
+
+/** Forget pictures that will not be exported (idempotent; the backend ignores
+ *  keys it does not hold). */
+export function discardTextRasters(keys: string[]): Promise<void> {
+  if (!inTauri || keys.length === 0) return Promise.resolve();
+  return invoke<void>("export_text_raster_discard", { keys });
 }
 
 /** Does a file already exist at this path? (reuses the existing backend command) */

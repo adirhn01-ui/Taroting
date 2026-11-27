@@ -11,11 +11,12 @@ import {
 import { ProjectSession, settingsStore } from "../../core/session";
 import { Store } from "../../core/store";
 import { DEFAULT_SETTINGS } from "../../core/types";
-import type { MediaRef, ProjectFile } from "../../core/types";
+import type { MediaRef, PdfTextRun, ProjectFile } from "../../core/types";
 import type { PlaybackEngine } from "../playback/engine";
 import type { Scheduler } from "../playback/scheduler";
 import { mountCanvasOverlay, type CanvasOverlay } from "./overlay";
 import type { Stage } from "./preview";
+import { fakeMeasureContext } from "../playback/test-fakes";
 
 /*
  * The overlay's gesture state machine, exercised head-on: what a cancel does to
@@ -96,6 +97,8 @@ interface FakeEl {
   focusCount: number;
   listeners: Map<string, ((e: unknown) => void)[]>;
   appendChild(c: FakeEl): FakeEl;
+  /** a browser drops the text along with the old children */
+  replaceChildren(...cs: FakeEl[]): void;
   append(...cs: FakeEl[]): void;
   addEventListener(type: string, fn: (e: unknown) => void): void;
   removeEventListener(type: string, fn: (e: unknown) => void): void;
@@ -149,6 +152,11 @@ function makeEl(tagName: string): FakeEl {
       el.children.push(c);
       return c;
     },
+    replaceChildren(...cs: FakeEl[]): void {
+      el.children = [];
+      el.textContent = "";
+      for (const c of cs) el.appendChild(c);
+    },
     append(...cs: FakeEl[]): void {
       for (const c of cs) el.appendChild(c);
     },
@@ -201,6 +209,8 @@ function makeEl(tagName: string): FakeEl {
       for (const fn of [...(el.listeners.get(type) ?? [])]) fn(e);
     },
   };
+  // the styled-text layout measures through a 2D context
+  if (tagName === "canvas") Object.assign(el, { getContext: () => fakeMeasureContext() });
   return el;
 }
 
@@ -251,7 +261,7 @@ function clipTransform(p: ProjectFile, clipId: string) {
  *  built without `mediaUrl()`, so crop mode can be exercised without dragging
  *  the Tauri asset protocol into a node test. Its 800x500 "measured text box"
  *  differs from the 1280x720 canvas, which is the shape issue #1 lived in. */
-function buildFixture(): { project: ProjectFile; clipId: string; media: MediaRef } {
+function buildFixture(runs?: PdfTextRun[]): { project: ProjectFile; clipId: string; media: MediaRef } {
   let p = createProject("canvas gestures");
   p = { ...p, timeline: { ...p.timeline, width: PROJ_W, height: PROJ_H } };
   const added = addMedia(p, {
@@ -271,6 +281,7 @@ function buildFixture(): { project: ProjectFile; clipId: string; media: MediaRef
       color: "#ffffff",
       bold: false,
       italic: false,
+      ...(runs ? { runs } : {}),
     },
   });
   p = added.project;
@@ -280,8 +291,8 @@ function buildFixture(): { project: ProjectFile; clipId: string; media: MediaRef
   return { project: p, clipId: clip.id, media: added.media };
 }
 
-function mount(): Harness {
-  const { project, clipId, media } = buildFixture();
+function mount(runs?: PdfTextRun[]): Harness {
+  const { project, clipId, media } = buildFixture(runs);
   const session = new ProjectSession("C:\\Users\\adirh\\Videos\\Taroting\\cut.trt", project);
   const selection = new Store<string | null>(null);
   const engineTime = { value: PLAYHEAD };
@@ -917,5 +928,25 @@ describe("the crop ghost of a text layer", () => {
     expect(text.style.font).toBe("normal normal 64px/1.25 Segoe UI");
     expect(text.style.lineHeight).toBe("1.25");
     expect(text.textContent).toBe("cancel me");
+  });
+
+  it("draws a text's styled parts as spans, like the stage (0.9.6)", () => {
+    const h = mount([{ s: 7, e: 9, c: "#ff3300" }]);
+    h.overlay.fire("dblclick", {
+      clientX: toClientX(CENTER_PROJ_X),
+      clientY: toClientY(CENTER_PROJ_Y),
+      preventDefault: () => {},
+      stopPropagation: () => {},
+    });
+    const ghost = h.overlay.children.find((c) => c.className.includes("stage-overlay__ghost"))!;
+    const text = ghost.children.find((c) => c.className === "stage-overlay__ghost-media")!;
+    // the box itself keeps the base font and its 1.25 strut
+    expect(text.style.font).toBe("normal normal 64px/1.25 Segoe UI");
+    expect(text.children).toHaveLength(1);
+    const spans = text.children[0]!.children;
+    expect(spans.map((s) => [s.tagName, s.textContent, s.style.color])).toEqual([
+      ["span", "cancel ", "#ffffff"],
+      ["span", "me", "#ff3300"],
+    ]);
   });
 });

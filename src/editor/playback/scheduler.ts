@@ -15,6 +15,8 @@ import { clipEnd, sourceTime, timelineTime } from "../../core/time";
 import type { Clip, Generator, MediaRef, ProjectFile, Track } from "../../core/types";
 import { damageStageText } from "../media/damage";
 import { cssFont } from "../media/generators";
+import { textRunsKey } from "../../core/gen-text-runs";
+import { fillTextBox } from "../media/styled-text";
 import type { MediaManager } from "../media/media";
 import { setOverlay, type LayerSet, type Stage } from "../preview/preview";
 import {
@@ -732,7 +734,7 @@ function generatorKey(mediaId: string, g: Generator): string {
   return g.type === "solid"
     ? `${mediaId}|solid|${g.color}`
     : g.type === "text"
-      ? `${mediaId}|text|${g.text}|${g.fontFamily}|${g.fontId ?? ""}|${g.sizePx}|${g.color}|${g.bold}|${g.italic}`
+      ? `${mediaId}|text|${g.text}|${g.fontFamily}|${g.fontId ?? ""}|${g.sizePx}|${g.color}|${g.bold}|${g.italic}${textRunsKey(g)}`
       : `${mediaId}|drawing`;
 }
 
@@ -765,7 +767,7 @@ function styleGen(el: HTMLElement, g: Generator, w: number, h: number): void {
     // write first was silently wiped, and Segoe UI's ~1.33 `normal` spaced
     // lines wider than the export's 1.25 and clipped the last one.
     el.style.font = cssFont(g);
-    el.textContent = g.text;
+    fillTextBox(el, g);
   }
 }
 

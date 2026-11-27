@@ -263,3 +263,10 @@ export function runsKey(runs: readonly PdfTextRun[]): string {
   keys.set(runs, k);
   return k;
 }
+
+/** The part a generator key adds for a styled text: "" when the text is
+ *  drawn plain (no active runs), so a plain key is byte-identical to 0.9.5. */
+export function textRunsKey(g: TextGen): string {
+  const r = activeRuns(g);
+  return r ? `|r${runsKey(r)}` : "";
+}

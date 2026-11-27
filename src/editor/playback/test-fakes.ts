@@ -214,17 +214,99 @@ function boxes<M>(media: M): { pos: HTMLElement; rot: HTMLElement; crop: HTMLEle
   return { pos: box(), rot: box(), crop: box(), media };
 }
 
+/** A text node: what a `textContent` write leaves inside an element. */
+export interface FakeText {
+  nodeType: 3;
+  textContent: string;
+}
+
+/**
+ * An element with the slice of the DOM a text box is filled through: a
+ * `textContent` write replaces every child with one text node (none for ""),
+ * `replaceChildren` / `appendChild` are COUNTED (a styled text's rows), and
+ * `firstChild` changes on every refill, as a browser's does.
+ */
+export class FakeDomEl {
+  style: Record<string, unknown>;
+  childNodes: (FakeDomEl | FakeText)[] = [];
+  replaceChildrenCalls = 0;
+  appendChildCalls = 0;
+  constructor(
+    readonly tagName = "div",
+    style: Record<string, unknown> = {},
+  ) {
+    this.style = style;
+  }
+  /** Element children only (the rows, the spans). */
+  get children(): FakeDomEl[] {
+    return this.childNodes.filter((n): n is FakeDomEl => n instanceof FakeDomEl);
+  }
+  get firstChild(): FakeDomEl | FakeText | null {
+    return this.childNodes[0] ?? null;
+  }
+  get textContent(): string {
+    return this.childNodes.map((n) => n.textContent).join("");
+  }
+  set textContent(v: string) {
+    this.childNodes = v === "" ? [] : [{ nodeType: 3, textContent: v }];
+  }
+  replaceChildren(...nodes: FakeDomEl[]): void {
+    this.replaceChildrenCalls++;
+    this.childNodes = [...nodes];
+  }
+  appendChild(n: FakeDomEl): FakeDomEl {
+    this.appendChildCalls++;
+    this.childNodes.push(n);
+    return n;
+  }
+}
+
+/** A measuring 2D context for the styled-text layout: 0.5 em per UTF-16
+ *  unit, a font box of 0.9 em up and 0.2 em down. */
+export function fakeMeasureContext(): {
+  font: string;
+  textBaseline: string;
+  measureText(s: string): { width: number; fontBoundingBoxAscent: number; fontBoundingBoxDescent: number };
+} {
+  return {
+    font: "",
+    textBaseline: "alphabetic",
+    measureText(s: string) {
+      const px = Number(/(\d+(?:\.\d+)?)px/.exec(this.font)?.[1] ?? 16);
+      return { width: s.length * px * 0.5, fontBoundingBoxAscent: 0.9 * px, fontBoundingBoxDescent: 0.2 * px };
+    },
+  };
+}
+
+/** A `document` whose createElement makes FakeDomEls (a canvas answers a
+ *  measuring context) and records every tag it was asked for. Install with
+ *  vi.stubGlobal("document", d.doc). */
+export function fakeDomDocument(): { doc: { createElement(tag: string): FakeDomEl }; created: string[] } {
+  const created: string[] = [];
+  return {
+    created,
+    doc: {
+      createElement(tag: string): FakeDomEl {
+        created.push(tag);
+        const el = new FakeDomEl(tag);
+        if (tag === "canvas") Object.assign(el, { getContext: () => fakeMeasureContext() });
+        return el;
+      },
+    },
+  };
+}
+
 export interface FakeSet {
   set: LayerSet;
   a: FakeVideo;
   b: FakeVideo;
-  gen: { style: ShorthandStyle; textContent: string };
+  gen: FakeDomEl & { style: ShorthandStyle };
 }
 
 function fakeSet(): FakeSet {
   const a = new FakeVideo();
   const b = new FakeVideo();
-  const gen = { style: new ShorthandStyle(), textContent: "" };
+  const gen = new FakeDomEl("div", new ShorthandStyle()) as FakeDomEl & { style: ShorthandStyle };
   const set = {
     el: { style: {} },
     videoA: boxes(a),

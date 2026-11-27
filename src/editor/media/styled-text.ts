@@ -11,8 +11,10 @@
 // font-box metrics, so DOM spans and the canvas agree.
 
 import { normalizeHexColor } from "../../core/session";
-import { activeRuns, genSegments, styleGen, type TextGen } from "../../core/gen-text-runs";
+import { activeRuns, genFontRequests, genSegments, styleGen, type TextGen } from "../../core/gen-text-runs";
 import { rowMetrics } from "../../core/pdf-runs";
+// generators.ts already imports the font runtime statically into this chunk.
+import { ensureFonts, fontsReady } from "../../fonts";
 import { cssFont, fontString } from "./generators";
 
 /** What layout asks of the text engine. Widths and metrics in px. */
@@ -315,6 +317,7 @@ export function renderStyledDom(el: HTMLElement, g: TextGen, m: TextMeasurer = t
   const segs = activeRuns(g) ? genSegments(g) : [];
   const base = cssFont(g);
   let ls = 0;
+  let si = 0;
   for (const row of layout.rows) {
     let le = g.text.indexOf("\n", ls);
     if (le < 0) le = g.text.length;
@@ -323,7 +326,10 @@ export function renderStyledDom(el: HTMLElement, g: TextGen, m: TextMeasurer = t
     div.style.height = `${row.height}px`;
     div.style.whiteSpace = "pre";
     div.style.font = base;
-    for (const sg of segs) {
+    // the same moving start as layoutStyledText: linear in rows + segments
+    while (si < segs.length && segs[si]!.e <= ls) si++;
+    for (let k = si; k < segs.length && segs[k]!.s < le; k++) {
+      const sg = segs[k]!;
       const s = Math.max(sg.s, ls);
       const e = Math.min(sg.e, le);
       if (e <= s) continue;
@@ -336,6 +342,33 @@ export function renderStyledDom(el: HTMLElement, g: TextGen, m: TextMeasurer = t
     el.appendChild(div);
     ls = le + 1;
   }
+}
+
+/**
+ * Fill a text generator's DOM box (the stage's gen layer, the crop ghost).
+ * A text drawn plain gets exactly `el.textContent = g.text`, as it always
+ * did. A styled one gets renderStyledDom's rows. If a font it names is still
+ * loading, the rows are laid out once more when it arrives, unless the box
+ * has been refilled meanwhile.
+ */
+export function fillTextBox(el: HTMLElement, g: TextGen): void {
+  if (!activeRuns(g)) {
+    el.textContent = g.text;
+    return;
+  }
+  renderStyledDom(el, g);
+  const reqs = genFontRequests(g);
+  if (reqs.length === 0 || fontsReady(reqs)) return;
+  const first = el.firstChild;
+  void ensureFonts(reqs).then(
+    () => {
+      // every refill (textContent, replaceChildren) changes the first child
+      if (first === null || el.firstChild !== first) return;
+      forgetTextMetrics();
+      renderStyledDom(el, g);
+    },
+    () => {},
+  );
 }
 
 /** Larger than this on a side, or in area, a styled text is not rastered. */
@@ -359,6 +392,14 @@ export function rasterStyledText(g: TextGen, w: number, h: number, m: TextMeasur
   if (!ctx) return Promise.reject(new Error("No 2D canvas for the styled text."));
   paintStyledText(ctx, layoutStyledText(g, m), 0);
   return new Promise((resolve, reject) => {
-    canvas.toBlob((b) => (b ? resolve(b) : reject(new Error("The styled text could not be encoded."))), "image/png");
+    canvas.toBlob((b) => {
+      // Release the backing store now (up to 128 MB at the limits): canvas
+      // memory lives outside the JS heap, so a collection would come late,
+      // and the export paints one styled text after another.
+      canvas.width = 0;
+      canvas.height = 0;
+      if (b) resolve(b);
+      else reject(new Error("The styled text could not be encoded."));
+    }, "image/png");
   });
 }

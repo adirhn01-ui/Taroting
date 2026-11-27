@@ -281,6 +281,19 @@ describe("the missing-font notice on open", () => {
     expect(notices.list).toEqual([]);
   });
 
+  it("loads and names a font only a styled part of a text uses (0.9.6)", async () => {
+    fontsState.missing.add("lib:Gone");
+    await prepareProjectFonts(
+      media(gen({ text: "Hello world", runs: [{ s: 6, e: 11, font: "Georgia", fontId: "lib:Gone" }] })),
+      () => false,
+    );
+    expect(fontsState.ensureCalls).toHaveLength(1);
+    expect(fontsState.ensureCalls[0]!.map((r) => r.id)).toEqual(["lib:Gone"]);
+    expect(notices.shared).toEqual([["lib:Gone"]]);
+    expect(notices.list).toHaveLength(1);
+    expect(notices.list[0]).toContain("Gone");
+  });
+
   it("asks once per distinct face", () => {
     const reqs = textFontRequests(media(gen({ fontId: "Consolas" }), gen({ fontId: "Consolas" }), gen({ fontId: "Consolas", bold: false })));
     expect(reqs).toEqual([

@@ -144,22 +144,23 @@ const requestOf = (g: TextGen): FontRequest | null => fontRequestOf(g.fontFamily
 
 /** The distinct font requests of every text generator in `media` (bin items
  *  included: the bin previews them too). Empty for a project that only uses
- *  the six legacy fonts. A video project draws and exports a text in its
- *  base style even when it carries styled parts, so only the base font is
- *  asked for: a font only a styled part names is neither loaded nor reported
- *  missing. */
+ *  the six legacy fonts. A styled text asks for every font its parts name. A
+ *  right-to-left one, drawn in its base style, asks for its base font only. */
 export function textFontRequests(media: readonly Pick<MediaRef, "generator">[]): FontRequest[] {
   const out: FontRequest[] = [];
   const seen = new Set<string>();
   for (const m of media) {
     const g = m.generator;
     if (g?.type !== "text") continue;
-    const req = requestOf(g);
-    if (!req) continue;
-    const key = `${req.bold ? 1 : 0}${req.italic ? 1 : 0}${req.id}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    out.push(req);
+    // A styled text is drawn and exported with every font its parts name.
+    const reqs = activeRuns(g) ? genFontRequests(g) : [requestOf(g)];
+    for (const req of reqs) {
+      if (!req) continue;
+      const key = `${req.bold ? 1 : 0}${req.italic ? 1 : 0}${req.id}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(req);
+    }
   }
   return out;
 }

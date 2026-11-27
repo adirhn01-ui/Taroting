@@ -22,6 +22,7 @@ import type { PlaybackEngine } from "../playback/engine";
 import type { ProjectSession } from "../../core/session";
 import type { Stage } from "./preview";
 import { cssFont } from "../media/generators";
+import { fillTextBox } from "../media/styled-text";
 import {
   type Axis,
   type PoseState,
@@ -847,7 +848,7 @@ export function mountCanvasOverlay(ctx: OverlayCtx): CanvasOverlay {
         // used to be wiped — Segoe UI then spaced its lines ~6% wider than the
         // 1.25 the media box and the export are measured at.
         el.style.font = cssFont(g);
-        el.textContent = g.text;
+        fillTextBox(el, g);
       }
     } else if (media.kind === "image") {
       const img = document.createElement("img");

@@ -6,7 +6,7 @@
 //   Georgia    0.62,                       0.89,        0.25
 //   library    0.7,                        0.93,        0.22  (alias "tf-…")
 
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("../../fonts", async () => (await import("./fonts-fake.test-util")).fakeFonts);
 
@@ -194,5 +194,176 @@ describe("paintStyledText", () => {
     paintStyledText(ctx as never, l, 0);
     expect(drawn).toBe(text.length);
     expect(clips).toBe(0);
+  });
+});
+
+
+/* ------------------------------------------------------------------ */
+/* 0.9.6: the video stage's DOM text, and the export's picture          */
+/* ------------------------------------------------------------------ */
+
+const { fillTextBox, renderStyledDom, rasterStyledText } = await import("./styled-text");
+const { cssFont } = await import("./generators");
+const { genSegments, styleGen } = await import("../../core/gen-text-runs");
+const { fontsState, flush } = await import("./fonts-fake.test-util");
+const fonts = await import("../../fonts");
+const { FakeDomEl, fakeDomDocument } = await import("../playback/test-fakes");
+type DomEl = InstanceType<typeof FakeDomEl>;
+
+/** What a filled box shows: per row its height and strut font, per span its
+ *  text, colour and font. */
+const rowsOf = (el: DomEl) =>
+  el.children.map((div) => ({
+    h: div.style.height,
+    font: div.style.font,
+    spans: div.children.map((s) => [s.textContent, s.style.color, s.style.font]),
+  }));
+
+const A40 = "normal normal 40px/1.25 Arial";
+const A40B = "normal bold 40px/1.25 Arial";
+/** Captured from renderStyledDom before its segment walk became linear. */
+const PIN = [
+  { h: "50px", font: A40, spans: [["ab ", "#112233", A40], ["cd", "#ff0000", A40]] },
+  { h: "50px", font: A40, spans: [["e", "#ff0000", A40], ["f", "#112233", A40B]] },
+  { h: "50px", font: A40, spans: [] },
+  { h: "50px", font: A40, spans: [["gh", "#112233", A40B], [" ", "#112233", A40], ["ij", "#00ff00", A40]] },
+];
+
+describe("renderStyledDom", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("lays rows and spans out exactly as before the linear walk (output pin)", () => {
+    vi.stubGlobal("document", fakeDomDocument().doc);
+    const el = new FakeDomEl();
+    // four rows, the third empty; runs cross row boundaries both ways
+    const g = gen({
+      text: "ab cd\nef\n\ngh ij",
+      italic: false,
+      runs: [
+        { s: 3, e: 7, c: "#ff0000" },
+        { s: 7, e: 12, bold: true },
+        { s: 13, e: 15, c: "#00ff00" },
+      ],
+    });
+    renderStyledDom(el as unknown as HTMLElement, g, measurer());
+    expect(rowsOf(el)).toEqual(PIN);
+  });
+});
+
+describe("fillTextBox", () => {
+  let d: ReturnType<typeof fakeDomDocument>;
+  const made = (tag: string): number => d.created.filter((t) => t === tag).length;
+  beforeEach(() => {
+    fontsState.reset();
+    d = fakeDomDocument();
+    vi.stubGlobal("document", d.doc);
+  });
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it("gives a plain text exactly textContent: nothing created, no font call", () => {
+    const ready = vi.spyOn(fonts, "fontsReady");
+    const el = new FakeDomEl();
+    fillTextBox(el as unknown as HTMLElement, gen({ text: "Plain\ntext", runs: undefined }));
+    expect(el.textContent).toBe("Plain\ntext");
+    expect(el.childNodes).toHaveLength(1);
+    expect(el.replaceChildrenCalls + el.appendChildCalls).toBe(0);
+    expect(d.created).toEqual([]);
+    expect(fontsState.ensureCalls).toEqual([]);
+    expect(ready).not.toHaveBeenCalled();
+  });
+
+  it("gives a styled text one row per line and one span per style", () => {
+    const el = new FakeDomEl();
+    const g = gen({ text: "Hello world", italic: false, runs: [{ s: 6, e: 11, c: "#ff3300" }] });
+    fillTextBox(el as unknown as HTMLElement, g);
+    expect(el.children).toHaveLength(1);
+    const spans = el.children[0]!.children;
+    expect(spans.map((s) => s.textContent)).toEqual(["Hello ", "world"]);
+    expect(spans[1]!.style.color).toBe("#ff3300");
+    expect(spans[1]!.style.font).toBe(cssFont(styleGen(genSegments(g)[1]!.style)));
+    expect(spans[0]!.style.color).toBe("#112233");
+    expect([made("div"), made("span")]).toEqual([1, 2]);
+    // legacy fonts only: nothing to load
+    expect(fontsState.ensureCalls).toEqual([]);
+  });
+
+  it("lays the rows out once more when a part's font arrives", async () => {
+    fontsState.late = true;
+    const el = new FakeDomEl();
+    const g = gen({ text: "Hello world", italic: false, runs: [{ s: 6, e: 11, font: "Arial", fontId: "lib:Late" }] });
+    fillTextBox(el as unknown as HTMLElement, g);
+    expect(fontsState.ensureCalls).toHaveLength(1);
+    expect(el.replaceChildrenCalls).toBe(1);
+    fontsState.release();
+    await flush();
+    expect(el.replaceChildrenCalls).toBe(2);
+    expect(made("div")).toBe(2);
+    expect(el.children[0]!.children.map((s) => s.textContent)).toEqual(["Hello ", "world"]);
+  });
+
+  it("never overwrites a box refilled before the font arrived", async () => {
+    fontsState.late = true;
+    const el = new FakeDomEl();
+    const g = gen({ text: "Hello world", italic: false, runs: [{ s: 6, e: 11, font: "Arial", fontId: "lib:Late" }] });
+    fillTextBox(el as unknown as HTMLElement, g);
+    fillTextBox(el as unknown as HTMLElement, gen({ text: "Plain", runs: undefined }));
+    fontsState.release();
+    await flush();
+    expect(el.textContent).toBe("Plain");
+    expect(el.children).toEqual([]);
+    expect(el.replaceChildrenCalls).toBe(1);
+    expect(made("div")).toBe(1);
+  });
+
+  it("draws a right-to-left text with runs plain", () => {
+    const el = new FakeDomEl();
+    fillTextBox(el as unknown as HTMLElement, gen({ text: "שלום world", runs: [{ s: 5, e: 10, c: "#ff3300" }] }));
+    expect(el.textContent).toBe("שלום world");
+    expect(d.created).toEqual([]);
+    expect(el.replaceChildrenCalls).toBe(0);
+  });
+});
+
+describe("rasterStyledText", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  /** A canvas whose toBlob answers later, with a blob or with null. */
+  function canvasDoc(blob: Blob | null): { canvas: () => Record<string, unknown> } {
+    let made: Record<string, unknown> | null = null;
+    vi.stubGlobal("document", {
+      createElement(tag: string) {
+        if (tag !== "canvas") throw new Error(tag);
+        const ctx = new Proxy({} as Record<string, unknown>, {
+          get: (t, k: string) => (k in t ? t[k] : () => {}),
+          set: (t, k: string, v) => ((t[k] = v), true),
+        });
+        made = {
+          width: 300,
+          height: 150,
+          getContext: () => ctx,
+          toBlob: (cb: (b: Blob | null) => void) => setTimeout(() => cb(blob), 0),
+        };
+        return made;
+      },
+    });
+    return { canvas: () => made! };
+  }
+
+  it("releases the canvas once the picture is encoded", async () => {
+    const c = canvasDoc(new Blob(["png"]));
+    const out = await rasterStyledText(gen({ text: "Hi yo", runs: [{ s: 3, e: 5, c: "#ff0000" }] }), 120, 50, measurer());
+    expect(out).toBeInstanceOf(Blob);
+    expect([c.canvas().width, c.canvas().height]).toEqual([0, 0]);
+  });
+
+  it("releases the canvas when encoding fails too", async () => {
+    const c = canvasDoc(null);
+    await expect(rasterStyledText(gen({ text: "Hi yo", runs: [{ s: 3, e: 5, c: "#ff0000" }] }), 120, 50, measurer())).rejects.toThrow(
+      "The styled text could not be encoded.",
+    );
+    expect([c.canvas().width, c.canvas().height]).toEqual([0, 0]);
   });
 });

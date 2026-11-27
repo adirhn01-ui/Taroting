@@ -24,7 +24,7 @@ vi.mock("../../core/ipc", async (orig) => {
   };
 });
 
-const { libraryFontTextCheck, missingFontExportNote, unsupportedTextSamples } = await import("./export-dialog");
+const { libraryFontTextCheck, libraryFontTexts, missingFontExportNote, unsupportedTextSamples } = await import("./export-dialog");
 
 type P = Pick<ProjectFile, "media" | "timeline">;
 type TextGen = Extract<Generator, { type: "text" }>;
@@ -106,6 +106,23 @@ describe("the glyph check for library and installed fonts", () => {
     expect(glyphs.calls).toEqual([[{ id: "Consolas", bold: false, italic: true, text: "fine" }]]);
     // Georgia (the missing font's own fallback) has no Hebrew; Segoe UI would.
     expect(check).toEqual({ samples: ["ש", "ל", "ו"], missing: ["lib:Gone"], fallback: "Georgia" });
+  });
+
+  it("leaves out a styled text in a library font (drawn by the WebView), but not the same text plain", async () => {
+    glyphs.answer = [[0x4e2d]];
+    const over = { fontFamily: "Segoe UI" as FontFamily, fontId: "lib:Inter" };
+    const runs = [{ s: 0, e: 2, c: "#ff3300" }];
+    const p = {
+      media: [text("plain", "Hi 中", over), text("styled", "Hi 中", { ...over, runs })],
+      timeline: placed("styled"),
+    };
+    expect(libraryFontTexts(p)).toEqual([]);
+    expect(await libraryFontTextCheck(p)).toBeNull();
+    expect(glyphs.calls).toEqual([]);
+    const q = { ...p, timeline: placed("plain", "styled") };
+    expect(libraryFontTexts(q).map((i) => i.gen.text)).toEqual(["Hi 中"]);
+    expect(await libraryFontTextCheck(q)).toEqual({ samples: ["中"], missing: [], fallback: "Segoe UI" });
+    expect(glyphs.calls).toEqual([[{ id: "lib:Inter", bold: false, italic: true, text: "Hi 中" }]]);
   });
 
   it("ignores text that only sits in the bin", async () => {
