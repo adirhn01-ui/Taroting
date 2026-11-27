@@ -24,6 +24,19 @@
 //
 // Ink shares the image editor's geometry: the same `outlinePolygon` (pen and
 // pencil are one filled variable-width outline) and the same arrow wings.
+//
+// Opacity (0.9.6). Ink and highlights carry theirs inside their own stream
+// (an ExtGState, Multiply for the marker and highlights), as always. Every
+// other mark below full opacity is written as a transparency group painted
+// at its alpha (`registerAppearance`), so a text box's glyphs over its fill,
+// or a shape's outline over its fill, fade as one picture and never show
+// darker where they overlap. An opaque mark is the very same single form as
+// before.
+//
+// Shape options (0.9.6): a fill (rect, ellipse), a dashed outline (an arrow's
+// head stays solid) and rounded corners (rect), cleaned with the same rule
+// the loader uses (core/shape-look.ts). A shape without them gives exactly
+// the operators and dictionary it always did.
 
 import {
   PDFArray,
@@ -41,6 +54,8 @@ import {
 import fontkit from "@pdf-lib/fontkit";
 import type { FontFamily, FontRequest, MediaRef, PdfAnnot, PdfTextStyle, ProjectFile, ResolvedFont } from "../../core/types";
 import { fontDisplayName, fontRequestOf } from "../../core/font-id";
+import { cleanShapeLook, cornerRadius, dashPattern } from "../../core/shape-look";
+import { markOpacity } from "../opacity";
 import { decodePoints } from "../../image/strokes";
 import { outlinePolygon, penHalfWidth, pencilHalfWidth, type HalfWidth } from "../../image/ink/outline";
 import { arrowWings } from "../../image/ink/shapes";
@@ -188,6 +203,11 @@ export interface Appearance {
   resources: Record<string, unknown>;
   /** subtype-specific annotation entries (pdf-lib literal), Subtype included */
   annot: Record<string, unknown>;
+  /** (0.9.6) the mark's opacity below 1: written as ONE transparency group
+   *  painted at this constant alpha (`registerAppearance`), so a text box's
+   *  glyphs over its fill — or a stroke over a fill — do not show through
+   *  each other. Absent = opaque: the form is written exactly as before. */
+  opacity?: number;
 }
 
 /** An embedded face plus its vertical metrics in em (ascent up, descent
@@ -294,7 +314,46 @@ function inkList(pts: Float32Array, U: (x: number, y: number) => [number, number
  *  (min 0.5 pt). Must match the PDF editor's signature preview. */
 export const SIGNATURE_WIDTH_FRACTION = 0.03;
 
+/** A mark's appearance, with its opacity (0.9.6) when below 1. Ink and
+ *  highlights carry theirs inside their own stream (gs, with Multiply), and a
+ *  page picture always paints fully (`markOpacity` is 1 for it). */
 export async function buildAppearance(a: PdfAnnot, geom: PageGeom, cx: MarkCtx): Promise<Appearance | null> {
+  const app = await ownAppearance(a, geom, cx);
+  if (!app || a.t === "ink" || a.t === "highlight") return app;
+  const o = markOpacity(a);
+  return o < 1 ? { ...app, opacity: o } : app;
+}
+
+/** A rect mark's outline (corners `a`, `b`, page space) as a user-space path
+ *  through `U`, in the same points and order as the screen and the image
+ *  editor draw it, so a dash pattern starts in the same place everywhere.
+ *  Used for a dashed or rounded rect only (a plain one keeps its `re`). */
+function rectPathOps(a: [number, number], b: [number, number], rad: number, U: (x: number, y: number) => [number, number]): string {
+  const P = (x: number, y: number): string => {
+    const [ux, uy] = U(x, y);
+    return `${num(ux)} ${num(uy)}`;
+  };
+  if (!(rad > 0)) {
+    // square corners: from the drag's first corner, as `re` would not
+    return `${P(a[0], a[1])} m ${P(b[0], a[1])} l ${P(b[0], b[1])} l ${P(a[0], b[1])} l h`;
+  }
+  // rounded: the normalized box from the middle of its top edge, clockwise on
+  // the page, each corner a quarter circle (one Bézier, KAPPA)
+  const x0 = Math.min(a[0], b[0]);
+  const x1 = Math.max(a[0], b[0]);
+  const y0 = Math.min(a[1], b[1]);
+  const y1 = Math.max(a[1], b[1]);
+  const k = rad * (1 - KAPPA);
+  return (
+    `${P((x0 + x1) / 2, y0)} m ` +
+    `${P(x1 - rad, y0)} l ${P(x1 - k, y0)} ${P(x1, y0 + k)} ${P(x1, y0 + rad)} c ` +
+    `${P(x1, y1 - rad)} l ${P(x1, y1 - k)} ${P(x1 - k, y1)} ${P(x1 - rad, y1)} c ` +
+    `${P(x0 + rad, y1)} l ${P(x0 + k, y1)} ${P(x0, y1 - k)} ${P(x0, y1 - rad)} c ` +
+    `${P(x0, y0 + rad)} l ${P(x0, y0 + k)} ${P(x0 + k, y0)} ${P(x0 + rad, y0)} c h`
+  );
+}
+
+async function ownAppearance(a: PdfAnnot, geom: PageGeom, cx: MarkCtx): Promise<Appearance | null> {
   const U = (x: number, y: number): [number, number] => [geom.x + x, geom.y + geom.h - y];
   /** a page-space box → user-space Rect */
   const boxRect = (x: number, y: number, w: number, h: number): Rect => {
@@ -369,8 +428,16 @@ export async function buildAppearance(a: PdfAnnot, geom: PageGeom, cx: MarkCtx):
       b.add(ax, ay);
       b.add(bx, by);
       const stroke = `${rgbOps(c, "RG")} ${num(a.w)} w 1 J 1 j `;
+      // the 0.9.6 look, cleaned as the loader cleans it (a fill on a line, a
+      // radius on an ellipse or a malformed colour never reaches the file)
+      const look = cleanShapeLook(a as unknown as Record<string, unknown>, a.t);
+      const [dashOn, dashOff] = dashPattern(a.w);
+      const dash = look.d ? `[${num(dashOn)} ${num(dashOff)}] 0 d ` : "";
+      // the dash is one pattern the border style can describe too
+      const bs = look.d ? { W: a.w, S: "D", D: [dashOn, dashOff] } : { W: a.w };
       if (a.t === "line" || a.t === "arrow") {
-        let path = `${num(ax)} ${num(ay)} m ${num(bx)} ${num(by)} l`;
+        const shaft = `${num(ax)} ${num(ay)} m ${num(bx)} ${num(by)} l`;
+        let head = "";
         if (a.t === "arrow") {
           const wings = arrowWings(a.a, a.b, a.w);
           if (wings) {
@@ -378,20 +445,24 @@ export async function buildAppearance(a: PdfAnnot, geom: PageGeom, cx: MarkCtx):
             const [w1x, w1y] = U(wings[1][0], wings[1][1]);
             b.add(w0x, w0y);
             b.add(w1x, w1y);
-            path += ` ${num(w0x)} ${num(w0y)} m ${num(bx)} ${num(by)} l ${num(w1x)} ${num(w1y)} l`;
+            head = `${num(w0x)} ${num(w0y)} m ${num(bx)} ${num(by)} l ${num(w1x)} ${num(w1y)} l`;
           }
         }
         const rect = b.rect(a.w / 2 + 1)!;
+        // dashed: the shaft dashed, then the head solid (as on screen)
+        const ops = look.d
+          ? `${stroke}${dash}${shaft} S${head ? ` [] 0 d ${head} S` : ""}`
+          : `${stroke}${shaft}${head ? ` ${head}` : ""} S`;
         return {
           rect,
-          ops: `${stroke}${path} S`,
+          ops,
           resources: {},
           annot: {
             Subtype: "Line",
             L: [ax, ay, bx, by],
             LE: ["None", a.t === "arrow" ? "OpenArrow" : "None"],
             C: c,
-            BS: { W: a.w },
+            BS: bs,
           },
         };
       }
@@ -400,14 +471,27 @@ export async function buildAppearance(a: PdfAnnot, geom: PageGeom, cx: MarkCtx):
       const y0 = Math.min(ay, by);
       const w = Math.abs(bx - ax);
       const h = Math.abs(by - ay);
-      const path =
-        a.t === "rect" ? `${num(x0)} ${num(y0)} ${num(w)} ${num(h)} re` : ellipseOps(x0 + w / 2, y0 + h / 2, w / 2, h / 2);
+      let path: string;
+      if (a.t === "ellipse") path = ellipseOps(x0 + w / 2, y0 + h / 2, w / 2, h / 2);
+      else {
+        // the user-space map is a translation and a y flip: a length in page
+        // points is the same length here
+        const rad = cornerRadius({ t: a.t, a: a.a, b: a.b, ...(look.r !== undefined ? { r: look.r } : {}) });
+        path = rad > 0 || look.d ? rectPathOps(a.a, a.b, rad, U) : `${num(x0)} ${num(y0)} ${num(w)} ${num(h)} re`;
+      }
+      const fill = look.f !== undefined ? hexRgb(look.f) : null;
       const inset = a.w / 2;
       return {
         rect,
-        ops: `${stroke}${path} S`,
+        ops: `${stroke}${dash}${fill ? `${rgbOps(fill, "rg")} ` : ""}${path} ${fill ? "B" : "S"}`,
         resources: {},
-        annot: { Subtype: a.t === "rect" ? "Square" : "Circle", C: c, BS: { W: a.w }, RD: [inset, inset, inset, inset] },
+        annot: {
+          Subtype: a.t === "rect" ? "Square" : "Circle",
+          C: c,
+          ...(fill ? { IC: fill } : {}),
+          BS: bs,
+          RD: [inset, inset, inset, inset],
+        },
       };
     }
     case "whiteout": {
@@ -857,6 +941,31 @@ function alignX(align: PdfTextStyle["align"], boxW: number, lineW: number): numb
 
 /* ---------------- writing them out ---------------- */
 
+/** One appearance as a registered Form XObject (BBox = its rect, identity
+ *  matrix). Below full opacity it is TWO forms: the marks as a transparency
+ *  group, and an outer form that paints that group at the mark's alpha —
+ *  the outer one is what an annotation's /AP /N or a flattened `Do` uses,
+ *  so both modes look alike. Opaque: one form, exactly as before 0.9.6. No
+ *  /CA goes on the annotation: the fade is in the appearance, as ink's
+ *  always was, and a viewer that applied both would fade it twice. */
+export function registerAppearance(doc: PDFDocument, app: Appearance): PDFRef {
+  const ctx = doc.context;
+  const dict: Record<string, unknown> = { Type: "XObject", Subtype: "Form", FormType: 1, BBox: app.rect };
+  if (Object.keys(app.resources).length) dict["Resources"] = app.resources;
+  const o = app.opacity;
+  if (o === undefined || !Number.isFinite(o) || o >= 1) return ctx.register(ctx.flateStream(app.ops, dict as never));
+  const alpha = Math.round(Math.max(o, 0) * 1000) / 1000;
+  const group = ctx.register(ctx.flateStream(app.ops, { ...dict, Group: { Type: "Group", S: "Transparency" } } as never));
+  const outer = {
+    Type: "XObject",
+    Subtype: "Form",
+    FormType: 1,
+    BBox: app.rect,
+    Resources: { ExtGState: { GS0: { Type: "ExtGState", CA: alpha, ca: alpha } }, XObject: { Fm0: group } },
+  };
+  return ctx.register(ctx.flateStream("/GS0 gs /Fm0 Do", outer as never));
+}
+
 /** Write `apps` onto `page`: as annotations, or painted into its content. */
 export function placeAppearances(
   doc: PDFDocument,
@@ -868,11 +977,7 @@ export function placeAppearances(
   if (!items.length) return;
   const ctx = doc.context;
   const forms: PDFRef[] = [];
-  for (const { app } of items) {
-    const dict: Record<string, unknown> = { Type: "XObject", Subtype: "Form", FormType: 1, BBox: app.rect };
-    if (Object.keys(app.resources).length) dict["Resources"] = app.resources;
-    forms.push(ctx.register(ctx.flateStream(app.ops, dict as never)));
-  }
+  for (const { app } of items) forms.push(registerAppearance(doc, app));
   if (flatten) {
     const ops: string[] = [];
     for (const ref of forms) {
