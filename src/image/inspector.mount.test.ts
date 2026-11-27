@@ -28,9 +28,33 @@ const spies = vi.hoisted(() => ({
   genSection: null as null | ((
     ctx: unknown,
     target: { clip: unknown; media: { id: string } },
-    opts?: { sharedNote?: boolean; onCleanup?: (fn: () => void) => void; closed?: () => boolean },
+    opts?: GenOpts,
   ) => unknown),
+  /** Stands in for a text layer's section when set (else the real one). */
+  textSection: null as null | ((ctx: unknown, trackId: string, hooks: TextHooks) => unknown),
 }));
+type Held = { close(): void; dropPreview(): void };
+type GenOpts = {
+  sharedNote?: boolean;
+  onCleanup?: (fn: () => void) => void;
+  closed?: () => boolean;
+  holdRebuild?: (picker: Held) => () => void;
+};
+type TextHooks = {
+  watch(read: () => unknown, write: (v: unknown) => void): void;
+  onCleanup(fn: () => void): void;
+  closed?: () => boolean;
+  gesture?: () => { write(apply: () => void): void; commit(): void };
+  pickerOpen?: (picker: Held) => () => void;
+};
+vi.mock("./text/text-section", async (orig) => {
+  const real = await orig<typeof import("./text/text-section")>();
+  return {
+    ...real,
+    buildTextSection: (ctx: unknown, trackId: string, hooks: TextHooks) =>
+      spies.textSection ? spies.textSection(ctx, trackId, hooks) : real.buildTextSection(ctx as never, trackId, hooks as never),
+  };
+});
 vi.mock("./crop-image", () => ({
   startImageCrop: () => {
     spies.crops++;
@@ -46,7 +70,7 @@ vi.mock("../editor/inspector/generated", () => ({
   buildGeneratedSection: (
     ctx: unknown,
     target: { clip: unknown; media: { id: string } },
-    opts?: { sharedNote?: boolean; onCleanup?: (fn: () => void) => void; closed?: () => boolean },
+    opts?: GenOpts,
   ) => (spies.genSection ? spies.genSection(ctx, target, opts) : null),
 }));
 vi.mock("../ui/menu", () => ({ showMenu: () => {}, closeMenu: () => {} }));
@@ -177,6 +201,7 @@ beforeEach(() => {
   spies.toastError = [];
   spies.toastRefuse = [];
   spies.genSection = null;
+  spies.textSection = null;
   docPress = [];
   focus.active = null;
   focus.has = true;
@@ -260,7 +285,7 @@ function mount(selected: boolean, drawing = false) {
   const cropInput = (k: "X" | "Y" | "W" | "H") => host.find((e) => e.getAttribute("aria-label") === `Crop ${k}`)!;
   const layer = () => findLayer(store.get(), id)!;
   return {
-    id, base, store, commits, ctx, host, cropAsks, buttonTitled, buttonReading, fieldOf, cropInput, layer,
+    id, base, store, commits, ctx, host, handle, cropAsks, buttonTitled, buttonReading, fieldOf, cropInput, layer,
     refuseCrop: () => {
       cropAnswer = false;
     },
@@ -758,5 +783,126 @@ describe("inspector: the generator section's cleanup (0.9.4 fonts)", () => {
     expect(t.cleaned).toEqual([1]);
     // Closed: a commit still waiting for its font is dropped.
     expect(t.closed[0]!()).toBe(true);
+  });
+});
+
+describe("inspector: a layer section's colour picker holds the panel (0.9.6)", () => {
+  /** A solid layer selected, its section the spy: how many times it was
+   *  built, and the options of the newest build. */
+  async function withSolid() {
+    const t = mount(false);
+    const photoId = t.id;
+    const made = addGeneratorLayer(t.store.get(), { type: "solid", color: "#123456" }, 40, 30, "Solid");
+    t.store.set(made.project);
+    let built = 0;
+    let opts: GenOpts | undefined;
+    spies.genSection = (_ctx, _target, o) => {
+      built++;
+      opts = o;
+      return new El("div");
+    };
+    t.ctx.selection.set(made.trackId);
+    await flush();
+    const recolour = (c: string) => {
+      const l = findLayer(t.store.get(), made.trackId)!;
+      t.store.set(updateMedia(t.store.get(), l.media.id, { generator: { type: "solid", color: c } }));
+    };
+    const fake = () => {
+      const calls = { close: 0, drop: 0 };
+      return { calls, picker: { close: () => void calls.close++, dropPreview: () => void calls.drop++ } };
+    };
+    return { ...t, photoId, solidId: made.trackId, built: () => built, opts: () => opts!, recolour, fake };
+  }
+
+  it("a solid's live colour rebuilds the panel when no picker is open (the case the hold is for)", async () => {
+    const t = await withSolid();
+    expect(t.built()).toBe(1);
+    t.recolour("#654321");
+    await flush();
+    expect(t.built()).toBe(2);
+  });
+
+  it("while the solid's picker is open its live colours rebuild nothing; the release rebuilds once", async () => {
+    const t = await withSolid();
+    const f = t.fake();
+    const release = t.opts().holdRebuild!(f.picker);
+    t.recolour("#654321");
+    await flush();
+    t.recolour("#abcdef");
+    await flush();
+    expect(t.built()).toBe(1);
+    release();
+    await flush();
+    expect(t.built()).toBe(2);
+    // a second release is no second hold given back
+    release();
+    const again = t.opts().holdRebuild!(f.picker);
+    t.recolour("#010203");
+    await flush();
+    expect(t.built()).toBe(2);
+    again();
+    await flush();
+    expect(t.built()).toBe(3);
+    expect(f.calls).toEqual({ close: 0, drop: 0 });
+  });
+
+  it("selecting another layer while held still rebuilds", async () => {
+    const t = await withSolid();
+    t.opts().holdRebuild!(t.fake().picker);
+    t.ctx.selection.set(t.photoId);
+    await flush();
+    expect(t.host.find((e) => e.cls.has("insp-header__name"))!.textContent).toBe("p");
+    expect(t.host.find((e) => e.cls.has("badge"))!.textContent).toBe("Photo");
+  });
+
+  it("a crop starting closes the held picker", async () => {
+    const t = await withSolid();
+    const f = t.fake();
+    t.opts().holdRebuild!(f.picker);
+    t.ctx.mode.set("crop-layer");
+    await flush();
+    expect(f.calls.close).toBe(1);
+  });
+
+  it("the window-close drop reaches the held picker, and nothing once it is released", async () => {
+    const t = await withSolid();
+    const f = t.fake();
+    const release = t.opts().holdRebuild!(f.picker);
+    t.handle.dropPreview();
+    expect(f.calls.drop).toBe(1);
+    release();
+    t.handle.dropPreview();
+    expect(f.calls.drop).toBe(1);
+  });
+
+  it("a text layer's section gets the live gesture and the same hold", async () => {
+    const t = mount(false);
+    const g = { type: "text", text: "Hi", fontFamily: "Arial", sizePx: 20, color: "#102030", bold: false, italic: false } as const;
+    const made = addGeneratorLayer(t.store.get(), g, 30, 25, "Text");
+    t.store.set(made.project);
+    let hooks: TextHooks | undefined;
+    spies.textSection = (_ctx, _id, h) => {
+      hooks = h;
+      return new El("div");
+    };
+    t.ctx.selection.set(made.trackId);
+    await flush();
+    expect(hooks?.gesture).toBeTypeOf("function");
+    expect(hooks?.pickerOpen).toBeTypeOf("function");
+    // the gesture is the panel's own: live writes, one step on commit
+    const before = t.store.get();
+    const gs = hooks!.gesture!();
+    const l = findLayer(before, made.trackId)!;
+    gs.write(() => t.store.set(updateMedia(t.store.get(), l.media.id, { generator: { ...g, color: "#405060" } })));
+    expect(t.commits).toHaveLength(0);
+    gs.commit();
+    expect(t.commits).toEqual([before]);
+    // the hold: a crop closes the picker, the window-close drop reaches it
+    const calls = { close: 0, drop: 0 };
+    hooks!.pickerOpen!({ close: () => void calls.close++, dropPreview: () => void calls.drop++ });
+    t.handle.dropPreview();
+    t.ctx.mode.set("crop-layer");
+    await flush();
+    expect(calls).toEqual({ close: 1, drop: 1 });
   });
 });

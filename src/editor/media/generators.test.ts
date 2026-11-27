@@ -233,7 +233,15 @@ class FakeEl {
   remove(): void {
     this.removed = true;
   }
+  attrs = new Map<string, string>();
+  setAttribute(k: string, v: string): void {
+    this.attrs.set(k, v);
+  }
+  getAttribute(k: string): string | null {
+    return this.attrs.get(k) ?? null;
+  }
   focus(): void {}
+  blur(): void {}
   select(): void {}
   getContext(): null {
     return null;

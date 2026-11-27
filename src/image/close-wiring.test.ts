@@ -74,6 +74,10 @@ function checkInspector(src: string): string[] {
   if (method === null || !method.includes("dropPickerPreview?.()")) {
     problems.push("the handle's dropPreview does not reach the picker");
   }
+  // ...and a layer section's picker (a solid's or a text's colour, 0.9.6)
+  if (method === null || !method.includes("livePicker?.dropPreview()")) {
+    problems.push("the handle's dropPreview does not reach a layer section's picker");
+  }
   // The flag is up BEFORE the close: close() commits synchronously, and that
   // commit reads the flag to put back the colour from before the preview.
   const drop = blockAfter(c, c.indexOf("dropPickerPreview = () => {"));
@@ -137,6 +141,11 @@ describe("image inspector picker drop (src/image/inspector.ts)", () => {
   it("rejects a handle whose dropPreview no longer reaches the picker", () => {
     const bad = corrupt(INSPECTOR, "dropPickerPreview?.();", "void 0;");
     expect(checkInspector(bad)).toEqual(["the handle's dropPreview does not reach the picker"]);
+  });
+
+  it("rejects a handle whose dropPreview no longer reaches a layer section's picker", () => {
+    const bad = corrupt(INSPECTOR, "livePicker?.dropPreview();", "void 0;");
+    expect(checkInspector(bad)).toEqual(["the handle's dropPreview does not reach a layer section's picker"]);
   });
 
   it("rejects a preview drop that closes without raising the flag", () => {

@@ -218,12 +218,9 @@
   flex-direction: column;
 }
 
-/* generated-media (solid / text) editor section — controls reuse the
-   generators.css .gen-color / .gen-textarea styles, loaded via generated.ts. */
-.insp-section .gen-color {
-  width: 44px;
-  height: 28px;
-}
+/* generated-media (solid / text) editor section — the text field reuses the
+   generators.css .gen-textarea style, loaded via generated.ts; the colour is
+   the shared colour button (ui/color-button.css). */
 .insp-section .gen-textarea {
   width: 100%;
   min-height: 56px;

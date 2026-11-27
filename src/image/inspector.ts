@@ -47,7 +47,7 @@ import { toast } from "../ui/toast";
 import { ADJUST_IDENTITY, isIdentityAdjust } from "./adjust/plan";
 import { openCanvasSizeDialog } from "./canvas-size-dialog";
 import type { ImageEditorCtx } from "./context";
-import { buildTextSection } from "./text/text-section";
+import { buildTextSection, type HeldPicker } from "./text/text-section";
 import { startImageCrop } from "./crop-image";
 import { IMAGE_SCALE_GUARD, layerToCanvas, visibleBox } from "./geom";
 import { imgIcon } from "./icons";
@@ -323,6 +323,10 @@ export function createGestures(
 /* The panel                                                           */
 /* ------------------------------------------------------------------ */
 
+/** The layer a structure key names (structKey is `trackId|kind[|stamp]`):
+ *  the same layer whatever its generator's stamp. */
+const layerPart = (k: string): string => k.split("|").slice(0, 2).join("|");
+
 export interface InspectorOpts {
   /** Enter the on-canvas crop of a layer (the select tool's crop mode, which
    *  a double-click on the layer also opens). False when it was refused. */
@@ -334,8 +338,9 @@ export function mountImageInspector(
   ctx: ImageEditorCtx,
   opts: InspectorOpts,
 ): {
-  /** Close an open background picker, dropping the colour it is previewing
-   *  (synchronous: the window is closing, and its save reads the store). */
+  /** Close an open colour picker (the background's, or a solid's or text's),
+   *  dropping the colour it is previewing (synchronous: the window is
+   *  closing, and its save reads the store). */
   dropPreview(): void;
   dispose(): void;
 } {
@@ -938,6 +943,30 @@ export function mountImageInspector(
     picker?.close();
   }
 
+  /** The open colour picker of a layer section (solid or text), if any. It is
+   *  anchored to a button in the panel; the Background picker above is the
+   *  canvas panel's own. */
+  let livePicker: HeldPicker | null = null;
+  let pickerHolds = 0;
+  /** A layer section's picker opened: hold this layer's rebuilds until it
+   *  closes (its live colours restamp a solid, which would rebuild the panel
+   *  under it), and keep it reachable for a crop or the window closing. */
+  const holdPicker = (b: HeldPicker): (() => void) => {
+    livePicker = b;
+    pickerHolds++;
+    let done = false;
+    return () => {
+      if (done) return;
+      done = true;
+      pickerHolds--;
+      if (livePicker === b) livePicker = null;
+      // the panel was built before the live colours: describe the result
+      queueMicrotask(() => {
+        if (!disposed) sync();
+      });
+    };
+  };
+
   /** Two buttons side by side under one label, as the layer section's
    *  rotate row: short visible words, the full action in the title. */
   function pairField(label: string, a: HTMLButtonElement, b: HTMLButtonElement): HTMLElement {
@@ -1179,15 +1208,23 @@ export function mountImageInspector(
           // Its cleanup (the font picker) runs with the build's.
           onCleanup: (fn) => cleanup.push(fn),
           closed: () => disposed,
+          // its colour previews live on a closed layer, one step per pick
+          gesture: () => gesture(),
+          pickerOpen: holdPicker,
         }),
       );
     } else if (l.kind === "solid") {
       const gen = buildGeneratedSection(
         { session, refresh: () => ctx.requestRender() },
         { clip: l.clip, media: l.media },
-        // Its cleanup (the font picker) runs
-        // with the build's: on the next rebuild and on dispose.
-        { sharedNote: false, onCleanup: (fn) => cleanup.push(fn), closed: () => disposed },
+        // Its cleanup (the font picker, the colour button) runs with the
+        // build's: on the next rebuild and on dispose.
+        {
+          sharedNote: false,
+          onCleanup: (fn) => cleanup.push(fn),
+          closed: () => disposed,
+          holdRebuild: holdPicker,
+        },
       );
       if (gen) body.appendChild(gen);
     } else if (l.kind === "drawing") {
@@ -1202,7 +1239,11 @@ export function mountImageInspector(
   function sync(): void {
     if (disposed || gestures.pending > 0) return;
     const key = structKey();
-    if (key !== builtKey) {
+    // A colour picker open in this layer's own section is anchored in the
+    // panel, and its live colours restamp the solid: same layer, values only.
+    // Another layer still rebuilds (and that closes the picker, committing).
+    const held = pickerHolds > 0 && builtKey !== null && layerPart(key) === layerPart(builtKey);
+    if (key !== builtKey && !held) {
       rebuild(key);
       return;
     }
@@ -1252,6 +1293,8 @@ export function mountImageInspector(
     if (inert) {
       flushGestures();
       closePicker();
+      // a crop must not start under a live colour edit of a layer section
+      livePicker?.close();
     }
     host.inert = inert;
   };
@@ -1263,6 +1306,8 @@ export function mountImageInspector(
   return {
     dropPreview(): void {
       dropPickerPreview?.();
+      // a solid's or a text's picker: back to its last finished pick
+      livePicker?.dropPreview();
     },
     dispose(): void {
       if (disposed) return;

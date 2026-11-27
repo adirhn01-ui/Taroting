@@ -41,14 +41,10 @@
   width: 100%;
 }
 
-.gen-color {
-  width: 44px;
-  height: 28px;
-  padding: 0;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-s, 4px);
-  background: transparent;
-  cursor: pointer;
+/* The shared colour button (ui/color-button.css) keeps its own width in a
+   field's column instead of stretching across it. */
+.gen-field > .colorbtn {
+  align-self: flex-start;
 }
 
 .gen-swatches {

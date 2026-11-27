@@ -22,7 +22,7 @@ import "./generators.css";
 import { fontRequestOf, isFontId, missingFontNotice } from "../../core/font-id";
 import { textLabel } from "../../core/media-name";
 import { addGeneratedMedia } from "../../core/project";
-import type { ProjectSession } from "../../core/session";
+import { normalizeHexColor, settingsStore, type ProjectSession } from "../../core/session";
 import {
   IMAGE_CANVAS_MAX_SIDE,
   type FontFamily,
@@ -38,6 +38,7 @@ import {
 import { ensureFonts, facesOf, fontFace, fontsReady, missingFonts, mountFontPicker } from "../../fonts";
 import { activeRuns, genFontRequests, honourRunFaces } from "../../core/gen-text-runs";
 import { measureStyledText } from "./styled-text";
+import { inkPresets, mountColorButton, type ColorButton } from "../../ui/color-button";
 import { trapTab } from "../../ui/focus";
 import { applySpellCheck } from "../../core/spell-check";
 import { toast } from "../../ui/toast";
@@ -325,6 +326,10 @@ interface Modal {
   close(): void;
   /** True once any close path has run. */
   isClosed(): boolean;
+  /** A popover (the colour picker) opened over the dialog: until the returned
+   *  release runs, Escape and a press on the backdrop belong to the popover,
+   *  not to the dialog. The release is idempotent. */
+  holdPopover(): () => void;
 }
 
 function openModal(title: string, onClose?: () => void): Modal {
@@ -345,6 +350,14 @@ function openModal(title: string, onClose?: () => void): Modal {
   const footer = backdrop.querySelector<HTMLElement>(".gen-footer")!;
 
   const releaseTrap = trapTab(backdrop);
+  /** Popovers open over the dialog right now. */
+  let popovers = 0;
+  /** The last press began while a popover was open, so that press closed the
+   *  popover (its own outside-press dismiss) and must not close the dialog too. */
+  let popoverAtDown = false;
+  const onDocDown = (): void => {
+    popoverAtDown = popovers > 0;
+  };
   // Idempotent: a create closes it, and the caller's teardown may call the
   // returned closer again afterwards — `onClose` must still fire only once.
   let closed = false;
@@ -352,24 +365,39 @@ function openModal(title: string, onClose?: () => void): Modal {
     if (closed) return;
     closed = true;
     document.removeEventListener("keydown", onKeydown, true);
+    document.removeEventListener("pointerdown", onDocDown, true);
     releaseTrap();
     backdrop.remove();
     onClose?.();
   };
   function onKeydown(e: KeyboardEvent): void {
-    if (e.key === "Escape") {
+    // An open colour picker takes its own Escape (a cancel); the dialog stays.
+    if (e.key === "Escape" && popovers === 0) {
       e.preventDefault();
       e.stopPropagation();
       close();
     }
   }
+  // Both registered with the dialog, so they run before the capture listeners
+  // of any popover opened over it later.
   document.addEventListener("keydown", onKeydown, true);
+  document.addEventListener("pointerdown", onDocDown, true);
   backdrop.addEventListener("mousedown", (e) => {
-    if (e.target === backdrop) close();
+    if (e.target === backdrop && !popoverAtDown) close();
   });
   backdrop.querySelector("[data-close]")!.addEventListener("click", close);
 
-  return { backdrop, body, footer, close, isClosed: () => closed };
+  const holdPopover = (): (() => void) => {
+    popovers++;
+    let done = false;
+    return () => {
+      if (done) return;
+      done = true;
+      popovers--;
+    };
+  };
+
+  return { backdrop, body, footer, close, isClosed: () => closed, holdPopover };
 }
 
 /** A labelled field row. */
@@ -380,6 +408,56 @@ function fieldRow(label: string, control: HTMLElement): HTMLElement {
   l.textContent = label;
   row.append(l, control);
   return row;
+}
+
+/**
+ * A dialog's colour: the shared colour button (face + hex, opening the shared
+ * picker over the dialog). `onChange` runs on every preview and every finished
+ * pick, so the dialog's own preview follows the picker live; nothing is stored
+ * until the dialog's confirm reads `value()`. While the picker is open the
+ * dialog holds its Escape and backdrop (`holdPopover`); focus comes back to
+ * the button when the picker leaves it on <body>, so the dialog's Tab trap
+ * keeps working. The caller disposes the button on every close path.
+ */
+function dialogColor(
+  m: Modal,
+  label: string,
+  initial: string,
+  op: string,
+  onChange: () => void,
+): { button: ColorButton; value(): string; set(hex: string): void } {
+  let now = initial;
+  let release: (() => void) | null = null;
+  const take = (hex: string): void => {
+    now = normalizeHexColor(hex, now);
+    onChange();
+  };
+  const button = mountColorButton({
+    label,
+    read: () => now,
+    defaultValue: initial,
+    presets: () => inkPresets(settingsStore.get().inkColors),
+    recent: true,
+    returnFocus: true,
+    onOpen: () => {
+      release = m.holdPopover();
+    },
+    onPreview: take,
+    onCommit: take,
+    onClose: () => {
+      release?.();
+      release = null;
+    },
+    op,
+  });
+  return {
+    button,
+    value: () => now,
+    set(hex) {
+      take(hex);
+      button.refresh();
+    },
+  };
 }
 
 function makeButton(label: string, cls: string): HTMLButtonElement {
@@ -409,10 +487,13 @@ export function openGeneratorDialog(
 function openTextDialog(ctx: GeneratorDialogCtx | GeneratorCreate): () => void {
   // The picker's listeners go with the dialog, on every close path.
   let picker: { refresh(): void; dispose(): void } | null = null;
+  let color: ColorButton | null = null;
   const callerClose = "onCreate" in ctx ? ctx.onClose : undefined;
   const m = openModal("Add text", () => {
     picker?.dispose();
     picker = null;
+    color?.dispose();
+    color = null;
     callerClose?.();
   });
 
@@ -437,11 +518,9 @@ function openTextDialog(ctx: GeneratorDialogCtx | GeneratorCreate): () => void {
   sizeInput.step = "1";
   sizeInput.value = "96";
 
-  // Color
-  const colorInput = document.createElement("input");
-  colorInput.type = "color";
-  colorInput.className = "gen-color";
-  colorInput.value = "#ffffff";
+  // Color: the shared colour button; the preview follows the picker live.
+  const textColor = dialogColor(m, "Text color", "#ffffff", "Add text", () => renderPreview());
+  color = textColor.button;
 
   // Bold / Italic switches
   const boldSwitch = document.createElement("input");
@@ -465,7 +544,7 @@ function openTextDialog(ctx: GeneratorDialogCtx | GeneratorCreate): () => void {
         text: textarea.value,
         fontFamily: font.legacy,
         sizePx: clamp(Math.round(Number(sizeInput.value) || MIN_SIZE), MIN_SIZE, MAX_SIZE),
-        color: colorInput.value,
+        color: textColor.value(),
         bold: boldSwitch.checked,
         italic: italicSwitch.checked,
       },
@@ -497,7 +576,6 @@ function openTextDialog(ctx: GeneratorDialogCtx | GeneratorCreate): () => void {
   for (const ev of ["input", "change"]) {
     textarea.addEventListener(ev, renderPreview);
     sizeInput.addEventListener(ev, renderPreview);
-    colorInput.addEventListener(ev, renderPreview);
     boldSwitch.addEventListener(ev, renderPreview);
     italicSwitch.addEventListener(ev, renderPreview);
   }
@@ -534,7 +612,7 @@ function openTextDialog(ctx: GeneratorDialogCtx | GeneratorCreate): () => void {
     (() => {
       const row = document.createElement("div");
       row.className = "gen-row";
-      row.append(fieldRow("Size (px)", sizeInput), fieldRow("Color", colorInput));
+      row.append(fieldRow("Size (px)", sizeInput), fieldRow("Color", textColor.button.el));
       return row;
     })(),
     toggles,
@@ -588,7 +666,13 @@ function openTextDialog(ctx: GeneratorDialogCtx | GeneratorCreate): () => void {
 /* ---------------- SOLID ---------------- */
 
 function openSolidDialog(ctx: GeneratorDialogCtx | GeneratorCreate): () => void {
-  const m = openModal("Add solid", "onCreate" in ctx ? ctx.onClose : undefined);
+  let color: ColorButton | null = null;
+  const callerClose = "onCreate" in ctx ? ctx.onClose : undefined;
+  const m = openModal("Add solid", () => {
+    color?.dispose();
+    color = null;
+    callerClose?.();
+  });
   const p = ctx.session.project;
   // Image mode: integer sides ≥ 1 (never even-rounded, never 16..8192-clamped),
   // pre-filled with the caller's size. The video branch is unchanged.
@@ -597,10 +681,9 @@ function openSolidDialog(ctx: GeneratorDialogCtx | GeneratorCreate): () => void 
     ? ctx.defaultSize
     : { w: p.timeline.width, h: p.timeline.height };
 
-  const colorInput = document.createElement("input");
-  colorInput.type = "color";
-  colorInput.className = "gen-color";
-  colorInput.value = "#000000";
+  // The shared colour button; the preview follows the picker live.
+  const solidColor = dialogColor(m, "Solid color", "#000000", "Add solid", () => renderPreview());
+  color = solidColor.button;
 
   const swatchRow = document.createElement("div");
   swatchRow.className = "gen-swatches";
@@ -610,10 +693,7 @@ function openSolidDialog(ctx: GeneratorDialogCtx | GeneratorCreate): () => void 
     dot.className = "gen-swatch__dot";
     dot.style.background = hex;
     b.prepend(dot);
-    b.addEventListener("click", () => {
-      colorInput.value = hex;
-      renderPreview();
-    });
+    b.addEventListener("click", () => solidColor.set(hex));
     swatchRow.appendChild(b);
   };
   preset("Black", "#000000");
@@ -621,7 +701,7 @@ function openSolidDialog(ctx: GeneratorDialogCtx | GeneratorCreate): () => void 
 
   const colorWrap = document.createElement("div");
   colorWrap.className = "gen-row gen-row--color";
-  colorWrap.append(colorInput, swatchRow);
+  colorWrap.append(solidColor.button.el, swatchRow);
 
   const wInput = document.createElement("input");
   wInput.type = "number";
@@ -645,10 +725,9 @@ function openSolidDialog(ctx: GeneratorDialogCtx | GeneratorCreate): () => void 
   const preview = document.createElement("div");
   preview.className = "gen-preview gen-preview--solid";
   const renderPreview = (): void => {
-    preview.style.background = colorInput.value;
+    preview.style.background = solidColor.value();
   };
   renderPreview();
-  colorInput.addEventListener("input", renderPreview);
 
   m.body.append(fieldRow("Color", colorWrap), dimRow, preview);
 
@@ -659,7 +738,7 @@ function openSolidDialog(ctx: GeneratorDialogCtx | GeneratorCreate): () => void 
   confirm.addEventListener("click", () => {
     if (submitted) return;
     submitted = true;
-    const hex = colorInput.value;
+    const hex = solidColor.value();
     let w: number;
     let h: number;
     if ("onCreate" in ctx) {
@@ -678,6 +757,6 @@ function openSolidDialog(ctx: GeneratorDialogCtx | GeneratorCreate): () => void 
   });
   m.footer.append(cancel, confirm);
 
-  setTimeout(() => colorInput.focus(), 0);
+  setTimeout(() => solidColor.button.el.focus(), 0);
   return m.close;
 }

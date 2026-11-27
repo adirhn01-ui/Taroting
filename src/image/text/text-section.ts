@@ -14,12 +14,22 @@
 import { measureText, measureTextWhenReady, styleAvailability } from "../../editor/media/generators";
 import { mountFontPicker } from "../../fonts";
 import { hasStrongRtl } from "../../core/gen-text-runs";
+import { normalizeHexColor, settingsStore } from "../../core/session";
+import type { ProjectFile } from "../../core/types";
+import { inkPresets, mountColorButton, type ColorButton } from "../../ui/color-button";
 import type { ImageEditorCtx, TextRangeStyle, TextStylePatch } from "../context";
 import { findLayer, setTextGen, TEXT_SIZE_MAX, TEXT_SIZE_MIN } from "../layers";
+import { DEFAULT_TOOL_STATE } from "../tool-state";
 import { applyTextStyle, uiTextSize, type TextGen } from "./text-style";
 
 /** The title of a range control a right-to-left text disables. */
 export const RTL_RANGE_TITLE = "Styling part of right-to-left text is not available yet";
+
+/** What the panel may do with the section's open colour picker. */
+export interface HeldPicker {
+  close(): void;
+  dropPreview(): void;
+}
 
 export interface TextSectionHooks {
   /** Register a value refresher (runs now, then on every project change). */
@@ -29,6 +39,14 @@ export interface TextSectionHooks {
   /** True once the inspector itself is gone (the editor closed): a style
    *  still waiting for its font then lands nothing. */
   closed?: () => boolean;
+  /** A live-edit gesture of the inspector (image/inspector.ts createGestures):
+   *  `write` is a no-history write, `commit` lands one step (dropped if
+   *  another writer moved the project). Without it the colour commits per
+   *  pick with no live preview. */
+  gesture?: () => { write(apply: () => void): void; commit(): void };
+  /** The section's colour picker opened (image/inspector.ts holdPicker):
+   *  the panel can close it or drop its preview. Returns the release. */
+  pickerOpen?: (picker: HeldPicker) => () => void;
 }
 
 function el<K extends keyof HTMLElementTagNameMap>(tag: K, cls?: string, text?: string): HTMLElementTagNameMap[K] {
@@ -196,14 +214,90 @@ export function buildTextSection(ctx: ImageEditorCtx, trackId: string, hooks: Te
     }
   });
 
-  const color = el("input", "gen-color");
-  color.type = "color";
-  color.setAttribute("aria-label", "Text color");
-  color.addEventListener("change", () => style({ color: color.value }, true));
+  // Colour: the shared colour button. A closed layer previews live through
+  // the inspector's gesture (one step per finished pick); an open text takes
+  // each finished pick into its own edit, nothing while dragging.
+  let g: ReturnType<NonNullable<TextSectionHooks["gesture"]>> | null = null;
+  /** The project this colour gesture began on, and what its last write left:
+   *  a write back to the starting colour restores that very project, so the
+   *  gesture lands no step (createGestures compares with sameEdit). Re-based
+   *  when anything else wrote in between. */
+  let gBase: ProjectFile | null = null;
+  let gLast: ProjectFile | null = null;
+  /** The layer in `hex`, its box kept (a colour never changes measurement). */
+  const writeColor = (hex: string): void => {
+    const c = normalizeHexColor(hex, "");
+    if (c === "") return;
+    const cur = session.project;
+    if (gBase === null || gLast !== cur) gBase = cur;
+    if (genOf(gBase)?.color === c && gBase !== cur) {
+      session.replace(gBase);
+    } else {
+      const now = genNow();
+      const l = findLayer(cur, trackId);
+      if (now && l) {
+        const next = applyTextStyle(now, { color: c });
+        // setTextGen keeps the stored side for a missing one (layers.ts side())
+        if (next !== now) session.replace(setTextGen(cur, trackId, next, l.media.width ?? 0, l.media.height ?? 0));
+      }
+    }
+    gLast = session.project;
+  };
+  /** The picker opened while this layer was open for typing. */
+  let openedOnText = false;
+  let release: (() => void) | null = null;
+  const color: ColorButton = mountColorButton({
+    label: "Text color",
+    read: () => rangeStyle()?.c ?? genNow()?.color ?? "#000000",
+    defaultValue: DEFAULT_TOOL_STATE.colors.text,
+    presets: () => inkPresets(settingsStore.get().inkColors),
+    recent: true,
+    onOpen: () => {
+      openedOnText = openHere() !== null;
+      release = hooks.pickerOpen?.(color) ?? null;
+    },
+    onPreview: (hex) => {
+      // Open text: nothing is streamed. A selected part takes one step of
+      // the editor's own undo per call, and a whole-text restyle re-measures
+      // the open text; each finished pick lands below instead.
+      if (openHere() || openedOnText) return;
+      if (!hooks.gesture) return;
+      (g ??= hooks.gesture()).write(() => writeColor(hex));
+    },
+    onCommit: (hex) => {
+      const h = openHere();
+      if (h) {
+        // restyle() itself sends a selected part to applyRange; both are
+        // no-ops for the same colour, so the closing re-commit adds nothing
+        h.restyle({ color: hex });
+        return;
+      }
+      // Opened on the open text, which has closed since (a press outside it
+      // closes it BEFORE the picker dismisses): what was picked landed with
+      // the text. Falling through would colour the whole layer.
+      if (openedOnText) return;
+      if (g) {
+        g.write(() => writeColor(hex));
+        g.commit();
+        gBase = gLast = null;
+        return;
+      }
+      style({ color: hex }, false);
+    },
+    onClose: () => {
+      release?.();
+      release = null;
+      // the keyboard goes back into the open text only once the picker is gone
+      openHere()?.refocus();
+      openedOnText = false;
+    },
+    op: "Image editor",
+  });
+  cleanups.push(() => color.dispose());
 
   const row = el("div", "insp-row");
   row.appendChild(field("Size (px)", sizeInput));
-  row.appendChild(field("Color", color));
+  row.appendChild(field("Color", color.el));
   s.appendChild(row);
 
   const boldSwitch = el("input", "switch");
@@ -247,9 +341,7 @@ export function buildTextSection(ctx: ImageEditorCtx, trackId: string, hooks: Te
   );
   watch(
     () => rangeStyle()?.c ?? genNow()?.color ?? "#000000",
-    (v) => {
-      color.value = v;
-    },
+    () => color.refresh(),
   );
   watch(
     () => {
@@ -276,11 +368,10 @@ export function buildTextSection(ctx: ImageEditorCtx, trackId: string, hooks: Te
   watch(rtlRange, (off) => {
     const why = off ? RTL_RANGE_TITLE : "";
     sizeInput.disabled = off;
-    color.disabled = off;
+    color.setDisabled(off, why);
     // The picker's own button: a disabled one opens no list.
     for (const c of Array.from(fontHost.children)) if (c.tagName === "BUTTON") (c as HTMLButtonElement).disabled = off;
     sizeInput.title = why;
-    color.title = why;
     fontHost.title = why;
     boldSwitch.title = why;
     italicSwitch.title = why;

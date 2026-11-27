@@ -1416,7 +1416,26 @@ export function mountInspector(
     // section — transforms still apply to generated clips.
     // Its cleanup (the font picker) runs with
     // the build's: on the next rebuild and on dispose.
-    const genSection = buildGeneratedSection(ctx, t, { onCleanup: (fn) => cleanup.push(fn), closed: () => disposed });
+    const genSection = buildGeneratedSection(ctx, t, {
+      onCleanup: (fn) => cleanup.push(fn),
+      closed: () => disposed,
+      // A colour picker of the section is anchored to a button in here, and
+      // a solid's live colours change the media the panel was built from:
+      // hold the rebuilds as a slider drag does. (A selection change still
+      // rebuilds: clearBuild disposes the button, which closes the picker
+      // and commits before the new build reads the project.)
+      holdRebuild: () => {
+        const token = {};
+        dragging = true;
+        holder = token;
+        return () => {
+          release(token);
+          // the panel was built before the picked colour: describe the
+          // result, one frame later and never under a press
+          if (!disposed) scheduleStaleRebuild();
+        };
+      },
+    });
     if (genSection) body.appendChild(genSection);
 
     // Video section only for video-track clips

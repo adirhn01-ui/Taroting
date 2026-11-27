@@ -7,9 +7,11 @@
 // ../media/generators.ts).
 
 import { updateMedia } from "../../core/project";
-import type { Clip, FontFamily, FontId, Generator, MediaRef } from "../../core/types";
+import { normalizeHexColor, settingsStore } from "../../core/session";
+import type { Clip, FontFamily, FontId, Generator, MediaRef, ProjectFile } from "../../core/types";
 import { mountFontPicker } from "../../fonts";
 import { applySpellCheck } from "../../core/spell-check";
+import { inkPresets, mountColorButton, type ColorButton } from "../../ui/color-button";
 import { measureTextWhenReady, styleAvailability, withFont } from "../media/generators";
 import type { InspectorCtx } from "./inspector";
 
@@ -57,6 +59,49 @@ function field(label: string, control: HTMLElement): HTMLElement {
   return f;
 }
 
+/** `p` with the generator of `mediaId` (a solid or a text) in colour `hex`;
+ *  `p` itself when nothing would change or `hex` is not a colour. The box is
+ *  kept: a colour never changes a text's measurement. */
+export function withGenColor(p: ProjectFile, mediaId: string, hex: string): ProjectFile {
+  const c = normalizeHexColor(hex, "");
+  if (c === "") return p;
+  const g = p.media.find((m) => m.id === mediaId)?.generator;
+  // compared as the button shows it: a hand-edited "#ABCDEF" is the same colour
+  if (!g || (g.type !== "solid" && g.type !== "text") || normalizeHexColor(g.color, "") === c) return p;
+  return updateMedia(p, mediaId, { generator: { ...g, color: c } });
+}
+
+type HoldRebuild = (picker: { close(): void; dropPreview(): void }) => () => void;
+
+/** One live colour gesture of a solid: previews are no-history writes, each
+ *  finished pick lands one step from the project the gesture began on. */
+function colorGesture(ctx: Pick<InspectorCtx, "session" | "refresh">, mediaId: string) {
+  let before: ProjectFile | null = null;
+  let written: ProjectFile | null = null;
+  const write = (hex: string): void => {
+    const cur = ctx.session.project;
+    // another writer since our last write: re-base, never push over it
+    if (before === null || cur !== written) before = cur;
+    // back on the colour this gesture began with: that very project, so a
+    // drag that returns to its start (or a dropped preview) records no step
+    const next = withGenColor(before, mediaId, hex) === before ? before : withGenColor(cur, mediaId, hex);
+    if (next !== cur) {
+      ctx.session.replace(next);
+      ctx.refresh();
+    }
+    written = ctx.session.project;
+  };
+  const commit = (hex: string): void => {
+    // write() re-bases on any other writer first, so what is now in the
+    // session is this gesture's own result
+    write(hex);
+    const b = before;
+    before = written = null;
+    if (b && b !== ctx.session.project) ctx.session.commitFrom(b);
+  };
+  return { write, commit };
+}
+
 /** Build the generated-media editor for the selected clip, or null when the
  *  media has no generator (or is a drawing, which has nothing to edit here).
  *  Commits (history entry) + refreshes on every edit.
@@ -71,7 +116,7 @@ export function buildGeneratedSection(
   opts: {
     sharedNote?: boolean;
     /** Registers a function the inspector runs when it replaces this section
-     *  or is disposed: it disposes the font picker. */
+     *  or is disposed: it disposes the font picker and the colour button. */
     onCleanup: (fn: () => void) => void;
     /** True once the editor itself has closed (the inspector's dispose). A
      *  commit still waiting for its font is then dropped; on a rebuild or a
@@ -99,9 +144,9 @@ export function buildGeneratedSection(
   };
 
   if (gen.type === "solid") {
-    buildSolid(s, gen, target.media, commitMedia);
+    opts.onCleanup(buildSolid(s, gen, target.media, commitMedia, ctx, opts.holdRebuild));
   } else {
-    opts.onCleanup(buildText(s, gen, mediaId, commitMedia, opts.closed));
+    opts.onCleanup(buildText(s, gen, mediaId, commitMedia, opts.closed, opts.holdRebuild));
   }
 
   if (opts.sharedNote !== false) {
@@ -123,14 +168,36 @@ function buildSolid(
   gen: Extract<Generator, { type: "solid" }>,
   media: MediaRef,
   commitMedia: (patch: Partial<MediaRef>) => void,
-): void {
-  const color = el("input", "gen-color");
-  color.type = "color";
-  color.value = gen.color;
-  color.addEventListener("change", () => {
-    commitMedia({ generator: { type: "solid", color: color.value } });
+  ctx: Pick<InspectorCtx, "session" | "refresh">,
+  holdRebuild: HoldRebuild | undefined,
+): () => void {
+  // Live: the stage recolours under the drag, one step per finished pick.
+  const g = colorGesture(ctx, media.id);
+  let release: (() => void) | null = null;
+  /** The solid's colour in the project NOW (the build's `gen` is stale after
+   *  a pick, until the rebuild one frame after the picker closes). */
+  const colorNow = (): string => {
+    const m = ctx.session.project.media.find((x) => x.id === media.id)?.generator;
+    return m?.type === "solid" ? m.color : gen.color;
+  };
+  const color: ColorButton = mountColorButton({
+    label: "Solid color",
+    read: colorNow,
+    defaultValue: "#000000",
+    presets: () => inkPresets(settingsStore.get().inkColors),
+    recent: true,
+    onOpen: () => {
+      release = holdRebuild?.(color) ?? null;
+    },
+    onPreview: (hex) => g.write(hex),
+    onCommit: (hex) => g.commit(hex),
+    onClose: () => {
+      release?.();
+      release = null;
+    },
+    op: "Inspector",
   });
-  s.appendChild(field("Color", color));
+  s.appendChild(field("Color", color.el));
 
   const wInput = el("input", "input insp-num");
   wInput.type = "number";
@@ -159,6 +226,8 @@ function buildSolid(
   row.appendChild(field("Width", wInput));
   row.appendChild(field("Height", hInput));
   s.appendChild(row);
+  // An open colour picker closes with the section (committing its pick).
+  return () => color.dispose();
 }
 
 /* ---------------- TEXT ---------------- */
@@ -169,6 +238,7 @@ function buildText(
   mediaKey: string,
   commitMedia: (patch: Partial<MediaRef>) => void,
   closed: () => boolean,
+  holdRebuild: HoldRebuild | undefined,
 ): () => void {
   // Commit the generator the user asked for, alongside its natural box. The
   // dims are always a true measurement of the generator stored beside them —
@@ -218,9 +288,41 @@ function buildText(
   sizeInput.step = "1";
   sizeInput.value = String(gen.sizePx);
 
-  const color = el("input", "gen-color");
-  color.type = "color";
-  color.value = gen.color;
+  // The colour: no live preview into the project. A text re-measures on every
+  // write, so it commits once per finished pick, through the same commit as
+  // every other control of this section.
+  // The colour the button shows (a project's colour is not checked on load):
+  // a closing re-commit of it then lands nothing, and any other commit stores
+  // that, as the native colour input used to.
+  let colorNow = normalizeHexColor(gen.color, "#ffffff");
+  /** The colour control's change: the whole text's commit. */
+  const onColor = (hex: string): void => {
+    colorNow = hex;
+    commit();
+  };
+  let release: (() => void) | null = null;
+  const color: ColorButton = mountColorButton({
+    label: "Text color",
+    read: () => colorNow,
+    defaultValue: "#ffffff", // the Add text dialog's default
+    presets: () => inkPresets(settingsStore.get().inkColors),
+    recent: true,
+    onOpen: () => {
+      release = holdRebuild?.(color) ?? null;
+    },
+    // the button's face shows the preview
+    onPreview: () => {},
+    // the picker's closing re-commit of the same colour must not land an
+    // empty step (commitMedia always makes a new project)
+    onCommit: (hex) => {
+      if (hex !== colorNow) onColor(hex);
+    },
+    onClose: () => {
+      release?.();
+      release = null;
+    },
+    op: "Inspector",
+  });
 
   const boldSwitch = el("input", "switch");
   boldSwitch.type = "checkbox";
@@ -247,7 +349,7 @@ function buildText(
         text: textarea.value,
         fontFamily: font.legacy,
         sizePx: clamp(Math.round(numberOr(sizeInput, gen.sizePx)), MIN_SIZE, MAX_SIZE),
-        color: color.value,
+        color: colorNow,
         bold: boldSwitch.checked,
         italic: italicSwitch.checked,
       },
@@ -258,7 +360,6 @@ function buildText(
 
   textarea.addEventListener("change", commit);
   sizeInput.addEventListener("change", commit);
-  color.addEventListener("change", commit);
   boldSwitch.addEventListener("change", commit);
   italicSwitch.addEventListener("change", commit);
   const picker = mountFontPicker(fontHost, {
@@ -274,14 +375,18 @@ function buildText(
   s.appendChild(field("Font", fontHost));
   const row = el("div", "insp-row");
   row.appendChild(field("Size (px)", sizeInput));
-  row.appendChild(field("Color", color));
+  row.appendChild(field("Color", color.el));
   s.appendChild(row);
   const toggles = el("div", "insp-row");
   toggles.appendChild(field("Bold", boldSwitch));
   toggles.appendChild(field("Italic", italicSwitch));
   s.appendChild(toggles);
 
-  // An open list held blockShortcuts: dispose releases it. A commit still
-  // waiting for its font is NOT dropped here (see commitGen's `closed`).
-  return picker.dispose;
+  // An open list held blockShortcuts: dispose releases it, and an open colour
+  // picker closes (committing its pick). A commit still waiting for its font
+  // is NOT dropped here (see commitGen's `closed`).
+  return () => {
+    picker.dispose();
+    color.dispose();
+  };
 }

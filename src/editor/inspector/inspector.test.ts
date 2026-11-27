@@ -67,6 +67,50 @@ vi.mock("../../fonts", () => ({
     return { refresh() {}, dispose: () => void p.disposed++ };
   },
 }));
+// The shared colour picker (opened by the generated section's colour button):
+// a recorder that keeps its contract — every close commits once, then onClose.
+const pickers = vi.hoisted(() => ({
+  list: [] as {
+    open: boolean;
+    preview(h: string): void;
+    commit(h: string): void;
+    done(): void;
+  }[],
+}));
+vi.mock("../../ui/color-picker", () => ({
+  openColorPicker(o: { value: string; onPreview(h: string): void; onCommit(h: string): void; onClose?(): void }) {
+    let cur = o.value;
+    const rec = {
+      open: true,
+      preview(h: string) {
+        cur = h;
+        o.onPreview(h);
+      },
+      commit(h: string) {
+        cur = h;
+        o.onCommit(h);
+      },
+      done() {
+        if (!rec.open) return;
+        rec.open = false;
+        o.onCommit(cur);
+        o.onClose?.();
+      },
+    };
+    pickers.list.push(rec);
+    return { close: () => rec.done() };
+  },
+}));
+// A pick is pushed to the recent colours: keep that in memory.
+vi.mock("../../core/session", async (orig) => {
+  const real = await orig<typeof import("../../core/session")>();
+  return {
+    ...real,
+    updateSettings: async (patch: object) => {
+      real.settingsStore.set({ ...real.settingsStore.get(), ...patch });
+    },
+  };
+});
 
 const { mountInspector, VOLUME_SCALE } = await import("./inspector");
 
@@ -92,6 +136,8 @@ class El {
   selected = false;
   disabled = false;
   focusValue = "";
+  // the colour button writes its face through the CSSOM
+  style: Record<string, string> = {};
   private listeners = new Map<string, Set<Handler>>();
   private attrs = new Map<string, string>();
   constructor(tag: string) {
@@ -980,5 +1026,104 @@ describe("the text section's cleanup (0.9.4 fonts)", () => {
     await flush();
     expect(t.history.length).toBe(1);
     expect(t.store.get().media.find((m) => m.id === "m-text")!.generator).toMatchObject({ text: "Late" });
+  });
+});
+
+describe("0.9.6: the generated section's colour picker holds the panel's rebuilds", () => {
+  const SOLID: MediaRef = {
+    id: "m-solid", path: "Solid", size: 0, mtimeMs: 0, kind: "image", duration: 0,
+    hasAudio: false, width: 64, height: 36,
+    generator: { type: "solid", color: "#123456" },
+  };
+  const withSolid = (clips: Clip[]): ProjectFile => {
+    const p = project(clips);
+    return { ...p, media: [...p.media, SOLID] };
+  };
+  const colorButton = (t: ReturnType<typeof mount>): El => t.host.find((e) => e.cls.has("colorbtn"))!;
+  const caption = (b: El): string => b.children[1]!.textContent;
+  const genOf = (t: ReturnType<typeof mount>, id: string) => t.store.get().media.find((m) => m.id === id)!.generator;
+  async function openPicker(t: ReturnType<typeof mount>) {
+    const before = pickers.list.length;
+    colorButton(t).fire("click");
+    await flush();
+    expect(pickers.list.length).toBe(before + 1);
+    return pickers.list[pickers.list.length - 1]!;
+  }
+
+  beforeEach(() => {
+    pickers.list = [];
+  });
+
+  it("a solid's live colours do not rebuild the panel under the picker; one rebuild a frame after it closes", async () => {
+    // keyframes: the engine refresh each preview makes would rebuild on its tick too
+    const kf = { x: [{ t: 1.5, v: 0 }, { t: 9.5, v: 80 }] };
+    const t = mount(withSolid([clip("a", "m-solid", { keyframes: kf })]), "a");
+    const btn = colorButton(t);
+    expect(caption(btn)).toBe("#123456");
+    const p = await openPicker(t);
+    p.preview("#00ff00");
+    p.preview("#00ee00");
+    await flush();
+    expect(genOf(t, "m-solid")).toEqual({ type: "solid", color: "#00ee00" });
+    expect(t.host.contains(btn)).toBe(true);
+    expect(p.open).toBe(true);
+    expect(t.history.length).toBe(0);
+    p.commit("#00ee00");
+    await flush();
+    expect(t.host.contains(btn)).toBe(true);
+    expect(t.history.length).toBe(1);
+    p.done();
+    expect(t.history.length).toBe(1);
+    // the rebuild waits for a frame
+    expect(t.host.contains(btn)).toBe(true);
+    frame();
+    expect(t.host.contains(btn)).toBe(false);
+    expect(caption(colorButton(t))).toBe("#00ee00");
+    // released: the panel follows the project again (an undo rebuilds it)
+    t.store.set(t.history[0]!);
+    await flush();
+    expect(caption(colorButton(t))).toBe("#123456");
+  });
+
+  it("a text's finished pick commits once under the hold and shows after the picker closes", async () => {
+    const t = mount(project([clip("a", "m-text")]), "a");
+    const btn = colorButton(t);
+    const p = await openPicker(t);
+    p.preview("#0000ff");
+    await flush();
+    expect(genOf(t, "m-text")).toMatchObject({ color: "#ff0000" });
+    p.commit("#0000ff");
+    await flush();
+    expect(genOf(t, "m-text")).toMatchObject({ color: "#0000ff" });
+    expect(t.history.length).toBe(1);
+    expect(t.host.contains(btn)).toBe(true);
+    p.done();
+    expect(t.history.length).toBe(1);
+    frame();
+    expect(caption(colorButton(t))).toBe("#0000ff");
+  });
+
+  it("selecting another clip with the picker open closes it and lands its pick", async () => {
+    const t = mount(withSolid([clip("a", "m-solid"), clip("b", "m-video", { timelineStart: 12 })]), "a");
+    const p = await openPicker(t);
+    p.preview("#00ff00");
+    t.selection.set("b");
+    await flush();
+    expect(p.open).toBe(false);
+    expect(genOf(t, "m-solid")).toEqual({ type: "solid", color: "#00ff00" });
+    expect(t.history.length).toBe(1);
+    expect(t.header()).toBe("beach.day");
+    // the hold is gone: a slider-free store change rebuilds as usual
+    frame();
+    expect(t.header()).toBe("beach.day");
+  });
+
+  it("disposing the inspector with the picker open closes it and leaves no frame behind", async () => {
+    const t = mount(withSolid([clip("a", "m-solid")]), "a");
+    const p = await openPicker(t);
+    p.preview("#00ff00");
+    t.handle.dispose();
+    expect(p.open).toBe(false);
+    expect(frames.size).toBe(0);
   });
 });

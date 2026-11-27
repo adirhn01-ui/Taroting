@@ -41,6 +41,64 @@ vi.mock("../../fonts", () => ({
   },
 }));
 vi.mock("../../ui/toast",() => ({ toast: { notice: (m: string) => void notes.list.push(m), info() {}, error() {} } }));
+// The shared colour picker, as a recorder keeping its contract: one open at a
+// time, every close commits once (Escape: the value it opened on) and then
+// calls onClose.
+interface PickerOpts {
+  anchor: unknown;
+  value: string;
+  label: string;
+  onPreview(h: string): void;
+  onCommit(h: string): void;
+  onClose?(): void;
+}
+interface PickerRec {
+  opts: PickerOpts;
+  open: boolean;
+  preview(h: string): void;
+  commit(h: string): void;
+  escape(): void;
+  done(): void;
+}
+const pk = vi.hoisted(() => ({ list: [] as PickerRec[] }));
+vi.mock("../../ui/color-picker", () => ({
+  openColorPicker(opts: PickerOpts) {
+    for (const r of pk.list) if (r.open) r.done();
+    let cur = opts.value;
+    const dismiss = (cancel: boolean): void => {
+      if (!rec.open) return;
+      rec.open = false;
+      opts.onCommit(cancel ? opts.value : cur);
+      opts.onClose?.();
+    };
+    const rec: PickerRec = {
+      opts,
+      open: true,
+      preview(h) {
+        cur = h;
+        opts.onPreview(h);
+      },
+      commit(h) {
+        cur = h;
+        opts.onCommit(h);
+      },
+      escape: () => dismiss(true),
+      done: () => dismiss(false),
+    };
+    pk.list.push(rec);
+    return { close: () => dismiss(false) };
+  },
+}));
+// Recent colours are saved through the settings command: kept in memory here.
+vi.mock("../../core/session", async (orig) => {
+  const real = await orig<typeof import("../../core/session")>();
+  return {
+    ...real,
+    updateSettings: vi.fn(async (patch: object) => {
+      real.settingsStore.set({ ...real.settingsStore.get(), ...patch });
+    }),
+  };
+});
 
 /* ---------------- a fake DOM with child nodes ---------------- */
 
@@ -236,6 +294,7 @@ beforeEach(() => {
   doc.activeElement = doc.body;
   notes.list.length = 0;
   picks.list.length = 0;
+  pk.list.length = 0;
 });
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -452,63 +511,287 @@ describe("styled parts in the in-place text tool", () => {
   });
 });
 
-describe("the inspector's text section on a styled text", () => {
-  type Node = { tagName: string; type?: string; disabled?: boolean; title?: string; value?: string; children: Node[]; fire?(t: string): unknown };
-  const all = (n: Node): Node[] => [n, ...n.children.flatMap(all)];
-  function section(t: ReturnType<typeof setup>) {
-    const watchers: (() => void)[] = [];
-    const root = buildTextSection(t.ctx as never, t.ctx.selection.get()!, {
-      watch: (read, write) => {
-        let last: unknown = Symbol();
-        const run = () => {
-          const v = read();
-          if (v !== last) write((last = v) as never);
-        };
-        run();
-        watchers.push(run);
-      },
-      onCleanup() {},
-    }) as unknown as Node;
-    t.session.store.subscribe(() => watchers.forEach((w) => w()));
-    const els = all(root);
-    return {
-      fontBtn: els.find((e) => e.tagName === "BUTTON" && e.type !== "button")!,
-      color: els.find((e) => e.tagName === "INPUT" && e.type === "color")!,
-      size: els.find((e) => e.tagName === "INPUT" && e.type === "number")!,
-    };
-  }
+type SecNode = { tagName: string; type?: string; className?: string; disabled?: boolean; title?: string; value?: string; textContent?: string; children: SecNode[]; fire(t: string, init?: Record<string, unknown>): unknown };
+const allOf = (n: SecNode): SecNode[] => [n, ...n.children.flatMap(allOf)];
+/** The inspector's text section over the open (or closed) text of `t`, its
+ *  watches run on every project change as the inspector's are. */
+function section(t: ReturnType<typeof setup>, more: Partial<import("./text-section").TextSectionHooks> = {}) {
+  const watchers: (() => void)[] = [];
+  const cleanups: (() => void)[] = [];
+  const root = buildTextSection(t.ctx as never, t.ctx.selection.get()!, {
+    watch: (read, write) => {
+      let last: unknown = Symbol();
+      const run = () => {
+        const v = read();
+        if (v !== last) write((last = v) as never);
+      };
+      run();
+      watchers.push(run);
+    },
+    onCleanup: (fn) => void cleanups.push(fn),
+    ...more,
+  }) as unknown as SecNode;
+  t.session.store.subscribe(() => watchers.forEach((w) => w()));
+  const els = allOf(root);
+  return {
+    fontBtn: els.find((e) => e.tagName === "BUTTON" && e.type !== "button")!,
+    color: els.find((e) => e.tagName === "BUTTON" && (e.className ?? "").split(" ").includes("colorbtn"))!,
+    size: els.find((e) => e.tagName === "INPUT" && e.type === "number")!,
+    natives: els.filter((e) => e.tagName === "INPUT" && e.type === "color"),
+    dispose: () => cleanups.forEach((c) => c()),
+  };
+}
+/** Click the colour button and wait for the (mocked) picker chunk. */
+async function openPicker(btn: SecNode): Promise<PickerRec> {
+  const before = pk.list.length;
+  btn.fire("click");
+  await new Promise((r) => setTimeout(r, 0));
+  expect(pk.list.length).toBe(before + 1);
+  return pk.list[pk.list.length - 1]!;
+}
 
+describe("the inspector's text section on a styled text", () => {
   it("a selected part of a right-to-left text disables every range control, the font too", async () => {
     const t = setup(gen({ text: "Hello אorld" }));
+    const { COLOR_BUTTON_TITLE } = await import("../../ui/color-button");
     const s = section(t);
     expect(s.fontBtn.disabled).toBe(false);
+    expect(s.color.disabled).toBe(false);
+    expect(s.color.title).toBe(COLOR_BUTTON_TITLE);
     t.select(0, 5);
     await settle();
     expect(s.size.disabled).toBe(true);
     expect(s.color.disabled).toBe(true);
+    expect(s.color.title).toBe(RTL_RANGE_TITLE);
     expect(s.fontBtn.disabled).toBe(true);
     expect(s.size.title).toBe(RTL_RANGE_TITLE);
     t.select(2, 2);
     await settle();
     expect(s.fontBtn.disabled).toBe(false);
-    expect(s.color.title).toBe("");
+    expect(s.color.disabled).toBe(false);
+    expect(s.color.title).toBe(COLOR_BUTTON_TITLE);
   });
 
   it("a colour with a part selected styles that part; with none, the whole text", async () => {
     const t = setup();
     const s = section(t);
+    // the shared colour button, no native colour input left
+    expect(s.natives).toHaveLength(0);
     t.select(0, 5);
     await settle();
-    s.color.value = "#00aa00";
-    (s.color as unknown as { fire(t: string): unknown }).fire("change");
+    let p = await openPicker(s.color);
+    expect(p.opts.value).toBe("#abcdef");
+    expect(p.opts.label).toBe("Text color");
+    p.commit("#00aa00");
+    p.done();
     expect(t.genNow().color).toBe("#abcdef");
     expect(t.genNow().runs).toEqual([{ s: 0, e: 5, c: "#00aa00" }, RUN]);
     t.select(3, 3);
     await settle();
-    s.color.value = "#0000aa";
-    (s.color as unknown as { fire(t: string): unknown }).fire("change");
+    p = await openPicker(s.color);
+    p.commit("#0000aa");
+    p.done();
     expect(t.genNow().color).toBe("#0000aa");
     expect(t.genNow().runs).toEqual([{ s: 6, e: 11, size: 64 }]);
+  });
+});
+
+describe("the text section's colour button (0.9.6)", () => {
+  /** createGestures' contract (image/inspector.ts), over the test session:
+   *  a write re-bases after another writer; a commit lands one step only
+   *  while the project is still the one it wrote, and not when it is back
+   *  where it began. */
+  function gestures(session: FakeSession) {
+    let made = 0;
+    return {
+      made: () => made,
+      gesture: () => {
+        made++;
+        let before: ProjectFile | null = null;
+        let written: ProjectFile | null = null;
+        return {
+          write(apply: () => void) {
+            if (before === null) before = written = session.project;
+            if (session.project !== written) before = session.project;
+            apply();
+            written = session.project;
+          },
+          commit() {
+            const b = before;
+            const mine = written !== null && session.project === written;
+            before = written = null;
+            if (b && mine && session.project !== b) session.commitFrom(b);
+          },
+        };
+      },
+    };
+  }
+  const closedText = () => {
+    const t = setup();
+    t.ed.commit();
+    // the shell clears the handle it published itself (setup published it)
+    t.textEdit.set(null);
+    t.session.past.length = 0;
+    return t;
+  };
+
+  it("on a closed layer, previews recolour the layer with no step; the pick is one step, the box kept", async () => {
+    const t = closedText();
+    const g = gestures(t.session);
+    const s = section(t, { gesture: g.gesture });
+    const start = t.session.project;
+    const box = [findLayer(start, t.ctx.selection.get()!)!.media.width, findLayer(start, t.ctx.selection.get()!)!.media.height];
+    const p = await openPicker(s.color);
+    p.preview("#112233");
+    expect(t.genNow().color).toBe("#112233");
+    p.preview("#445566");
+    expect(t.genNow().color).toBe("#445566");
+    expect(t.session.past).toHaveLength(0);
+    p.commit("#445566");
+    expect(t.session.past).toEqual([start]);
+    const l = findLayer(t.session.project, t.ctx.selection.get()!)!;
+    expect([l.media.width, l.media.height]).toEqual(box);
+    // a whole-text colour takes the colour off the styled part, as every
+    // whole-text control does
+    expect(t.genNow().runs).toEqual([{ s: 6, e: 11, size: 64 }]);
+    // the picker's closing re-commit of the same colour is no second step
+    p.done();
+    expect(t.session.past).toHaveLength(1);
+    expect(s.color.textContent).toBe("#445566");
+  });
+
+  it("previews that end back on the starting colour record nothing: the very project is back", async () => {
+    const t = closedText();
+    const g = gestures(t.session);
+    const s = section(t, { gesture: g.gesture });
+    const start = t.session.project;
+    const p = await openPicker(s.color);
+    p.preview("#112233");
+    expect(t.session.project).not.toBe(start);
+    p.preview("#abcdef");
+    // restored, runs and all, not re-made
+    expect(t.session.project).toBe(start);
+    p.commit("#abcdef");
+    p.done();
+    expect(t.session.project).toBe(start);
+    expect(t.session.past).toHaveLength(0);
+  });
+
+  it("dropPreview puts back the last finished pick, with no step for the preview", async () => {
+    const t = closedText();
+    const g = gestures(t.session);
+    let held: import("./text-section").HeldPicker | null = null;
+    const s = section(t, { gesture: g.gesture, pickerOpen: (b) => ((held = b), () => {}) });
+    const p = await openPicker(s.color);
+    p.preview("#111111");
+    p.commit("#111111");
+    expect(t.session.past).toHaveLength(1);
+    const afterPick = t.session.project;
+    p.preview("#222222");
+    expect(t.genNow().color).toBe("#222222");
+    held!.dropPreview();
+    expect(p.open).toBe(false);
+    expect(t.genNow().color).toBe("#111111");
+    expect(t.session.project).toBe(afterPick);
+    expect(t.session.past).toHaveLength(1);
+  });
+
+  it("without a gesture hook a pick commits once, with no preview", async () => {
+    const t = closedText();
+    const s = section(t);
+    const start = t.session.project;
+    const p = await openPicker(s.color);
+    p.preview("#123456");
+    expect(t.session.project).toBe(start);
+    p.commit("#123456");
+    expect(t.genNow().color).toBe("#123456");
+    p.done();
+    expect(t.session.past).toEqual([start]);
+  });
+
+  it("on an open text, previews change nothing and each pick restyles it once", async () => {
+    const t = setup();
+    const g = gestures(t.session);
+    const s = section(t, { gesture: g.gesture });
+    const h = t.textEdit.get()!;
+    const restyle = vi.spyOn(h, "restyle");
+    const start = t.session.project;
+    const p = await openPicker(s.color);
+    p.preview("#00ff00");
+    p.preview("#00ee00");
+    expect(t.session.project).toBe(start);
+    expect(restyle).not.toHaveBeenCalled();
+    expect(g.made()).toBe(0);
+    p.commit("#00ee00");
+    expect(restyle).toHaveBeenCalledTimes(1);
+    expect(t.genNow().color).toBe("#00ee00");
+    // no step of the session's own while the text is open: it lands with the edit
+    expect(t.session.past).toHaveLength(0);
+  });
+
+  it("with a part selected, the closing re-commit adds no editor step: one Ctrl+Z takes the pick back", async () => {
+    const t = setup();
+    const s = section(t, { gesture: gestures(t.session).gesture });
+    t.select(0, 5);
+    await settle();
+    const p = await openPicker(s.color);
+    p.preview("#00aa00");
+    expect(t.genNow().runs).toEqual([RUN]);
+    p.commit("#00aa00");
+    p.done();
+    expect(t.genNow().runs).toEqual([{ s: 0, e: 5, c: "#00aa00" }, RUN]);
+    t.key("z", { ctrlKey: true });
+    expect(t.genNow().runs).toEqual([RUN]);
+  });
+
+  it("opened on a selected part, the text then closed: the closing commit leaves the rest of the text alone", async () => {
+    const t = setup();
+    const s = section(t, { gesture: gestures(t.session).gesture });
+    t.select(0, 5);
+    await settle();
+    const p = await openPicker(s.color);
+    p.commit("#00aa00");
+    // a press outside the text closes it before the picker dismisses
+    t.ed.commit();
+    expect(t.textEdit.get()).toBeNull();
+    const landed = t.session.project;
+    p.preview("#123123");
+    p.done();
+    expect(t.genNow().color).toBe("#abcdef");
+    expect(t.genNow().runs).toEqual([{ s: 0, e: 5, c: "#00aa00" }, RUN]);
+    expect(t.session.project).toBe(landed);
+  });
+
+  it("hands the keyboard back to the open text on close, not on a pick", async () => {
+    const t = setup();
+    const s = section(t);
+    t.select(0, 5);
+    await settle();
+    const h = t.textEdit.get()!;
+    const refocus = vi.spyOn(h, "refocus");
+    const p = await openPicker(s.color);
+    p.commit("#00aa00");
+    expect(refocus).not.toHaveBeenCalled();
+    // the pick published a fresh handle: the close reaches the current one
+    const now = t.textEdit.get()!;
+    const refocusNow = now === h ? refocus : vi.spyOn(now, "refocus");
+    p.done();
+    expect(refocusNow).toHaveBeenCalledTimes(1);
+  });
+
+  it("tells the panel when its picker opens, with the button, and releases once on close", async () => {
+    const t = closedText();
+    const opened: import("./text-section").HeldPicker[] = [];
+    let released = 0;
+    const s = section(t, { pickerOpen: (b) => (opened.push(b), () => void released++) });
+    const p = await openPicker(s.color);
+    expect(opened).toHaveLength(1);
+    expect(released).toBe(0);
+    opened[0]!.close();
+    expect(p.open).toBe(false);
+    expect(released).toBe(1);
+    s.dispose();
+    expect(released).toBe(1);
   });
 });
 
