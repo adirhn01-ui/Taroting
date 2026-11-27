@@ -29,8 +29,20 @@ vi.mock("../ui/color-picker", () => ({
   },
 }));
 
-const { mountToolbar, inkPresets, withRecent, sliderToSize, sizeToSlider, dotDiameter, BASE_INK_COLORS, HINT_NOTHING_TO_ERASE } =
-  await import("./toolbar");
+const {
+  mountToolbar,
+  inkPresets,
+  withRecent,
+  sliderToSize,
+  sizeToSlider,
+  dotDiameter,
+  BASE_INK_COLORS,
+  HINT_NOTHING_TO_ERASE,
+  presetOf,
+  applyBrushPatch,
+  applyShapePatch,
+} = await import("./toolbar");
+const { inkDotDiameter } = await import("./ink/sizes");
 
 /* ---------------- a fake DOM that counts every write ---------------- */
 
@@ -144,6 +156,22 @@ class El {
   }
   blur(): void {}
   focus(): void {}
+  /** canvas: no 2D context here (the sample painter then paints nothing) */
+  getContext(): null {
+    return null;
+  }
+  get firstChild(): El | null {
+    return this.children[0] ?? null;
+  }
+  removeChild(c: El): El {
+    c.remove();
+    return c;
+  }
+  /** only the one selector the pop-up asks for */
+  querySelector(sel: string): El | null {
+    if (sel !== 'input[type="range"]') throw new Error(`unsupported selector ${sel}`);
+    return this.find((e) => e.tagName === "input" && e.type === "range") ?? null;
+  }
   /** depth-first find */
   find(pred: (e: El) => boolean): El | undefined {
     for (const c of this.children) {
@@ -220,8 +248,8 @@ describe("toolbar paint", () => {
     await flush();
     expect(writes.filter((w) => w === "class.btn--on")).toHaveLength(2);
     expect(writes.filter((w) => w === "attr.aria-pressed")).toHaveLength(2);
-    expect(t.tool("pen").classList.contains("btn--on")).toBe(true);
-    expect(t.tool("pen").getAttribute("aria-pressed")).toBe("true");
+    expect(t.tool("brush").classList.contains("btn--on")).toBe(true);
+    expect(t.tool("brush").getAttribute("aria-pressed")).toBe("true");
     expect(t.tool("select").getAttribute("aria-pressed")).toBe("false");
     expect(t.byClass("imged-swatch-btn").hidden).toBe(false);
     expect(t.byClass("imged-brush").hidden).toBe(false);
@@ -237,21 +265,36 @@ describe("toolbar paint", () => {
 
   it("titles carry the LIVE chord, and none when unbound", async () => {
     const t = mount();
-    expect(t.tool("pen").title).toBe("Pen (Shift+P)");
-    expect(t.tool("marker").title).toBe("Marker");
-    expect(t.tool("pencil").title).toBe(`Pencil (${DEFAULT_SETTINGS.shortcuts.imgPencil})`);
+    // the Brush is titled for the preset in hand, with that preset's chord
+    expect(t.tool("brush").title).toBe("Brush: Pen (Shift+P)");
+    expect(t.tool("eraser").title).toBe(`Eraser (${DEFAULT_SETTINGS.shortcuts.imgEraser})`);
+    t.tools.set({ ...t.tools.get(), brush: "pencil" });
+    await flush();
+    expect(t.tool("brush").title).toBe(`Brush: Pencil (${DEFAULT_SETTINGS.shortcuts.imgPencil})`);
+    t.tools.set({ ...t.tools.get(), tool: "marker" });
+    await flush();
+    expect(t.tool("brush").title).toBe("Brush: Marker");
+    t.tools.set({ ...t.tools.get(), tool: "pen" });
     settingsStore.set({ ...settingsStore.get(), shortcuts: { ...settingsStore.get().shortcuts, imgPen: "Q" } });
     await flush();
-    expect(t.tool("pen").title).toBe("Pen (Q)");
+    expect(t.tool("brush").title).toBe("Brush: Pen (Q)");
     t.handle.dispose();
   });
 
-  it("eraser: no colour, the Stroke | Pixel pair, and the hint only with nothing to cut", async () => {
+  it("eraser: no colour, the Whole | Part pair, and the hint only with nothing to cut", async () => {
     const t = mount();
     t.tools.set({ ...t.tools.get(), tool: "eraser" });
     await flush();
     expect(t.byClass("imged-swatch-btn").hidden).toBe(true);
-    expect(t.byClass("imged-seg").hidden).toBe(false);
+    const seg = t.byClass("imged-seg");
+    expect(seg.hidden).toBe(false);
+    expect(seg.getAttribute("aria-label")).toBe("Erase");
+    expect(seg.children.map((b) => b.textContent)).toEqual(["Whole", "Part"]);
+    expect(seg.children.map((b) => b.title)).toEqual(["Remove each mark the eraser touches", "Rub out only the part the eraser touches"]);
+    seg.children[1]!.fire("click");
+    expect(t.tools.get().eraserMode).toBe("pixel");
+    seg.children[0]!.fire("click");
+    expect(t.tools.get().eraserMode).toBe("stroke");
     const hint = t.byClass("imged-hint");
     expect(hint.textContent).toBe(HINT_NOTHING_TO_ERASE);
     // stroke mode never shows it
@@ -266,20 +309,25 @@ describe("toolbar paint", () => {
     t.handle.dispose();
   });
 
-  it("the size dot and the slider follow the ACTIVE tool's size", async () => {
+  it("the size dot follows the ACTIVE tool's size: the ink scale for brushes, the text scale for Text", async () => {
     const t = mount();
     t.tools.set({ ...t.tools.get(), tool: "marker" });
     await flush();
     const dot = t.byClass("imged-brush__dot");
-    expect(dot.style.width).toBe(`${dotDiameter(18)}px`);
-    expect(t.byClass("imged-brush__slider").value).toBe(String(sizeToSlider(18)));
-    // the slider writes the size of the tool in hand
+    // 18 picture px on the 0.5..1000 ink scale (not the text 1..200 one)
+    expect(inkDotDiameter(18)).not.toBe(dotDiameter(18));
+    expect(dot.style.width).toBe(`${inkDotDiameter(18)}px`);
+    t.tools.set({ ...t.tools.get(), tool: "text" });
+    await flush();
+    expect(dot.style.width).toBe(`${dotDiameter(32)}px`);
+    expect(t.byClass("imged-brush__slider").value).toBe(String(sizeToSlider(32)));
+    // the Text slider writes the text size only
     const slider = t.byClass("imged-brush__slider");
     slider.value = String(sizeToSlider(40));
     slider.fire("input");
     await flush();
-    expect(t.tools.get().sizes.marker).toBe(40);
-    expect(t.tools.get().sizes.pen).toBe(4);
+    expect(t.tools.get().sizes.text).toBe(40);
+    expect(t.tools.get().sizes.marker).toBe(18);
     t.handle.dispose();
   });
 
@@ -316,6 +364,206 @@ describe("toolbar paint", () => {
     await flush();
     expect(t.byClass("imged-shape").hidden).toBe(false);
     t.handle.dispose();
+  });
+});
+
+describe("the Brush button (0.9.6)", () => {
+  it("is the one button for the three presets", () => {
+    const t = mount();
+    const tools = (e: El): El[] => [...(e.dataset.tool ? [e] : []), ...e.children.flatMap(tools)];
+    expect(tools(t.host).map((e) => e.dataset.tool)).toEqual(["select", "brush", "eraser", "shape", "text"]);
+    expect(t.tool("brush").getAttribute("aria-label")).toBe("Brush");
+    t.handle.dispose();
+  });
+
+  it("is pressed for every preset and wears the preset's own icon", async () => {
+    const t = mount();
+    for (const kind of ["pen", "pencil", "marker"] as const) {
+      t.tools.set({ ...t.tools.get(), tool: kind });
+      await flush();
+      expect(t.tool("brush").classList.contains("btn--on"), kind).toBe(true);
+      expect(t.tool("brush").innerHTML, kind).toBe(`<svg data-i="${kind}"></svg>`);
+    }
+    t.tools.set({ ...t.tools.get(), tool: "eraser" });
+    await flush();
+    expect(t.tool("brush").classList.contains("btn--on")).toBe(false);
+    // off the brush, it still shows the preset it will pick: the last one,
+    // or (a state written with `tool` only) the one `brush` names
+    expect(t.tool("brush").innerHTML).toBe(`<svg data-i="pen"></svg>`);
+    t.handle.dispose();
+  });
+
+  it("from another tool picks the preset in hand; a second click opens its pop-up", async () => {
+    const t = mount();
+    t.tools.set({ ...t.tools.get(), brush: "marker" });
+    t.tool("brush").fire("click");
+    expect(t.tools.get().tool).toBe("marker");
+    expect(t.tools.get().brush).toBe("marker");
+    await flush();
+    const flyout = t.byClass("imged-brush__flyout");
+    expect(flyout.hidden).toBe(true);
+    t.tool("brush").fire("click");
+    expect(flyout.hidden).toBe(false);
+    expect(t.byClass("imged-brush__btn").getAttribute("aria-expanded")).toBe("true");
+    t.tool("brush").fire("click");
+    expect(flyout.hidden).toBe(true);
+    t.handle.dispose();
+  });
+
+  it("the size button is named for the family it opens", async () => {
+    const t = mount();
+    const btn = t.byClass("imged-brush__btn");
+    for (const [tool, title] of [
+      ["pencil", "Brush settings"],
+      ["eraser", "Eraser settings"],
+      ["shape", "Shape settings"],
+      ["text", "Size: 32 px"],
+    ] as const) {
+      t.tools.set({ ...t.tools.get(), tool });
+      await flush();
+      expect(btn.title, tool).toBe(title);
+      expect(btn.getAttribute("aria-label"), tool).toBe(title);
+    }
+    t.handle.dispose();
+  });
+
+  it("the pop-up holds the preset list for a preset, and a preset switch keeps the same panel", async () => {
+    const t = mount();
+    t.tools.set({ ...t.tools.get(), tool: "pencil" });
+    await flush();
+    t.byClass("imged-brush__btn").fire("click");
+    const flyout = t.byClass("imged-brush__flyout");
+    expect(flyout.classList.contains("imged-brush__flyout--panel")).toBe(true);
+    const rows = flyout.find((e) => e.getAttribute("role") === "radiogroup")!;
+    expect(rows.children.map((r) => r.getAttribute("data-preset"))).toEqual(["pen", "pencil", "marker"]);
+    expect(rows.children.map((r) => r.getAttribute("aria-checked"))).toEqual(["false", "true", "false"]);
+    // the Text row is out of the way
+    expect(t.byClass("imged-brush__text").hidden).toBe(true);
+    const panel = flyout.find((e) => e.classList.contains("ink-panel--brush"))!;
+    // a row click picks that preset; the pop-up keeps its panel
+    rows.children[2]!.fire("click", { detail: 1 });
+    expect(t.tools.get().tool).toBe("marker");
+    expect(t.tools.get().brush).toBe("marker");
+    await flush();
+    expect(flyout.find((e) => e.classList.contains("ink-panel--brush"))).toBe(panel);
+    expect(rows.children.map((r) => r.getAttribute("aria-checked"))).toEqual(["false", "false", "true"]);
+    // the panel's Size acts on the preset in hand, in picture px
+    const range = panel.find((e) => e.tagName === "input" && e.type === "range" && e.getAttribute("aria-label") === "Size in pixels")!;
+    range.value = "1000";
+    range.fire("input");
+    expect(t.tools.get().sizes.marker).toBe(1000);
+    expect(t.tools.get().sizes.pen).toBe(4);
+    // Eraser: the panel family changes, so the panel is rebuilt
+    t.tools.set({ ...t.tools.get(), tool: "eraser" });
+    await flush();
+    expect(flyout.find((e) => e.classList.contains("ink-panel--brush"))).toBeUndefined();
+    expect(flyout.find((e) => e.classList.contains("ink-panel--eraser"))).toBeDefined();
+    // closing the pop-up leaves no panel behind
+    t.byClass("imged-brush__btn").fire("click");
+    expect(flyout.hidden).toBe(true);
+    expect(flyout.find((e) => e.classList.contains("ink-panel"))).toBeUndefined();
+    t.handle.dispose();
+  });
+
+  it("Enter on More (or a select) is its own; Enter on the size field and Escape close the pop-up", async () => {
+    const t = mount();
+    t.tools.set({ ...t.tools.get(), tool: "pen" });
+    await flush();
+    t.byClass("imged-brush__btn").fire("click");
+    const flyout = t.byClass("imged-brush__flyout");
+    const key = (k: string, target: El) => ({ key: k, target, preventDefault() {}, stopPropagation() {} });
+    const more = flyout.find((e) => e.classList.contains("ink-more"))!;
+    const body = flyout.find((e) => e.classList.contains("ink-more__body"))!;
+    // More starts closed
+    expect(body.hidden).toBe(true);
+    flyout.fire("keydown", key("Enter", more));
+    expect(flyout.hidden).toBe(false);
+    more.fire("click", { detail: 0 });
+    expect(body.hidden).toBe(false);
+    const select = flyout.find((e) => e.tagName === "select")!;
+    flyout.fire("keydown", key("Enter", select));
+    expect(flyout.hidden).toBe(false);
+    const num = flyout.find((e) => e.tagName === "input" && e.type === "number")!;
+    flyout.fire("keydown", key("Enter", num));
+    expect(flyout.hidden).toBe(true);
+    // reopened, More is closed again (a fresh panel), and Escape closes it all
+    t.byClass("imged-brush__btn").fire("click");
+    expect(flyout.find((e) => e.classList.contains("ink-more__body"))!.hidden).toBe(true);
+    flyout.fire("keydown", key("Escape", more));
+    expect(flyout.hidden).toBe(true);
+    t.handle.dispose();
+  });
+
+  it("Shapes: the Fill pair shows for rectangles and ellipses only; No fill clears the fill", async () => {
+    pickers.length = 0;
+    const t = mount();
+    t.tools.set({ ...t.tools.get(), tool: "shape", shape: "arrow", shapeFill: "#ff0000" });
+    await flush();
+    const none = t.byClass("imged-fill-none");
+    const fill = t.byClass("imged-fill-btn");
+    expect(none.hidden).toBe(true);
+    expect(fill.hidden).toBe(true);
+    expect(t.byClass("imged-swatch-btn").title).toBe("Line color");
+    for (const [shape, shown] of [
+      ["rect", true],
+      ["ellipse", true],
+      ["line", false],
+    ] as const) {
+      t.tools.set({ ...t.tools.get(), shape });
+      await flush();
+      expect(none.hidden, shape).toBe(!shown);
+      expect(fill.hidden, shape).toBe(!shown);
+    }
+    // the fill is kept while a line is chosen
+    expect(t.tools.get().shapeFill).toBe("#ff0000");
+    t.tools.set({ ...t.tools.get(), shape: "rect" });
+    await flush();
+    expect(none.getAttribute("aria-pressed")).toBe("false");
+    none.fire("click");
+    expect(t.tools.get().shapeFill).toBeNull();
+    await flush();
+    expect(none.getAttribute("aria-pressed")).toBe("true");
+    // the fill colour opens the shared picker as "Fill color"
+    fill.fire("click");
+    await flush();
+    expect(pickers).toHaveLength(1);
+    expect(pickers[0]!.opts.label).toBe("Fill color");
+    pickers[0]!.opts.onPreview("#00AA00");
+    expect(t.tools.get().shapeFill).toBe("#00aa00");
+    // switching to a line closes the fill picker (its previews would land nowhere)
+    t.tools.set({ ...t.tools.get(), shape: "line" });
+    await flush();
+    expect(pickers[0]!.closes).toBe(1);
+    t.handle.dispose();
+  });
+});
+
+describe("panel patches (0.9.6)", () => {
+  it("act on the preset in hand, the `presetOf` rule: a state with `tool` only still reads its preset", () => {
+    const base = createToolStore().get();
+    expect(presetOf({ ...base, tool: "pencil" })).toBe("pencil");
+    expect(presetOf({ ...base, tool: "eraser", brush: "marker" })).toBe("marker");
+    const s = { ...base, tool: "pencil" as const };
+    const a = applyBrushPatch(s, { size: 2.26 });
+    expect(a.sizes.pencil).toBe(2.3);
+    expect(a.sizes.pen).toBe(base.sizes.pen);
+    expect(applyBrushPatch(s, { opacity: 0.4 }).opacity.pencil).toBe(0.4);
+    expect(applyBrushPatch({ ...base, tool: "marker" }, { pressure: "size" }).pressure.marker).toBe("off");
+    expect(applyBrushPatch(s, { smoothing: "high" }).smoothing).toBe("high");
+    const p = applyBrushPatch(s, { preset: "marker" });
+    expect([p.tool, p.brush]).toEqual(["marker", "marker"]);
+    // nothing moves → the same object (no store notification)
+    expect(applyBrushPatch(s, { size: base.sizes.pencil })).toBe(s);
+    expect(applyBrushPatch(s, { smoothing: "medium" })).toBe(s);
+  });
+
+  it("shape patches land on the Shapes tool's own keys", () => {
+    const s = createToolStore().get();
+    expect(applyShapePatch(s, { size: 5000 }).sizes.shape).toBe(1000);
+    expect(applyShapePatch(s, { opacity: 0.25 }).opacity.shape).toBe(0.25);
+    expect(applyShapePatch(s, { dashed: true }).shapeDashed).toBe(true);
+    expect(applyShapePatch(s, { rounded: true }).shapeRounded).toBe(true);
+    expect(applyShapePatch(s, { dashed: false })).toBe(s);
   });
 });
 

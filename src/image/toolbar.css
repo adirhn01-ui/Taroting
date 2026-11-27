@@ -64,6 +64,23 @@
 .imged-brush__flyout[hidden] {
   display: none;
 }
+/* The Brush, Eraser and Shapes panels (ink/ink-panel.ts): a column of fields,
+   the width of the inspector they share their controls with. */
+.imged-brush__flyout--panel {
+  flex-direction: column;
+  align-items: stretch;
+  width: 264px;
+  padding: var(--sp-3);
+}
+/* The Text tool's size row. */
+.imged-brush__text {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+}
+.imged-brush__text[hidden] {
+  display: none;
+}
 .imged-brush__slider {
   width: 128px;
 }
@@ -112,5 +129,20 @@
 }
 
 .imged-swatch-btn[hidden] {
+  display: none;
+}
+
+/* "No fill" and an empty fill face: the swatch crossed out, the usual mark
+   for "no colour". */
+.imged-swatch--none {
+  background: linear-gradient(
+    to top right,
+    transparent calc(50% - 1px),
+    var(--text-2) calc(50% - 1px),
+    var(--text-2) calc(50% + 1px),
+    transparent calc(50% + 1px)
+  );
+}
+.imged-fill-none[hidden] {
   display: none;
 }

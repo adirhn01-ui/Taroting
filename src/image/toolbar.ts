@@ -4,43 +4,87 @@
 //
 // Built from the video editor's own pieces so it reads as the same app: the
 // transport row's `btn btn--ghost btn--icon btn--sm` buttons with `btn--on`,
-// the monitor-volume flyout for the size slider, the Settings colour swatch
+// the monitor-volume flyout for the size pop-up, the Settings colour swatch
 // ring, `select--sm`, and the shared colour picker (with its screen eyedropper).
+//
+// ONE BRUSH. Pen, Pencil and Marker are presets of one Brush button: it shows
+// the preset in hand (its icon and title) and is pressed while any of them is
+// the tool. P / B / H pick a preset straight away; a click on the Brush picks
+// the last one used, and a second click opens its pop-up. The pop-up (also
+// behind the size button) holds the shared Brush, Eraser or Shapes panel
+// (ink/ink-panel.ts), built when it opens and gone when it closes; the Text
+// tool keeps its plain size slider there.
 //
 // IDEMPOTENT PAINT. Every store notification funnels into `paint()`, which
 // compares against what it last wrote and touches the DOM only where a value
 // actually flipped — a colour-picker drag re-notifies the tool store every
 // frame, and that must not rewrite six buttons' attributes each time. The
-// titles carry the LIVE chord ("Pen (P)"), re-read when Settings change.
+// titles carry the LIVE chord ("Brush: Pen (P)"), re-read when Settings change.
 
-import type { ActionId, ShapeKind } from "../core/types";
+import type { ActionId, InkKind, ShapeKind } from "../core/types";
 import { describeError } from "../core/ipc";
 import { blockShortcuts } from "../core/shortcuts";
-import { INK_COLORS_MAX, normalizeHexColor, settingsStore, updateSettings } from "../core/session";
+import { normalizeHexColor, settingsStore } from "../core/session";
+import { fillable } from "../core/shape-look";
+import { BASE_INK_COLORS, inkPresets, pushRecentColor, withRecent } from "../ui/color-button";
 import type { ColorPickerHandle } from "../ui/color-picker";
 import { toast } from "../ui/toast";
 import type { ImageEditorCtx } from "./context";
 import { imgIcon, type ImgIconName } from "./icons";
+import { clampBrushOpacity, isInkKind, isSmoothingLevel, pressureFor } from "./ink/brush";
+import {
+  PART_TITLE,
+  WHOLE_TITLE,
+  mountBrushPanel,
+  mountEraserPanel,
+  mountShapePanel,
+  type BrushPanelPatch,
+  type BrushPanelState,
+  type InkControl,
+  type ShapePanelHost,
+} from "./ink/ink-panel";
 import { toggleRuler } from "./ink/ruler";
+import { clampInkSize, inkDotDiameter } from "./ink/sizes";
 import { mountFontPicker } from "../fonts";
 import { drawingTarget } from "./layers";
-import { DEFAULT_TOOL_STATE, SIZE_MAX, SIZE_MIN, type ToolId, type ToolState } from "./tool-state";
+import { DEFAULT_TOOL_STATE, SIZE_MAX, SIZE_MIN, withTool, type ToolId, type ToolState } from "./tool-state";
 import "./toolbar.css";
+
+// The shelf lives with the shared colour button: every editor offers the same.
+export { BASE_INK_COLORS, inkPresets, withRecent };
 
 type ColorKey = keyof ToolState["colors"];
 type SizeKey = keyof ToolState["sizes"];
+/** What a picker edits: a tool's colour, or the next shape's fill. */
+type PickKey = ColorKey | "fill";
+/** A button on the row: a tool, or the Brush that stands for the presets. */
+type RowTool = ToolId | "brush";
+/** Which panel the size pop-up shows. */
+type Family = "brush" | "eraser" | "shape" | "text";
 
-const TOOLS: readonly { id: ToolId; action: ActionId; label: string; icon: ImgIconName }[] = [
+const TOOLS: readonly { id: RowTool; action: ActionId | null; label: string; icon: ImgIconName }[] = [
   { id: "select", action: "imgSelect", label: "Select", icon: "select" },
-  { id: "pen", action: "imgPen", label: "Pen", icon: "pen" },
-  { id: "pencil", action: "imgPencil", label: "Pencil", icon: "pencil" },
-  { id: "marker", action: "imgMarker", label: "Marker", icon: "marker" },
+  // its title and icon follow the preset in hand (paint)
+  { id: "brush", action: null, label: "Brush", icon: "pen" },
   { id: "eraser", action: "imgEraser", label: "Eraser", icon: "eraser" },
   { id: "shape", action: "imgShape", label: "Shapes", icon: "shapes" },
   { id: "text", action: "imgText", label: "Text", icon: "text" },
 ];
 
-const COLOR_LABELS: Record<ColorKey, string> = { pen: "Pen", pencil: "Pencil", marker: "Marker", shape: "Shape", text: "Text" };
+const PRESET_LABEL: Readonly<Record<InkKind, string>> = { pen: "Pen", pencil: "Pencil", marker: "Marker" };
+const PRESET_ACTION: Readonly<Record<InkKind, ActionId>> = { pen: "imgPen", pencil: "imgPencil", marker: "imgMarker" };
+
+const COLOR_LABELS: Record<ColorKey, string> = { pen: "Pen", pencil: "Pencil", marker: "Marker", shape: "Line", text: "Text" };
+export const FILL_LABEL = "Fill color";
+export const NO_FILL_LABEL = "No fill";
+/** What the fill picker opens on while there is no fill. */
+const FILL_DEFAULT = "#ffffff";
+
+const FAMILY_TITLE: Readonly<Record<Exclude<Family, "text">, string>> = {
+  brush: "Brush settings",
+  eraser: "Eraser settings",
+  shape: "Shape settings",
+};
 
 const SHAPES: readonly { id: ShapeKind; label: string }[] = [
   { id: "line", label: "Line" },
@@ -49,47 +93,53 @@ const SHAPES: readonly { id: ShapeKind; label: string }[] = [
   { id: "arrow", label: "Arrow" },
 ];
 
-/** The base shelf under the recent colours: ink colours, not UI accents. The
- *  picker's row holds twelve; recents come first and these fill the rest. */
-export const BASE_INK_COLORS: readonly string[] = [
-  "#000000",
-  "#ffffff",
-  "#7f7f7f",
-  "#e5484d",
-  "#f76b15",
-  "#ffd400",
-  "#30a46c",
-  "#12a594",
-  "#0090ff",
-  "#6e56cf",
-  "#d6409f",
-  "#8e4e1d",
-];
-const PRESET_ROW = 12;
-
 export const HINT_NOTHING_TO_ERASE = "Nothing to erase on this layer.";
 
-/** Recent colours (newest first) then the base shelf, deduped, twelve. */
-export function inkPresets(recent: readonly string[]): string[] {
-  const out: string[] = [];
-  for (const raw of [...recent.slice(0, INK_COLORS_MAX), ...BASE_INK_COLORS]) {
-    const c = normalizeHexColor(raw, "");
-    if (c !== "" && !out.includes(c)) out.push(c);
-    if (out.length === PRESET_ROW) break;
+/** The Brush preset in hand: the tool while it is one, else the one the
+ *  Brush button picks next. A state written with `tool: "pencil"` and no
+ *  `brush` still reads as the Pencil. */
+export function presetOf(s: ToolState): InkKind {
+  if (isInkKind(s.tool)) return s.tool;
+  return isInkKind(s.brush) ? s.brush : "pen";
+}
+
+/** `s` with a Brush panel change applied to the preset in hand (Smoothing is
+ *  one value for the whole Brush). `s` itself when nothing changes. */
+export function applyBrushPatch(s: ToolState, p: BrushPanelPatch): ToolState {
+  if ("preset" in p) return isInkKind(p.preset) ? withTool(s, p.preset) : s;
+  const k = presetOf(s);
+  if ("size" in p) {
+    const v = clampInkSize(p.size);
+    return s.sizes[k] === v ? s : { ...s, sizes: { ...s.sizes, [k]: v } };
   }
-  return out;
+  if ("opacity" in p) {
+    const v = clampBrushOpacity(p.opacity);
+    return s.opacity[k] === v ? s : { ...s, opacity: { ...s.opacity, [k]: v } };
+  }
+  if ("pressure" in p) {
+    const v = pressureFor(k, p.pressure);
+    return s.pressure[k] === v ? s : { ...s, pressure: { ...s.pressure, [k]: v } };
+  }
+  if (!isSmoothingLevel(p.smoothing) || s.smoothing === p.smoothing) return s;
+  return { ...s, smoothing: p.smoothing };
 }
 
-/** `hex` pushed to the front of the recents (deduped, at most six), or null
- *  when it is already first — no write for a colour that changes nothing. */
-export function withRecent(recent: readonly string[], hex: string): string[] | null {
-  const c = normalizeHexColor(hex, "");
-  if (c === "" || recent[0] === c) return null;
-  return [c, ...recent.filter((x) => x !== c)].slice(0, INK_COLORS_MAX);
+/** `s` with a Shapes panel change applied. `s` itself when nothing changes. */
+export function applyShapePatch(s: ToolState, p: Parameters<ShapePanelHost["write"]>[0]): ToolState {
+  if ("size" in p) {
+    const v = clampInkSize(p.size);
+    return s.sizes.shape === v ? s : { ...s, sizes: { ...s.sizes, shape: v } };
+  }
+  if ("opacity" in p) {
+    const v = Number.isFinite(p.opacity) ? Math.min(Math.max(p.opacity, 0), 1) : 1;
+    return s.opacity.shape === v ? s : { ...s, opacity: { ...s.opacity, shape: v } };
+  }
+  if ("dashed" in p) return s.shapeDashed === p.dashed ? s : { ...s, shapeDashed: p.dashed === true };
+  return s.shapeRounded === p.rounded ? s : { ...s, shapeRounded: p.rounded === true };
 }
 
-/** The size slider is log-mapped (0..1000 → 1..200): the small sizes a pen
- *  lives at get most of the travel. */
+/** The Text tool's size slider is log-mapped (0..1000 → 1..200): the small
+ *  sizes text lives at get most of the travel. */
 const SLIDER_MAX = 1000;
 export function sliderToSize(v: number): number {
   const t = Math.min(Math.max(v / SLIDER_MAX, 0), 1);
@@ -102,7 +152,7 @@ export function sizeToSlider(size: number): number {
 export function clampSize(v: number): number {
   return Number.isFinite(v) ? Math.min(Math.max(Math.round(v), SIZE_MIN), SIZE_MAX) : SIZE_MIN;
 }
-/** The size button's dot: 3..16 css px, log-scaled like the slider. */
+/** The Text tool's size dot: 3..16 css px, log-scaled like the slider. */
 export function dotDiameter(size: number): number {
   return Math.round(3 + (13 * sizeToSlider(size)) / SLIDER_MAX);
 }
@@ -113,6 +163,12 @@ function colorKeyOf(tool: ToolId): ColorKey | null {
 function sizeKeyOf(tool: ToolId): SizeKey | null {
   return tool === "select" ? null : tool;
 }
+function familyOf(tool: ToolId): Family | null {
+  if (isInkKind(tool)) return "brush";
+  return tool === "eraser" || tool === "shape" || tool === "text" ? tool : null;
+}
+/** Does the next shape take a fill? Rectangles and ellipses do. */
+const fillShown = (s: ToolState): boolean => s.tool === "shape" && fillable(s.shape);
 
 /** "Pen (P)", or just "Pen" when the action has no chord. */
 function titled(label: string, chord: string | undefined): string {
@@ -147,18 +203,32 @@ export function mountToolbar(host: HTMLElement, ctx: ImageEditorCtx): { dispose(
 
   /* ---------- tools ---------- */
 
-  const toolBtns = new Map<ToolId, HTMLButtonElement>();
+  const toolBtns = new Map<RowTool, HTMLButtonElement>();
   for (const t of TOOLS) {
     const b = iconButton(t.icon, t.label);
     b.dataset.tool = t.id;
     toolBtns.set(t.id, b);
     row.appendChild(b);
+    if (t.id === "brush") continue;
+    const id = t.id;
     on(b, "click", () => {
-      ctx.tools.update((s) => (s.tool === t.id ? s : { ...s, tool: t.id }));
+      ctx.tools.update((s) => withTool(s, id));
       // A focused button treats Space as a click; Space is the pan key here.
       b.blur();
     });
   }
+  const brushBtn = toolBtns.get("brush")!;
+  on(brushBtn, "click", () => {
+    brushBtn.blur();
+    const s = ctx.tools.get();
+    // Already drawing: a second click opens (or closes) the Brush pop-up.
+    if (isInkKind(s.tool)) {
+      if (flyoutOpen) closeFlyout();
+      else openFlyout();
+      return;
+    }
+    ctx.tools.update((st) => withTool(st, presetOf(st)));
+  });
   row.appendChild(separator());
 
   const rulerBtn = iconButton("ruler", "Ruler");
@@ -178,54 +248,68 @@ export function mountToolbar(host: HTMLElement, ctx: ImageEditorCtx): { dispose(
   swatchBtn.appendChild(swatch);
   row.appendChild(swatchBtn);
 
+  // The next shape's fill: "No fill", then the fill colour (rect and ellipse).
+  const fillNone = el("button", "btn btn--ghost btn--icon btn--sm imged-fill-none");
+  fillNone.type = "button";
+  fillNone.title = NO_FILL_LABEL;
+  fillNone.setAttribute("aria-label", NO_FILL_LABEL);
+  fillNone.appendChild(el("span", "imged-swatch imged-swatch--none"));
+  const fillBtn = el("button", "btn btn--ghost btn--icon btn--sm imged-swatch-btn imged-fill-btn");
+  fillBtn.type = "button";
+  fillBtn.title = FILL_LABEL;
+  fillBtn.setAttribute("aria-label", FILL_LABEL);
+  fillBtn.setAttribute("aria-haspopup", "dialog");
+  const fillFace = el("span", "imged-swatch");
+  fillBtn.appendChild(fillFace);
+  row.append(fillNone, fillBtn);
+  on(fillNone, "click", () => {
+    fillNone.blur();
+    ctx.tools.update((s) => (s.shapeFill === null ? s : { ...s, shapeFill: null }));
+  });
+
   let picker: ColorPickerHandle | null = null;
-  /** The tool colour the open picker edits: its previews write THAT key, so
-   *  the picker closes the moment the tool in hand stops being that one. */
-  let pickerKey: ColorKey | null = null;
+  /** What the open picker edits: its previews write THAT key, so the picker
+   *  closes the moment the row stops showing it. */
+  let pickerKey: PickKey | null = null;
   let unregisterPicker: (() => void) | null = null;
   let pickerLoading = false;
 
-  const setColor = (key: ColorKey, hex: string): void => {
+  const setPick = (key: PickKey, hex: string): void => {
     const c = normalizeHexColor(hex, "");
     if (c === "") return;
-    ctx.tools.update((s) => (s.colors[key] === c ? s : { ...s, colors: { ...s.colors, [key]: c } }));
+    if (key === "fill") ctx.tools.update((s) => (s.shapeFill === c ? s : { ...s, shapeFill: c }));
+    else ctx.tools.update((s) => (s.colors[key] === c ? s : { ...s, colors: { ...s.colors, [key]: c } }));
   };
+  /** Is `key` still what the row shows for `s`? */
+  const pickValid = (key: PickKey | null, s: ToolState): boolean =>
+    key === "fill" ? fillShown(s) : key !== null && colorKeyOf(s.tool) === key;
 
-  const pushRecent = (hex: string): void => {
-    const next = withRecent(settingsStore.get().inkColors, hex);
-    if (!next) return;
-    void updateSettings({ inkColors: next }).catch((e: unknown) => {
-      toast.error("Couldn't save your recent colors.", { detail: describeError(e), op: "Settings", title: "Save" });
-    });
-  };
-
-  on(swatchBtn, "click", () => {
-    swatchBtn.blur();
+  const openPicker = (anchor: HTMLElement, key: PickKey): void => {
     if (picker) {
       picker.close();
       return;
     }
-    const key = colorKeyOf(ctx.tools.get().tool);
-    if (!key || pickerLoading) return;
-    const opened = ctx.tools.get().colors[key];
+    if (pickerLoading) return;
+    const s0 = ctx.tools.get();
+    const opened = key === "fill" ? (s0.shapeFill ?? FILL_DEFAULT) : s0.colors[key];
     pickerLoading = true;
     import("../ui/color-picker")
       .then(({ openColorPicker }) => {
         pickerLoading = false;
         // The tool changed while the chunk loaded: the click was for a colour
         // the row no longer shows.
-        if (disposed || picker || colorKeyOf(ctx.tools.get().tool) !== key) return;
+        if (disposed || picker || !pickValid(key, ctx.tools.get())) return;
         const handle = openColorPicker({
-          anchor: swatchBtn,
+          anchor,
           value: opened,
-          defaultValue: DEFAULT_TOOL_STATE.colors[key],
-          label: `${COLOR_LABELS[key]} color`,
+          defaultValue: key === "fill" ? FILL_DEFAULT : DEFAULT_TOOL_STATE.colors[key],
+          label: key === "fill" ? FILL_LABEL : `${COLOR_LABELS[key]} color`,
           presets: inkPresets(settingsStore.get().inkColors),
-          onPreview: (hex) => setColor(key, hex),
+          onPreview: (hex) => setPick(key, hex),
           onCommit: (hex) => {
-            setColor(key, hex);
+            setPick(key, hex);
             // Escape commits the colour the picker opened on: not a new pick.
-            if (normalizeHexColor(hex, "") !== normalizeHexColor(opened, "")) pushRecent(hex);
+            if (normalizeHexColor(hex, "") !== normalizeHexColor(opened, "")) pushRecentColor(hex);
           },
           onClose: () => {
             if (picker === handle) {
@@ -244,9 +328,27 @@ export function mountToolbar(host: HTMLElement, ctx: ImageEditorCtx): { dispose(
         pickerLoading = false;
         toast.error("Couldn't open the color picker.", { detail: describeError(e), op: "Image editor" });
       });
+  };
+
+  on(swatchBtn, "click", () => {
+    swatchBtn.blur();
+    if (picker) {
+      picker.close();
+      return;
+    }
+    const key = colorKeyOf(ctx.tools.get().tool);
+    if (key) openPicker(swatchBtn, key);
+  });
+  on(fillBtn, "click", () => {
+    fillBtn.blur();
+    if (picker) {
+      picker.close();
+      return;
+    }
+    if (fillShown(ctx.tools.get())) openPicker(fillBtn, "fill");
   });
 
-  /* ---------- size ---------- */
+  /* ---------- size and the tool pop-up ---------- */
 
   const sizeWrap = el("div", "imged-brush");
   const sizeBtn = el("button", "btn btn--ghost btn--icon btn--sm imged-brush__btn");
@@ -257,41 +359,127 @@ export function mountToolbar(host: HTMLElement, ctx: ImageEditorCtx): { dispose(
   sizeBtn.appendChild(dot);
   const flyout = el("div", "imged-brush__flyout");
   flyout.hidden = true;
+  // The Text tool's own row: its size is screen px, 1..200, as before.
+  const textRow = el("div", "imged-brush__text");
   const slider = el("input", "slider imged-brush__slider");
   slider.type = "range";
   slider.min = "0";
   slider.max = String(SLIDER_MAX);
   slider.step = "1";
-  slider.setAttribute("aria-label", "Brush size");
+  slider.setAttribute("aria-label", "Text size");
   const num = el("input", "input imged-brush__num mono");
   num.type = "number";
   num.min = String(SIZE_MIN);
   num.max = String(SIZE_MAX);
   num.step = "1";
-  num.setAttribute("aria-label", "Brush size in pixels");
+  num.setAttribute("aria-label", "Text size in pixels");
   const unit = el("span", "imged-brush__unit");
   unit.textContent = "px";
-  flyout.append(slider, num, unit);
+  textRow.append(slider, num, unit);
+  flyout.appendChild(textRow);
   sizeWrap.append(sizeBtn, flyout);
   row.appendChild(sizeWrap);
 
-  const setSize = (v: number): void => {
-    const key = sizeKeyOf(ctx.tools.get().tool);
-    if (!key) return;
+  const setTextSize = (v: number): void => {
     const s = clampSize(v);
-    ctx.tools.update((st) => (st.sizes[key] === s ? st : { ...st, sizes: { ...st.sizes, [key]: s } }));
+    ctx.tools.update((st) => (st.sizes.text === s ? st : { ...st, sizes: { ...st.sizes, text: s } }));
   };
 
   let flyoutOpen = false;
+  /** the family the open pop-up shows */
+  let flyoutFam: Family | null = null;
+  let panel: InkControl | null = null;
   let releaseKeys: (() => void) | null = null;
   let unregisterFlyout: (() => void) | null = null;
 
+  /** The Brush panel reads one object per tool state: its sync calls read()
+   *  several times, and a state that did not change needs no new one. */
+  let brushReadOf: ToolState | null = null;
+  let brushRead: BrushPanelState | null = null;
+  const readBrush = (): BrushPanelState => {
+    const s = ctx.tools.get();
+    if (s !== brushReadOf || !brushRead) {
+      brushReadOf = s;
+      brushRead = {
+        preset: presetOf(s),
+        colors: { pen: s.colors.pen, pencil: s.colors.pencil, marker: s.colors.marker },
+        sizes: { pen: s.sizes.pen, pencil: s.sizes.pencil, marker: s.sizes.marker },
+        opacity: s.opacity,
+        pressure: s.pressure,
+        smoothing: s.smoothing,
+      };
+    }
+    return brushRead;
+  };
+
+  const buildPanel = (fam: Exclude<Family, "text">): InkControl => {
+    if (fam === "brush") {
+      return mountBrushPanel({
+        unit: "px",
+        grain: true,
+        pdf: false,
+        read: readBrush,
+        write: (p) => ctx.tools.update((s) => applyBrushPatch(s, p)),
+        chord: (k) => settingsStore.get().shortcuts[PRESET_ACTION[k]],
+      });
+    }
+    if (fam === "eraser") {
+      // Whole / Part stay on the row, beside the hint they explain.
+      return mountEraserPanel({
+        unit: "px",
+        withMode: false,
+        read: () => ({ size: ctx.tools.get().sizes.eraser, mode: ctx.tools.get().eraserMode }),
+        write: (p) => {
+          if ("size" in p) {
+            const v = clampInkSize(p.size);
+            ctx.tools.update((s) => (s.sizes.eraser === v ? s : { ...s, sizes: { ...s.sizes, eraser: v } }));
+          } else ctx.tools.update((s) => (s.eraserMode === p.mode ? s : { ...s, eraserMode: p.mode === "pixel" ? "pixel" : "stroke" }));
+        },
+        note: () => null,
+      });
+    }
+    return mountShapePanel({
+      unit: "px",
+      read: () => {
+        const s = ctx.tools.get();
+        return { kind: s.shape, size: s.sizes.shape, opacity: s.opacity.shape, dashed: s.shapeDashed, rounded: s.shapeRounded };
+      },
+      write: (p) => ctx.tools.update((s) => applyShapePatch(s, p)),
+    });
+  };
+
+  const disposePanel = (): void => {
+    panel?.dispose();
+    panel = null;
+  };
+
+  /** Show `fam`'s content in the pop-up: the Text row, or that family's panel
+   *  (built when the family changes; a preset switch only syncs it). */
+  const showContent = (fam: Family): void => {
+    const isText = fam === "text";
+    if (textRow.hidden === isText) textRow.hidden = !isText;
+    flyout.classList.toggle("imged-brush__flyout--panel", !isText);
+    if (isText) disposePanel();
+    else if (panel && flyoutFam === fam) panel.sync();
+    else {
+      disposePanel();
+      panel = buildPanel(fam);
+      flyout.appendChild(panel.el);
+    }
+    flyoutFam = fam;
+  };
+
   const onDocPointerDown = (e: Event): void => {
-    if (!sizeWrap.contains(e.target as Node)) closeFlyout();
+    const t = e.target as Node;
+    // The Brush button toggles the pop-up itself: a press on it is not "outside".
+    if (!sizeWrap.contains(t) && !brushBtn.contains(t)) closeFlyout();
   };
   const openFlyout = (): void => {
     if (flyoutOpen) return;
+    const fam = familyOf(ctx.tools.get().tool);
+    if (!fam) return;
     flyoutOpen = true;
+    showContent(fam);
     flyout.hidden = false;
     sizeBtn.setAttribute("aria-expanded", "true");
     // The flyout owns the keyboard while open: its range input answers arrows,
@@ -299,12 +487,18 @@ export function mountToolbar(host: HTMLElement, ctx: ImageEditorCtx): { dispose(
     releaseKeys = blockShortcuts();
     unregisterFlyout = ctx.registerOverlay(closeFlyout);
     document.addEventListener("pointerdown", onDocPointerDown, true);
+    // Straight to the size: arrows adjust it at once.
+    const range = panel ? panel.el.querySelector<HTMLElement>('input[type="range"]') : slider;
+    range?.focus();
   };
   const closeFlyout = (): void => {
     if (!flyoutOpen) return;
     flyoutOpen = false;
     flyout.hidden = true;
     sizeBtn.setAttribute("aria-expanded", "false");
+    // Nothing of the panel outlives the pop-up (its sample canvases included).
+    disposePanel();
+    flyoutFam = null;
     releaseKeys?.();
     releaseKeys = null;
     const un = unregisterFlyout;
@@ -318,15 +512,15 @@ export function mountToolbar(host: HTMLElement, ctx: ImageEditorCtx): { dispose(
     if (flyoutOpen) {
       closeFlyout();
       sizeBtn.blur();
-    } else {
-      openFlyout();
-      // Straight to the slider: arrows adjust the size at once.
-      slider.focus();
-    }
+    } else openFlyout();
   });
   on(flyout, "keydown", (e) => {
     const k = e as KeyboardEvent;
-    if (k.key === "Escape" || k.key === "Enter") {
+    const t = k.target as HTMLInputElement | null;
+    // Enter finishes a typed or slid size; on "More", a select or a preset it
+    // is that control's own key.
+    const field = !!t && String(t.tagName).toUpperCase() === "INPUT" && (t.type === "range" || t.type === "number");
+    if (k.key === "Escape" || (k.key === "Enter" && field)) {
       k.preventDefault();
       k.stopPropagation();
       closeFlyout();
@@ -337,24 +531,23 @@ export function mountToolbar(host: HTMLElement, ctx: ImageEditorCtx): { dispose(
     const next = (e as FocusEvent).relatedTarget as Node | null;
     // null = focus went nowhere in particular (a click on the stage, a blur()):
     // the outside-pointer rule closes those. Only focus moving to another
-    // control closes it here.
-    if (next && !sizeWrap.contains(next)) closeFlyout();
+    // control closes it here (the Brush button toggles it on its own click).
+    if (next && !sizeWrap.contains(next) && next !== brushBtn) closeFlyout();
   });
   on(slider, "input", () => {
     const v = sliderToSize(Number(slider.value));
     num.value = String(v);
-    setSize(v);
+    setTextSize(v);
   });
   on(num, "input", () => {
     const raw = Number(num.value);
     if (num.value === "" || !Number.isFinite(raw)) return;
     const v = clampSize(raw);
     slider.value = String(sizeToSlider(v));
-    setSize(v);
+    setTextSize(v);
   });
   const settleNum = (): void => {
-    const key = sizeKeyOf(ctx.tools.get().tool);
-    if (key) num.value = String(ctx.tools.get().sizes[key]);
+    num.value = String(ctx.tools.get().sizes.text);
   };
   on(num, "change", settleNum);
   on(num, "blur", settleNum);
@@ -363,15 +556,15 @@ export function mountToolbar(host: HTMLElement, ctx: ImageEditorCtx): { dispose(
 
   const seg = el("div", "imged-seg");
   seg.setAttribute("role", "group");
-  seg.setAttribute("aria-label", "Eraser mode");
+  seg.setAttribute("aria-label", "Erase");
   const strokeBtn = el("button", "btn btn--sm");
   strokeBtn.type = "button";
-  strokeBtn.textContent = "Stroke";
-  strokeBtn.title = "Erase whole strokes";
+  strokeBtn.textContent = "Whole";
+  strokeBtn.title = WHOLE_TITLE;
   const pixelBtn = el("button", "btn btn--sm");
   pixelBtn.type = "button";
-  pixelBtn.textContent = "Pixel";
-  pixelBtn.title = "Erase part of a drawing";
+  pixelBtn.textContent = "Part";
+  pixelBtn.title = PART_TITLE;
   seg.append(strokeBtn, pixelBtn);
   row.appendChild(seg);
   on(strokeBtn, "click", () => {
@@ -426,13 +619,18 @@ export function mountToolbar(host: HTMLElement, ctx: ImageEditorCtx): { dispose(
   /* ---------- paint (writes only what flipped) ---------- */
 
   const shown = {
-    tool: null as ToolId | null,
+    pressed: new Map<RowTool, boolean>(),
+    preset: null as InkKind | null,
     titles: new Map<HTMLElement, string>(),
+    labels: new Map<HTMLElement, string>(),
     ruler: null as boolean | null,
     colorVisible: null as boolean | null,
     color: "",
+    fillVisible: null as boolean | null,
+    /** undefined = never painted; null = no fill */
+    fill: undefined as string | null | undefined,
     sizeVisible: null as boolean | null,
-    size: -1,
+    size: "",
     eraserVisible: null as boolean | null,
     eraserMode: "",
     shapeVisible: null as boolean | null,
@@ -445,6 +643,11 @@ export function mountToolbar(host: HTMLElement, ctx: ImageEditorCtx): { dispose(
     if (shown.titles.get(b) === t) return;
     shown.titles.set(b, t);
     b.title = t;
+  };
+  const setLabel = (b: HTMLElement, t: string): void => {
+    if (shown.labels.get(b) === t) return;
+    shown.labels.set(b, t);
+    b.setAttribute("aria-label", t);
   };
   const setHidden = (e: HTMLElement, hidden: boolean): void => {
     if (e.hidden !== hidden) e.hidden = hidden;
@@ -468,18 +671,24 @@ export function mountToolbar(host: HTMLElement, ctx: ImageEditorCtx): { dispose(
     if (disposed) return;
     const s = ctx.tools.get();
     const chords = settingsStore.get().shortcuts;
+    const preset = presetOf(s);
 
-    for (const t of TOOLS) setTitle(toolBtns.get(t.id)!, titled(t.label, chords[t.action]));
-    setTitle(rulerBtn, titled("Ruler", chords.imgRuler));
-
-    if (shown.tool !== s.tool) {
-      for (const [id, b] of toolBtns) {
-        const was = shown.tool === id;
-        const is = s.tool === id;
-        if (shown.tool === null || was !== is) setPressed(b, is);
+    for (const t of TOOLS) {
+      const b = toolBtns.get(t.id)!;
+      if (t.id === "brush") setTitle(b, titled(`Brush: ${PRESET_LABEL[preset]}`, chords[PRESET_ACTION[preset]]));
+      else setTitle(b, titled(t.label, t.action ? chords[t.action] : undefined));
+      const is = t.id === "brush" ? isInkKind(s.tool) : t.id === s.tool;
+      if (shown.pressed.get(t.id) !== is) {
+        shown.pressed.set(t.id, is);
+        setPressed(b, is);
       }
-      shown.tool = s.tool;
     }
+    // The Brush wears the preset in hand.
+    if (shown.preset !== preset) {
+      shown.preset = preset;
+      brushBtn.innerHTML = imgIcon(preset);
+    }
+    setTitle(rulerBtn, titled("Ruler", chords.imgRuler));
 
     const rulerOn = s.ruler !== null;
     if (shown.ruler !== rulerOn) {
@@ -501,29 +710,57 @@ export function mountToolbar(host: HTMLElement, ctx: ImageEditorCtx): { dispose(
       }
       setTitle(swatchBtn, `${COLOR_LABELS[ck]} color`);
     }
+
+    const fillVisible = fillShown(s);
+    if (shown.fillVisible !== fillVisible) {
+      shown.fillVisible = fillVisible;
+      setHidden(fillNone, !fillVisible);
+      setHidden(fillBtn, !fillVisible);
+    }
+    if (fillVisible) {
+      // the fill is kept while a line or arrow is chosen: shown again on return
+      const f = s.shapeFill === null ? null : normalizeHexColor(s.shapeFill, "");
+      if (shown.fill !== f) {
+        shown.fill = f;
+        fillFace.style.background = f ?? "";
+        fillFace.classList.toggle("imged-swatch--none", f === null);
+        setPressed(fillNone, f === null);
+      }
+    }
     // A tool switch (shortcut) with the picker open: a picker left editing the
     // pen while the swatch shows the marker would paint the wrong colour.
-    if (picker && pickerKey !== ck) picker.close();
+    if (picker && !pickValid(pickerKey, s)) picker.close();
 
     const sk = sizeKeyOf(s.tool);
-    const sizeVisible = sk !== null;
+    const fam = familyOf(s.tool);
+    const sizeVisible = sk !== null && fam !== null;
     if (shown.sizeVisible !== sizeVisible) {
       shown.sizeVisible = sizeVisible;
       setHidden(sizeWrap, !sizeVisible);
     }
     if (!sizeVisible) closeFlyout();
-    if (sk) {
-      const size = clampSize(s.sizes[sk]);
-      if (shown.size !== size) {
-        shown.size = size;
-        const d = dotDiameter(size);
+    if (sk && fam) {
+      const isText = fam === "text";
+      const size = isText ? clampSize(s.sizes.text) : clampInkSize(s.sizes[sk]);
+      const key = `${isText ? "t" : "i"}${size}`;
+      if (shown.size !== key) {
+        shown.size = key;
+        const d = isText ? dotDiameter(size) : inkDotDiameter(size);
         dot.style.width = `${d}px`;
         dot.style.height = `${d}px`;
-        // Never fight the field the user is holding.
-        if (document.activeElement !== slider) slider.value = String(sizeToSlider(size));
-        if (document.activeElement !== num) num.value = String(size);
+        if (isText) {
+          // Never fight the field the user is holding.
+          if (document.activeElement !== slider) slider.value = String(sizeToSlider(size));
+          if (document.activeElement !== num) num.value = String(size);
+        }
       }
-      setTitle(sizeBtn, `Size: ${size} px`);
+      const title = isText ? `Size: ${size} px` : FAMILY_TITLE[fam];
+      setTitle(sizeBtn, title);
+      setLabel(sizeBtn, title);
+    }
+    if (flyoutOpen && fam) {
+      if (fam !== flyoutFam) showContent(fam);
+      else panel?.sync();
     }
 
     const eraserVisible = s.tool === "eraser";

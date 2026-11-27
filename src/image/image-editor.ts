@@ -65,13 +65,15 @@ import { ensureFonts, missingFonts, onFontsChanged } from "../fonts";
 import { missingFontNotice } from "../core/font-id";
 import { saveBlob } from "./save";
 import { mountSelectTool } from "./select-tool";
-import { SIZE_MAX, SIZE_MIN, createToolStore } from "./tool-state";
+import { SIZE_MAX, SIZE_MIN, createToolStore, withTool } from "./tool-state";
 import type { ToolId, ToolState } from "./tool-state";
+import { stepInkSize } from "./ink/sizes";
 import { mountTextTool } from "./text/text-tool";
 import { mountToolbar } from "./toolbar";
 import { createViewController, zoomStep } from "./view";
 
-/** The brush-size ladder `[` and `]` step through (CSS px at the current zoom). */
+/** The Text tool's size ladder `[` and `]` step through (CSS px at the current
+ *  zoom). Brushes, the eraser and shapes step through sizes.ts INK_SIZE_LADDER. */
 export const SIZE_LADDER: readonly number[] = [1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128, 200];
 
 /** The next ladder size above/below `size` (a size between rungs, set on the
@@ -95,6 +97,17 @@ export function stepSize(size: number, dir: 1 | -1): number {
 /** Which size a tool's `[` / `]` changes; the select tool has none. */
 function sizeKey(tool: ToolId): keyof ToolState["sizes"] | null {
   return tool === "select" ? null : tool;
+}
+
+/** `s` with the active tool's size one rung up or down: picture px on the
+ *  ink ladder for the presets, the eraser and shapes, the screen ladder for
+ *  the Text tool. `s` itself when nothing moves (no notification). */
+export function nudgeToolSize(s: ToolState, dir: 1 | -1): ToolState {
+  const key = sizeKey(s.tool);
+  if (!key) return s;
+  const cur = s.sizes[key];
+  const next = key === "text" ? stepSize(cur, dir) : stepInkSize(cur, dir);
+  return next === cur ? s : { ...s, sizes: { ...s.sizes, [key]: next } };
 }
 
 /** The first (bottom-most) photo's name and format: the export's default
@@ -422,7 +435,9 @@ function mount(
 
   /* ---------------- ctx ---------------- */
 
-  const tools = createToolStore();
+  // The start sizes follow the canvas: a big photo at "fit" gets a pen about
+  // as wide on screen as a small one does.
+  const tools = createToolStore(session.project.timeline.width, session.project.timeline.height);
   const selection = new Store<string | null>(layersOf(session.project)[0]?.trackId ?? null);
   const mode = new Store<"idle" | "crop-image" | "crop-layer">("idle");
   const textEdit = new Store<TextEditHandle | null>(null);
@@ -1048,16 +1063,9 @@ function mount(
   // behind any surface holding `blockShortcuts` (the manager checks that).
   shortcuts.setSuppressed(modalOpen);
   const bind = (action: ActionId, handler: () => void): void => shortcuts.on(action, handler);
-  const setTool = (tool: ToolId): void => {
-    if (tools.get().tool !== tool) tools.update((s) => ({ ...s, tool }));
-  };
-  const nudgeSize = (dir: 1 | -1): void => {
-    const key = sizeKey(tools.get().tool);
-    if (!key) return;
-    const cur = tools.get().sizes[key];
-    const next = stepSize(cur, dir);
-    if (next !== cur) tools.update((s) => ({ ...s, sizes: { ...s.sizes, [key]: next } }));
-  };
+  // P / B / H pick a Brush preset: it is also what the Brush button picks next.
+  const setTool = (tool: ToolId): void => tools.update((s) => withTool(s, tool));
+  const nudgeSize = (dir: 1 | -1): void => tools.update((s) => nudgeToolSize(s, dir));
   const toggleRuler = (): void => {
     const s = tools.get();
     if (s.ruler) {

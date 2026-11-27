@@ -30,17 +30,21 @@
 // changed under it by something else (an undo with the pen still down) steps
 // aside without writing: the other change wins.
 
-import type { ClipTransform, InkKind, ProjectFile, ShapeKind, Stroke } from "../../core/types";
+import type { ClipTransform, InkKind, PressureMode, ProjectFile, ShapeKind, ShapeLook, Stroke } from "../../core/types";
 import { defaultTransform } from "../../core/project";
 import { isTypingTarget, shortcutsBlocked } from "../../core/shortcuts";
 import { normalizeHexColor } from "../../core/session";
+import { newShapeLook } from "../../core/shape-look";
 import { toast } from "../../ui/toast";
 import type { ImageEditorCtx } from "../context";
 import { canvasToLayer } from "../geom";
 import { addDrawingLayer, appendStrokeTo, drawingTarget, eraseStrokes, findLayer, layersOf, opacityOf, strokeRefusal } from "../layers";
 import { encodePoints } from "../strokes";
-import { cssToSource, type ToolId } from "../tool-state";
+import type { ToolId } from "../tool-state";
+import { RawPressureMean, isInkKind, pressureFor, smoothingAlpha, strokeOpacity, widthPressure } from "./brush";
 import { collectStrokeHits } from "./eraser";
+import { createInkCursor, type InkCursor } from "./ink-cursor";
+import { clampInkSize, imageRingCss, inkWidthFor } from "./sizes";
 import {
   EMA_OTHER,
   EMA_PEN,
@@ -53,7 +57,7 @@ import {
   simplifyStroke,
 } from "./input";
 import "./ink.css";
-import { PENCIL_MAX_WIDTHS, createScratch, paintLiveMark, paintLiveShape, strokeBounds } from "./paint";
+import { createScratch, paintLiveMark, paintLiveShape, strokeBounds } from "./paint";
 import { mountRuler } from "./ruler";
 import { constrainShape, shapeEndsInRange, shapeLongEnough, shapeStroke, type Pt } from "./shapes";
 
@@ -149,12 +153,17 @@ export function toLocal(p: ProjectFile, t: Target, pts: Float32Array, count: num
   return out;
 }
 
-/** Stroke width in a layer's source px for a SCREEN size, clamped to what the
- *  validators accept. */
-function widthFor(sizeCss: number, dpr: number, zoom: number, k: number): number {
-  const w = cssToSource(sizeCss, dpr, zoom, k > 0 ? k : 1);
-  return Number.isFinite(w) && w > 0 ? Math.min(w, W_MAX) : 1;
+/** Stroke width in a layer's source px for a width in CANVAS px (a size is
+ *  picture px, the same at every zoom), on a layer of scale k, clamped to what
+ *  the validators accept. */
+function widthFor(w: number, k: number): number {
+  const v = w / (k > 0 ? k : 1);
+  return Number.isFinite(v) && v > 0 ? Math.min(v, W_MAX) : 1;
 }
+
+/** Does this tool show the brush circle? The presets and the eraser do;
+ *  Shapes keep the plain crosshair. */
+const ringTool = (t: ToolId): boolean => isInkKind(t) || t === "eraser";
 
 /* ---------------- gestures ---------------- */
 
@@ -163,7 +172,8 @@ interface GestureBase {
   pointerType: string;
   /** releases the autosave hold (idempotent) */
   release: () => void;
-  /** view at pointer-down: the size stays what it was when the pen landed */
+  /** view at pointer-down: what "a screen pixel" means for the sampler's
+   *  spacing, the simplification and a stray tap (sizes are picture px) */
   dpr: number;
   zoom: number;
 }
@@ -173,7 +183,14 @@ interface InkGesture extends GestureBase {
   /** "erase" = the pixel eraser: a mark like any other, cutting its layer */
   tool: InkKind | "erase";
   color: string;
-  sizeCss: number;
+  /** canvas px: the widest line the mark paints */
+  size: number;
+  /** how the preset uses pressure ("off" for the pixel eraser) */
+  mode: PressureMode;
+  /** the preset's opacity (1 for the pixel eraser) */
+  base: number;
+  /** mean of the raw pressures, for "opacity" (its points carry 1) */
+  raw: RawPressureMean;
   sampler: StrokeSampler;
   target: Target;
   /** live points in the target's local space */
@@ -188,7 +205,10 @@ interface ShapeGesture extends GestureBase {
   kind: "shape";
   shape: ShapeKind;
   color: string;
-  sizeCss: number;
+  /** canvas px */
+  size: number;
+  /** fill, dash, corners and opacity, read when the pointer landed */
+  look: ShapeLook;
   target: Target;
   a: Pt;
   b: Pt;
@@ -196,7 +216,8 @@ interface ShapeGesture extends GestureBase {
 
 interface EraseStrokeGesture extends GestureBase {
   kind: "erase-stroke";
-  sizeCss: number;
+  /** canvas px: the eraser's diameter */
+  size: number;
   before: ProjectFile;
   /** what the project should be if nobody else has touched it */
   expected: ProjectFile;
@@ -211,12 +232,14 @@ export function mountInk(ctx: ImageEditorCtx): { dispose(): void } {
   const palm = new PalmFilter();
   const touches = new Set<number>();
   let surface: HTMLElement | null = null;
-  let cursor: HTMLElement | null = null;
+  let cursor: InkCursor | null = null;
   let surfaceRect: DOMRect | null = null;
-  let cursorSize = -1;
-  let cursorShown = false;
+  /** the diameter (CSS px) the circle was last placed at; -1 = not yet */
+  let cursorD = -1;
+  /** whether the surface carries imged-ink--ring (no system cursor) */
+  let ringOn = false;
   /** Where the circle was last put (client px), and whether a pen's eraser
-   *  end put it there: a size change re-places it without a pointer move. */
+   *  end put it there: a size or zoom change re-places it without a move. */
   let cursorX = 0;
   let cursorY = 0;
   let cursorPenEraser = false;
@@ -235,8 +258,11 @@ export function mountInk(ctx: ImageEditorCtx): { dispose(): void } {
   });
 
   const now = (): number => performance.now();
+  /** The stroke's `o`: the preset's opacity, faded by pressure when its mode
+   *  says so. "Size and opacity" reads the kept points' mean (0.9.5's pencil,
+   *  byte for byte); "Opacity" the raw mean, since its points carry 1. */
   const inkOpacity = (gi: InkGesture): number =>
-    gi.tool === "marker" ? MARKER_OPACITY : gi.tool === "pencil" ? pencilOpacity(gi.sampler.meanPressure()) : 1;
+    gi.tool === "erase" ? 1 : strokeOpacity(gi.base, gi.mode, gi.mode === "both" ? gi.sampler.meanPressure() : gi.raw.mean);
   const view = (): { dpr: number; zoom: number } => {
     const v = ctx.view.store.get();
     return { dpr: v.dpr > 0 ? v.dpr : 1, zoom: v.zoom > 0 ? v.zoom : 1 };
@@ -278,36 +304,48 @@ export function mountInk(ctx: ImageEditorCtx): { dispose(): void } {
 
   const startInk = (e: PointerEvent, tool: InkKind | "erase", base: GestureBase, target: Target): void => {
     const s = ctx.tools.get();
-    const color = tool === "erase" ? "#000000" : normalizeHexColor(s.colors[tool], "#000000");
-    const sizeCss = tool === "erase" ? s.sizes.eraser : s.sizes[tool];
+    const erase = tool === "erase";
+    const color = erase ? "#000000" : normalizeHexColor(s.colors[tool], "#000000");
+    // Picture px, whatever the zoom: the line is this wide on the picture.
+    const size = clampInkSize(erase ? s.sizes.eraser : s.sizes[tool]);
+    const mode: PressureMode = erase ? "off" : pressureFor(tool, s.pressure[tool]);
+    // The pixel eraser keeps 0.9.5's steadying; the Brush's is the user's.
+    const alpha = erase ? (e.pointerType === "pen" ? EMA_PEN : EMA_OTHER) : smoothingAlpha(s.smoothing, e.pointerType);
     const k = canvasPerCss(base.dpr, base.zoom);
-    const sampler = new StrokeSampler(e.pointerType === "pen" ? EMA_PEN : EMA_OTHER, MIN_SPACING_CSS * k);
+    const sampler = new StrokeSampler(alpha, MIN_SPACING_CSS * k);
     const start = ctx.view.clientToCanvas(e.clientX, e.clientY);
     // The ruler guides ink; an eraser goes where the hand goes.
-    const edge = tool === "erase" ? 0 : ruler.catchEdge(start.x, start.y);
+    const edge = erase ? 0 : ruler.catchEdge(start.x, start.y);
     const gesture: InkGesture = {
       ...base,
       kind: "ink",
       tool,
       color,
-      sizeCss,
+      size,
+      mode,
+      base: erase ? 1 : s.opacity[tool],
+      raw: new RawPressureMean(),
       sampler,
       target,
       local: new Float32Array(3 * 64),
       localCount: 0,
       edge,
-      edgeHalf: (sizeCss * k) / 2,
+      edgeHalf: size / 2,
     };
     g = gesture;
     ruler.light(edge);
-    addInkSample(gesture, start.x, start.y, tool === "erase" ? 1 : pressureOf(e));
+    addInkSample(gesture, start.x, start.y, pressureOf(e));
     showInk(gesture);
   };
+
+  /** The stored width for this gesture's mark on a layer of scale k: a
+   *  pencil's widest line is 1.5 × its width, so its width is the size ÷ 1.5. */
+  const inkWidth = (gi: InkGesture, k: number): number => widthFor(gi.tool === "erase" ? gi.size : inkWidthFor(gi.tool, gi.size), k);
 
   /** Hand the renderer the mark as it now stands. A NEW LiveInk every time:
    *  the shell may skip a render whose inputs are all the same objects. */
   const showInk = (gi: InkGesture): void => {
-    const w = widthFor(gi.sizeCss, gi.dpr, gi.zoom, gi.target.t.scale);
+    const w = inkWidth(gi, gi.target.t.scale);
     const mark = { t: gi.tool, c: gi.color, w, o: inkOpacity(gi), pts: gi.local, count: gi.localCount };
     ctx.setLive({
       trackId: gi.target.trackId,
@@ -317,10 +355,18 @@ export function mountInk(ctx: ImageEditorCtx): { dispose(): void } {
     ctx.requestRender();
   };
 
-  const addInkSample = (gi: InkGesture, x: number, y: number, p: number): void => {
+  /** One sample at canvas (x, y) with the pointer's RAW pressure. A point
+   *  keeps it only when pressure drives the width (or for the marker, whose
+   *  painters ignore it); otherwise it carries 1, so the outline is even. */
+  const addInkSample = (gi: InkGesture, x: number, y: number, rawP: number): void => {
     let px = x;
     let py = y;
     if (gi.edge !== 0) [px, py] = ruler.constrain(gi.edge, gi.edgeHalf, x, y);
+    let p = 1;
+    if (gi.tool !== "erase") {
+      gi.raw.add(rawP);
+      p = widthPressure(gi.tool, gi.mode, rawP);
+    }
     gi.sampler.push(px, py, p);
     syncLocal(gi);
   };
@@ -357,7 +403,9 @@ export function mountInk(ctx: ImageEditorCtx): { dispose(): void } {
       kind: "shape",
       shape: s.shape,
       color,
-      sizeCss: s.sizes.shape,
+      size: clampInkSize(s.sizes.shape),
+      // the defaults are left out: an untouched Shapes tool draws 0.9.5's shape
+      look: newShapeLook(s.shape, { opacity: s.opacity.shape, fill: s.shapeFill, dashed: s.shapeDashed, rounded: s.shapeRounded }),
       target,
       a: [a.x, a.y],
       b: [a.x, a.y],
@@ -376,11 +424,13 @@ export function mountInk(ctx: ImageEditorCtx): { dispose(): void } {
     const shape = {
       t: gs.shape,
       c: gs.color,
-      w: widthFor(gs.sizeCss, gs.dpr, gs.zoom, t.t.scale),
+      w: widthFor(gs.size, t.t.scale),
       a: [la.x, la.y] as [number, number],
       b: [lb.x, lb.y] as [number, number],
+      ...gs.look,
     };
-    ctx.setLive({ trackId: t.trackId, above: t.above, paint: (c2d) => paintLiveShape(c2d, shape) });
+    // With the scratch, a faded fill groups on screen exactly as it will land.
+    ctx.setLive({ trackId: t.trackId, above: t.above, paint: (c2d) => paintLiveShape(c2d, shape, scratch) });
     ctx.requestRender();
   };
 
@@ -390,7 +440,7 @@ export function mountInk(ctx: ImageEditorCtx): { dispose(): void } {
     const gesture: EraseStrokeGesture = {
       ...base,
       kind: "erase-stroke",
-      sizeCss: ctx.tools.get().sizes.eraser,
+      size: clampInkSize(ctx.tools.get().sizes.eraser),
       before,
       expected: before,
       hits: new Map(),
@@ -429,7 +479,8 @@ export function mountInk(ctx: ImageEditorCtx): { dispose(): void } {
       if (!mw || !mh) continue;
       const a = canvasToLayer(l.transform, mw, mh, W, H, ge.last[0], ge.last[1]);
       const b = canvasToLayer(l.transform, mw, mh, W, H, x, y);
-      const r = cssToSource(ge.sizeCss / 2, ge.dpr, ge.zoom, l.transform.scale > 0 ? l.transform.scale : 1);
+      // half the diameter in canvas px, in this layer's own px
+      const r = ge.size / 2 / (l.transform.scale > 0 ? l.transform.scale : 1);
       let set = ge.hits.get(l.trackId);
       if (!set) {
         set = new Set();
@@ -462,13 +513,13 @@ export function mountInk(ctx: ImageEditorCtx): { dispose(): void } {
     const pts = simplifyStroke(gi.sampler.points, gi.sampler.count, SIMPLIFY_CSS * k);
     const o = inkOpacity(gi);
     const tool = gi.tool;
-    // What the mark can paint, in canvas px (the pencil up to its full width).
-    const box = pointsBox(pts, (gi.sizeCss * k * (tool === "pencil" ? PENCIL_MAX_WIDTHS : 1)) / 2);
+    // What the mark can paint, in canvas px: the size is its widest line.
+    const box = pointsBox(pts, gi.size / 2);
     commitMark(
       (p, t) => {
         if (missesCanvas(box, p.timeline.width, p.timeline.height)) return null;
         const local = encodePoints(toLocal(p, t, pts, pts.length / 3));
-        const w = widthFor(gi.sizeCss, gi.dpr, gi.zoom, t.t.scale);
+        const w = inkWidth(gi, t.t.scale);
         return tool === "erase" ? { t: "erase", w, p: local } : { t: tool, c: gi.color, w, o, p: local };
       },
       // An erase whose layer is gone by the time it lands erases nothing: it
@@ -485,7 +536,7 @@ export function mountInk(ctx: ImageEditorCtx): { dispose(): void } {
       const H = p.timeline.height;
       // Wholly off the canvas: nothing to see, nothing kept, nothing said. The
       // same shape in canvas px gives its painted box (an arrow's wings too).
-      const drawn: Stroke = { t: gs.shape, c: gs.color, w: gs.sizeCss * k, a: gs.a, b: gs.b };
+      const drawn: Stroke = { t: gs.shape, c: gs.color, w: gs.size, a: gs.a, b: gs.b };
       if (missesCanvas(strokeBounds(drawn), W, H)) return null;
       const la = canvasToLayer(t.t, t.srcW, t.srcH, W, H, gs.a[0], gs.a[1]);
       const lb = canvasToLayer(t.t, t.srcW, t.srcH, W, H, gs.b[0], gs.b[1]);
@@ -503,7 +554,7 @@ export function mountInk(ctx: ImageEditorCtx): { dispose(): void } {
         tooFar = true;
         return null;
       }
-      return shapeStroke(gs.shape, gs.color, widthFor(gs.sizeCss, gs.dpr, gs.zoom, scale), a, b, minLen);
+      return shapeStroke(gs.shape, gs.color, widthFor(gs.size, scale), a, b, minLen, gs.look);
     });
     // Outside the commit: the mutator stays free of side effects.
     if (tooFar) toast.info("That shape reaches too far outside the layer to keep.");
@@ -668,7 +719,7 @@ export function mountInk(ctx: ImageEditorCtx): { dispose(): void } {
     if (cur.kind === "ink") {
       for (const ev of collectPoints(e)) {
         const c = ctx.view.clientToCanvas(ev.clientX, ev.clientY);
-        addInkSample(cur, c.x, c.y, cur.tool === "erase" ? 1 : pressureOf(ev));
+        addInkSample(cur, c.x, c.y, pressureOf(ev));
       }
       showInk(cur);
     } else if (cur.kind === "shape") {
@@ -710,8 +761,8 @@ export function mountInk(ctx: ImageEditorCtx): { dispose(): void } {
     touches.delete(e.pointerId);
   };
 
-  /** Ctrl+wheel mid-mark would zoom under the pen and change what "this size"
-   *  means halfway through a stroke: ignored while a pointer is down. */
+  /** Ctrl+wheel mid-mark would zoom under the pen and move the picture out
+   *  from under the stroke being drawn: ignored while a pointer is down. */
   const onWheel = (e: WheelEvent): void => {
     if (!g || !e.ctrlKey) return;
     e.preventDefault();
@@ -720,25 +771,18 @@ export function mountInk(ctx: ImageEditorCtx): { dispose(): void } {
 
   /* ---------- the brush cursor ---------- */
 
+  /** The circle's diameter in CSS px: the size on the picture at the current
+   *  zoom (a pen's eraser end shows the eraser). 0 = no circle (Shapes). */
   const cursorDiameter = (): number => {
     const s = ctx.tools.get();
-    switch (s.tool) {
-      case "pen":
-      case "pencil":
-      case "marker":
-      case "eraser":
-      case "shape":
-        return s.sizes[s.tool];
-      default:
-        return 0;
-    }
+    const size = cursorPenEraser ? s.sizes.eraser : ringTool(s.tool) ? s.sizes[s.tool as InkKind | "eraser"] : 0;
+    if (!(size > 0)) return 0;
+    const v = view();
+    return imageRingCss(clampInkSize(size), v.zoom, v.dpr);
   };
 
   const hideCursor = (): void => {
-    if (cursor && cursorShown) {
-      cursorShown = false;
-      cursor.hidden = true;
-    }
+    cursor?.hide();
   };
 
   const moveCursor = (e: PointerEvent): void => {
@@ -751,27 +795,34 @@ export function mountInk(ctx: ImageEditorCtx): { dispose(): void } {
     cursorPenEraser = e.pointerType === "pen" && (e.buttons & 32) !== 0;
     cursorX = e.clientX;
     cursorY = e.clientY;
-    placeCursor();
+    placeCursor(null);
   };
 
-  const placeCursor = (): void => {
+  /** Lay the circle out around the last pointer position. `rect`: the
+   *  surface's box when the caller already has it (a zoom step re-places with
+   *  the rect cached before the view changed: the surface fills the stage and
+   *  a zoom never moves it), else the cached or a freshly read one. */
+  const placeCursor = (rect: DOMRect | null): void => {
     if (!cursor || !surface) return;
-    const d = cursorPenEraser ? ctx.tools.get().sizes.eraser : cursorDiameter();
+    const d = cursorDiameter();
+    cursorD = d;
     if (!(d > 0)) {
       hideCursor();
       return;
     }
-    if (!surfaceRect) surfaceRect = surface.getBoundingClientRect();
-    if (d !== cursorSize) {
-      cursorSize = d;
-      cursor.style.width = `${d}px`;
-      cursor.style.height = `${d}px`;
+    let r = rect;
+    if (!r) {
+      if (!surfaceRect) surfaceRect = surface.getBoundingClientRect();
+      r = surfaceRect;
     }
-    cursor.style.transform = `translate(${cursorX - surfaceRect.left - d / 2}px, ${cursorY - surfaceRect.top - d / 2}px)`;
-    if (!cursorShown) {
-      cursorShown = true;
-      cursor.hidden = false;
-    }
+    cursor.place(cursorX - r.left, cursorY - r.top, d);
+  };
+
+  /** Re-place a shown circle only when its diameter moved: a size step, a
+   *  zoom, a tool switch. A pan changes nothing and writes nothing. */
+  const refreshCursor = (rect: DOMRect | null): void => {
+    if (!cursor || !cursor.shown) return;
+    if (cursorDiameter() !== cursorD) placeCursor(rect);
   };
 
   const onPointerEnter = (): void => {
@@ -808,12 +859,9 @@ export function mountInk(ctx: ImageEditorCtx): { dispose(): void } {
     if (surface) return;
     surface = document.createElement("div");
     surface.className = "imged-ink";
-    cursor = document.createElement("div");
-    cursor.className = "imged-ink__cursor";
-    cursor.hidden = true;
-    cursorShown = false;
-    cursorSize = -1;
-    surface.appendChild(cursor);
+    ringOn = false;
+    cursor = createInkCursor(surface, false);
+    cursorD = -1;
     surface.addEventListener("pointerdown", onPointerDown);
     surface.addEventListener("pointermove", onPointerMove);
     surface.addEventListener("pointerup", onPointerUp);
@@ -839,6 +887,7 @@ export function mountInk(ctx: ImageEditorCtx): { dispose(): void } {
     surface.removeEventListener("pointerenter", onPointerEnter);
     surface.removeEventListener("pointerleave", onPointerLeave);
     surface.removeEventListener("wheel", onWheel, { capture: true });
+    cursor?.dispose();
     surface.remove();
     surface = null;
     cursor = null;
@@ -848,22 +897,32 @@ export function mountInk(ctx: ImageEditorCtx): { dispose(): void } {
 
   const syncSurface = (): void => {
     if (disposed) return;
-    const want = INK_TOOLS.has(ctx.tools.get().tool) && ctx.mode.get() === "idle";
+    const tool = ctx.tools.get().tool;
+    const want = INK_TOOLS.has(tool) && ctx.mode.get() === "idle";
     if (want) mountSurface();
     else unmountSurface();
+    // The system cursor gives way to the circle for the presets and the
+    // eraser; Shapes keep the crosshair. Written only when it flips.
+    const ring = surface !== null && ringTool(tool);
+    if (surface && ring !== ringOn) {
+      ringOn = ring;
+      surface.classList.toggle("imged-ink--ring", ring);
+    }
     // The brush circle follows the tool's size as soon as it changes ([ / ]
     // with the pointer resting): re-placed around the same centre. Nothing
-    // is written unless the size actually differs.
-    if (cursor && cursorShown) {
-      const d = cursorPenEraser ? ctx.tools.get().sizes.eraser : cursorDiameter();
-      if (d !== cursorSize) placeCursor();
-    }
+    // is written unless the diameter actually differs.
+    refreshCursor(null);
   };
 
   const unTools = ctx.tools.subscribe(syncSurface);
   const unMode = ctx.mode.subscribe(syncSurface);
   const unView = ctx.view.store.subscribe(() => {
+    const r = surfaceRect;
     surfaceRect = null;
+    // A zoom step resizes a shown circle around the resting pointer, with the
+    // rect cached before this change (no layout read in here); a pan leaves
+    // the diameter alone and writes nothing.
+    refreshCursor(r);
     // A second finger turns a touch mark into a pinch: the view claims both
     // pointers in its capture phase, so this surface may never see the second
     // pointerdown or the first one's pointerup. The view moving under a touch

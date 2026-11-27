@@ -9,8 +9,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ClipTransform, ProjectFile, Stroke } from "../../core/types";
 import { Store } from "../../core/store";
-import { decodePoints } from "../strokes";
-import { createToolStore, cssToSource, type ToolState } from "../tool-state";
+import { decodePoints, encodePoints } from "../strokes";
+import { createToolStore, type ToolState } from "../tool-state";
 
 const ref = vi.hoisted(() => {
   type T = { rotate: number; flipH: boolean; flipV: boolean; scale: number; x: number; y: number };
@@ -149,6 +149,8 @@ vi.mock("../layers", async (importOriginal) => {
 
 /** What each live paint was asked to draw (the real painter still runs). */
 const liveMarks = vi.hoisted(() => [] as { pts: Float32Array; count: number }[]);
+/** Every live shape painted, with whether a scratch came with it. */
+const liveShapes = vi.hoisted(() => [] as { shape: Record<string, unknown>; scratch: boolean }[]);
 vi.mock("./paint", async (orig) => {
   const real = await orig<typeof import("./paint")>();
   return {
@@ -156,6 +158,9 @@ vi.mock("./paint", async (orig) => {
     paintLiveMark: (c: unknown, m: { pts: Float32Array; count: number }, sc: unknown) => {
       liveMarks.push({ pts: m.pts.slice(0, m.count * 3), count: m.count });
       return real.paintLiveMark(c as never, m as never, sc as never);
+    },
+    paintLiveShape: (_c: unknown, s: Record<string, unknown>, sc?: unknown) => {
+      liveShapes.push({ shape: s, scratch: sc !== undefined });
     },
   };
 });
@@ -172,6 +177,7 @@ vi.mock("../../ui/toast", () => ({
 
 // Imported after the mocks.
 const { mountInk } = await import("./ink");
+const input = await import("./input");
 
 /* ---------------- a fake DOM, just enough of it ---------------- */
 
@@ -409,7 +415,7 @@ function harness(p: ProjectFile, tool: ToolState["tool"] = "pen") {
     registerOverlay: () => () => {},
   };
   const handle = mountInk(ctx as never);
-  const surface = (): El | undefined => stage.children.find((c) => c.className === "imged-ink");
+  const surface = (): El | undefined => stage.children.find((c) => hasClass(c, "imged-ink"));
   const isEdited = (): boolean => edited;
   return { ctx, session, store, history, events, stage, surface, lives, handle, isEdited };
 }
@@ -451,6 +457,10 @@ function draw(h: ReturnType<typeof harness>, path: [number, number][], extra: Re
   const [lx, ly] = path[path.length - 1]!;
   s.fire("pointerup", ptr("pointerup", lx, ly, { ...extra, pressure: 0 }));
 }
+
+const hasClass = (e: El, c: string): boolean => e.className.split(" ").includes(c);
+/** The brush circle on the surface (ink-cursor.ts). */
+const circleOf = (surf: El): El => surf.children.find((c) => hasClass(c, "ink-cursor"))!;
 
 function drawingStrokes(p: ProjectFile, trackId: string): Stroke[] {
   const t = p.timeline.tracks.find((x) => x.id === trackId)!;
@@ -494,8 +504,8 @@ describe("pen", () => {
     expect(pts[0]).toBeCloseTo(40, 3);
     expect(pts[1]).toBeCloseTo(40, 3);
     expect(pts[(6 * 3)]).toBeCloseTo(220, 3);
-    // width: 4 css px at 0.75 css per canvas px, layer scale 1
-    expect(s.w).toBeCloseTo(cssToSource(4, 2, 1.5, 1), 9);
+    // width: the pen's 4 picture px on a scale-1 layer, whatever the zoom
+    expect(s.w).toBe(4);
     expect(s.o).toBe(1);
     expect(s.c).toBe("#000000");
     // the layer that received the ink is selected; the hold is released; the
@@ -549,7 +559,7 @@ describe("pen", () => {
     // and not trivially: the stored points are NOT canvas px
     expect(Math.abs(pts[0]! - want[0]!) + Math.abs(pts[1]! - want[1]!)).toBeGreaterThan(10);
     // the stored width is in THAT layer's source px (scale 0.5 → twice as many)
-    expect(s.w).toBeCloseTo(cssToSource(4, 2, 1.5, 0.5), 9);
+    expect(s.w).toBe(8);
     expect(h.events.commits).toBe(1);
     h.handle.dispose();
   });
@@ -629,21 +639,27 @@ describe("pen", () => {
     h.handle.dispose();
   });
 
-  it("a mark just above the canvas counts its painted width (the pencil's full width)", () => {
-    // 6 css px = 8 canvas px wide: a pen paints 4 either side of y = -5 (so
-    // nothing reaches y = 0), a mouse pencil 6 (so it does).
+  it("a mark just above the canvas counts its painted width: the size is the widest line, pencil too", () => {
+    // A line along y = -5: a size of 9 paints 4.5 either side (nothing reaches
+    // y = 0), a size of 12 paints 6 (it does). The same for the pen and the
+    // pencil, whose size already includes its 1.5× tip.
     const line: [number, number][] = [
       [60, -5],
       [160, -5],
       [260, -5],
     ];
     const mouse = { pointerType: "mouse", pressure: 0.5 };
-    for (const [tool, kept] of [["pen", 0], ["pencil", 1]] as const) {
-      const h = harness(project(), tool);
-      h.ctx.tools.set({ ...h.ctx.tools.get(), sizes: { ...h.ctx.tools.get().sizes, pen: 6, pencil: 6 } });
-      draw(h, line, mouse);
-      expect(h.events.commits, tool).toBe(kept);
-      h.handle.dispose();
+    for (const tool of ["pen", "pencil"] as const) {
+      for (const [size, kept] of [
+        [9, 0],
+        [12, 1],
+      ] as const) {
+        const h = harness(project(), tool);
+        h.ctx.tools.set({ ...h.ctx.tools.get(), sizes: { ...h.ctx.tools.get().sizes, [tool]: size } });
+        draw(h, line, mouse);
+        expect(h.events.commits, `${tool} ${size}`).toBe(kept);
+        h.handle.dispose();
+      }
     }
   });
 
@@ -957,7 +973,8 @@ describe("pixel eraser", () => {
     const strokes = drawingStrokes(h.store.get(), "t-draw");
     expect(strokes).toHaveLength(1);
     expect(strokes[0]!.t).toBe("erase");
-    expect(strokes[0]!.w).toBeCloseTo(cssToSource(16, 2, 1.5, 0.5), 9);
+    // the eraser's 16 picture px on a half-scale layer
+    expect(strokes[0]!.w).toBe(32);
     expect(h.events.commits).toBe(1);
     expect(h.history).toHaveLength(1);
     h.handle.dispose();
@@ -994,7 +1011,7 @@ describe("the surface", () => {
     expect(h.surface()).toBeUndefined();
     h.ctx.tools.set({ ...h.ctx.tools.get(), tool: "marker", ruler: { cx: 300, cy: 180, angle: 0 } });
     await Promise.resolve();
-    const kids = h.stage.children.map((c) => c.className);
+    const kids = h.stage.children.map((c) => c.className.split(" ")[0]);
     expect(kids).toEqual(["imged-ink", "imged-ruler"]);
     // a drag only moves the ruler: its tooltip says how a mouse turns it
     const ruler = h.stage.children[1] as El & { title?: string };
@@ -1019,7 +1036,7 @@ describe("the surface", () => {
     surf.fire("pointermove", ptr("pointermove", ZIGZAG[1]![0], ZIGZAG[1]![1]));
     h.ctx.tools.set({ ...h.ctx.tools.get(), ruler: { cx: 300, cy: 180, angle: 0 } });
     await Promise.resolve();
-    expect(h.stage.children.map((c) => c.className)).toEqual(["imged-ink", "imged-ruler"]);
+    expect(h.stage.children.map((c) => c.className.split(" ")[0])).toEqual(["imged-ink", "imged-ruler"]);
     for (const [x, y] of ZIGZAG.slice(2)) surf.fire("pointermove", ptr("pointermove", x, y));
     surf.fire("pointerup", ptr("pointerup", 220, 40, { pressure: 0 }));
     expect(h.events.commits).toBe(1);
@@ -1056,10 +1073,10 @@ describe("the surface", () => {
   });
 
   it("a move reads the stage first and writes the brush circle once, last — on every way out", async () => {
-    for (const tool of ["pen", "eraser", "shape"] as const) {
+    for (const tool of ["pen", "eraser"] as const) {
       const h = harness(project({ drawing: { transform: ROTATED, strokes: [] } }), tool);
       const surf = h.surface()!;
-      const cur = surf.children.find((c) => c.className === "imged-ink__cursor")!;
+      const cur = circleOf(surf);
       const order: string[] = [];
       const read = h.ctx.view.clientToCanvas;
       h.ctx.view.clientToCanvas = (x: number, y: number) => {
@@ -1098,17 +1115,413 @@ describe("the surface", () => {
   it("the brush circle resizes on [ / ] while the pointer rests, around the same centre", async () => {
     const h = harness(project(), "pen");
     const surf = h.surface()!;
-    const cur = surf.children.find((c) => c.className === "imged-ink__cursor")!;
-    // hovering (no button), a mouse at client (400, 300); the surface is at (100, 50)
-    surf.fire("pointermove", { ...ptr("pointermove", 0, 0, { pointerType: "mouse", buttons: 0 }), clientX: 400, clientY: 300 });
-    expect(cur.hidden).toBe(false);
-    expect(cur.style.width).toBe("4px");
-    expect(cur.style.transform).toBe("translate(298px, 248px)");
+    const cur = circleOf(surf);
+    // the pen's 30 picture px at zoom 1.5, dpr 2: 22.5 css px on screen
     h.ctx.tools.set({ ...h.ctx.tools.get(), sizes: { ...h.ctx.tools.get().sizes, pen: 30 } });
+    await Promise.resolve();
+    // hovering (no button), a mouse at client (400, 300); the surface is at (100, 50)
+    hoverAt(surf, 400, 300);
+    expect(cur.hidden).toBe(false);
+    expect(cur.style.width).toBe("22.5px");
+    expect(cur.style.transform).toBe("translate(288.75px, 238.75px)");
+    h.ctx.tools.set({ ...h.ctx.tools.get(), sizes: { ...h.ctx.tools.get().sizes, pen: 40 } });
     await Promise.resolve();
     expect(cur.style.width).toBe("30px");
     expect(cur.style.height).toBe("30px");
     expect(cur.style.transform).toBe("translate(285px, 235px)");
+    h.handle.dispose();
+  });
+});
+
+/** A mouse hovering (no button) at a client point. */
+function hoverAt(surf: El, x: number, y: number): void {
+  surf.fire("pointermove", { ...ptr("pointermove", 0, 0, { pointerType: "mouse", buttons: 0 }), clientX: x, clientY: y });
+}
+
+/** Counts the circle's style writes from now on (the circle writes `el.style.x`). */
+function countStyleWrites(cur: El): { n: number } {
+  const counter = { n: 0 };
+  const real = cur.style;
+  cur.style = new Proxy(real, {
+    set: (o, k, v) => {
+      counter.n++;
+      (o as Record<string | symbol, unknown>)[k] = v;
+      return true;
+    },
+  });
+  return counter;
+}
+
+describe("the brush circle (0.9.6): the size on the picture at the current zoom", () => {
+  it("is size × zoom ÷ dpr wide, centred on the pointer", async () => {
+    const h = harness(project(), "pen");
+    h.ctx.view.store.set({ ...VIEW, zoom: 2, dpr: 1.5 });
+    h.ctx.tools.set({ ...h.ctx.tools.get(), sizes: { ...h.ctx.tools.get().sizes, pen: 10 } });
+    await Promise.resolve();
+    const surf = h.surface()!;
+    const cur = circleOf(surf);
+    hoverAt(surf, 400, 300);
+    const d = (10 * 2) / 1.5;
+    expect(parseFloat(String(cur.style.width))).toBeCloseTo(d, 9);
+    expect(parseFloat(String(cur.style.height))).toBeCloseTo(d, 9);
+    expect(cur.style.transform).toBe(`translate(${300 - d / 2}px, ${250 - d / 2}px)`);
+    h.handle.dispose();
+  });
+
+  it("follows a zoom with the pointer resting, reading no layout in that notification; a pan writes nothing", async () => {
+    const h = harness(project(), "pen");
+    h.ctx.tools.set({ ...h.ctx.tools.get(), sizes: { ...h.ctx.tools.get().sizes, pen: 20 } });
+    await Promise.resolve();
+    const surf = h.surface()!;
+    const cur = circleOf(surf);
+    let reads = 0;
+    const rect = surf.getBoundingClientRect.bind(surf);
+    surf.getBoundingClientRect = () => {
+      reads++;
+      return rect();
+    };
+    hoverAt(surf, 400, 300);
+    expect(cur.style.width).toBe("15px");
+    reads = 0;
+    // Ctrl+wheel zoom, pointer still: 20 px at zoom 3, dpr 2 = 30 css px
+    h.ctx.view.store.set({ ...VIEW, zoom: 3 });
+    await Promise.resolve();
+    expect(cur.style.width).toBe("30px");
+    expect(cur.style.transform).toBe("translate(285px, 235px)");
+    expect(reads).toBe(0);
+    // a pan: the same diameter, nothing written
+    const writes = countStyleWrites(cur);
+    h.ctx.view.store.set({ ...VIEW, zoom: 3, panX: 120, panY: -40 });
+    await Promise.resolve();
+    expect(writes.n).toBe(0);
+    h.handle.dispose();
+  });
+
+  it("Shapes show no circle (the crosshair); the presets and the eraser hide the system cursor", async () => {
+    const h = harness(project(), "shape");
+    const surf = h.surface()!;
+    expect(hasClass(surf, "imged-ink--ring")).toBe(false);
+    hoverAt(surf, 400, 300);
+    expect(circleOf(surf).hidden).toBe(true);
+    for (const [tool, ring] of [
+      ["pen", true],
+      ["pencil", true],
+      ["marker", true],
+      ["eraser", true],
+      ["shape", false],
+    ] as const) {
+      h.ctx.tools.set({ ...h.ctx.tools.get(), tool });
+      await Promise.resolve();
+      expect(hasClass(h.surface()!, "imged-ink--ring"), tool).toBe(ring);
+      // the same surface stays: a tool switch between ink tools re-mounts nothing
+      expect(h.surface(), tool).toBe(surf);
+    }
+    // back on a ring tool the circle comes back with the next move
+    h.ctx.tools.set({ ...h.ctx.tools.get(), tool: "marker" });
+    await Promise.resolve();
+    hoverAt(surf, 400, 300);
+    expect(circleOf(surf).hidden).toBe(false);
+    // and switching to Shapes with the pointer resting hides it at once
+    h.ctx.tools.set({ ...h.ctx.tools.get(), tool: "shape" });
+    await Promise.resolve();
+    expect(circleOf(surf).hidden).toBe(true);
+    h.handle.dispose();
+  });
+});
+
+/* ---------------- 0.9.6: sizes in picture px, presets, shape looks ---------------- */
+
+/** Draw `pts` (canvas px) with one pressure per event; the up carries 0. */
+function drawPressed(h: ReturnType<typeof harness>, pts: readonly [number, number, number][], extra: Record<string, unknown> = {}): void {
+  const s = h.surface()!;
+  const [x0, y0, p0] = pts[0]!;
+  s.fire("pointerdown", ptr("pointerdown", x0, y0, { ...extra, pressure: p0 }));
+  for (const [x, y, p] of pts.slice(1)) s.fire("pointermove", ptr("pointermove", x, y, { ...extra, pressure: p }));
+  const [lx, ly] = pts[pts.length - 1]!;
+  s.fire("pointerup", ptr("pointerup", lx, ly, { ...extra, pressure: 0 }));
+}
+
+/** The one stroke a fresh drawing layer got. */
+function landed(h: ReturnType<typeof harness>): Stroke {
+  const p = h.store.get();
+  const made = p.timeline.tracks[0]!.id;
+  const [s] = drawingStrokes(p, made);
+  if (!s) throw new Error("no stroke landed");
+  return s;
+}
+
+/** A pen-tablet zigzag with pressures 0.2 … 0.9: every axis moves. */
+const PRESSED: [number, number, number][] = [
+  [40, 40, 0.2],
+  [70, 90, 0.35],
+  [100, 40, 0.5],
+  [130, 90, 0.9],
+  [160, 40, 0.65],
+  [190, 90, 0.3],
+  [220, 40, 0.8],
+];
+
+/** What 0.9.5 stored for PRESSED with a preset's fixed constants: the same
+ *  sampler (pen EMA, spacing and simplification at this view), raw pressure on
+ *  every point, and its opacity rule (pen 1, pencil 0.3 + 0.7 × the kept
+ *  points' mean, marker 0.4). Mapped onto a fresh identity layer. */
+function stored095(kind: "pen" | "pencil" | "marker", h: ReturnType<typeof harness>): { p: string; o: number } {
+  const k = VIEW.dpr / VIEW.zoom;
+  const sm = new input.StrokeSampler(input.EMA_PEN, input.MIN_SPACING_CSS * k);
+  const canvasAt = (x: number, y: number) => {
+    const c = toClient(x, y);
+    return h.ctx.view.clientToCanvas(c.x, c.y);
+  };
+  for (const [x, y, pr] of PRESSED) {
+    const c = canvasAt(x, y);
+    sm.push(c.x, c.y, pr);
+  }
+  const [lx, ly] = PRESSED[PRESSED.length - 1]!;
+  const end = canvasAt(lx, ly);
+  sm.finish(end.x, end.y, Number.NaN);
+  const pts = input.simplifyStroke(sm.points, sm.count, input.SIMPLIFY_CSS * k);
+  const id = { rotate: 0, flipH: false, flipV: false, scale: 1, x: 0, y: 0 };
+  const local = new Float32Array(pts.length);
+  for (let i = 0; i < pts.length / 3; i++) {
+    const q = ref.toLayer(id, W, H, W, H, pts[i * 3]!, pts[i * 3 + 1]!);
+    local[i * 3] = q.x;
+    local[i * 3 + 1] = q.y;
+    local[i * 3 + 2] = pts[i * 3 + 2]!;
+  }
+  const m = Math.min(Math.max(sm.meanPressure(), 0), 1);
+  const o = kind === "marker" ? 0.4 : kind === "pencil" ? 0.3 + 0.7 * m : 1;
+  return { p: encodePoints(local), o };
+}
+
+describe("sizes are picture px (0.9.6)", () => {
+  it("a pen of 5 lands w = 5 at zoom 0.83 and at zoom 4.18 (0.9.5: 6.0 and 1.2)", () => {
+    for (const zoom of [0.83, 4.18]) {
+      const h = harness(project(), "pen");
+      h.ctx.view.store.set({ ...VIEW, zoom, dpr: 1 });
+      h.ctx.tools.set({ ...h.ctx.tools.get(), sizes: { ...h.ctx.tools.get().sizes, pen: 5 } });
+      draw(h, ZIGZAG, { pointerType: "mouse" });
+      expect(landed(h).w, `zoom ${zoom}`).toBe(5);
+      h.handle.dispose();
+    }
+  });
+
+  it("on a drawing layer of scale 2 the same 5 picture px is w = 2.5 of its own px", () => {
+    const SCALED: ClipTransform = { rotate: 0, flipH: false, flipV: false, scale: 2, x: 0, y: 0, opacity: 1 };
+    const h = harness(project({ drawing: { transform: SCALED, strokes: [] } }), "pen");
+    h.ctx.selection.set("t-draw");
+    h.ctx.tools.set({ ...h.ctx.tools.get(), sizes: { ...h.ctx.tools.get().sizes, pen: 5 } });
+    draw(h, [
+      [300, 160],
+      [330, 190],
+      [360, 160],
+    ]);
+    const [s] = drawingStrokes(h.store.get(), "t-draw");
+    expect(s?.w).toBe(2.5);
+    h.handle.dispose();
+  });
+
+  it("the default sizes store 0.9.5's widths at 100 % (dpr 1, scale 1), and the same picture width at every zoom and dpr", () => {
+    // 0.9.5 stored cssToSource(size, dpr, zoom, k) from its defaults pen 4,
+    // pencil 2, marker 18: at zoom 1, dpr 1 on a scale-1 layer that is 4, 2, 18.
+    const W095: Record<"pen" | "pencil" | "marker", number> = { pen: 4, pencil: 2, marker: 18 };
+    const HALF: ClipTransform = { rotate: 0, flipH: false, flipV: false, scale: 0.5, x: 0, y: 0, opacity: 1 };
+    for (const kind of ["pen", "pencil", "marker"] as const) {
+      for (const scale of [1, 0.5]) {
+        for (const zoom of [0.5, 1, 4]) {
+          for (const dpr of [1, 1.5]) {
+            const h = scale === 1 ? harness(project(), kind) : harness(project({ drawing: { transform: HALF, strokes: [] } }), kind);
+            if (scale !== 1) h.ctx.selection.set("t-draw");
+            h.ctx.view.store.set({ ...VIEW, zoom, dpr });
+            draw(h, [
+              [300, 160],
+              [330, 190],
+              [360, 160],
+            ]);
+            const s = scale === 1 ? landed(h) : drawingStrokes(h.store.get(), "t-draw")[0];
+            const at = `${kind} scale ${scale} zoom ${zoom} dpr ${dpr}`;
+            // the picture width (stored w × layer scale) never follows the view
+            expect(s?.w, at).toBe(W095[kind] / scale);
+            h.handle.dispose();
+          }
+        }
+      }
+    }
+  });
+
+  it("the pencil's size is its widest line: size 3 stores w = 2 (its tip paints 1.5 × w)", () => {
+    // tool written straight to the store, `brush` left on the pen: the
+    // pencil's own size and opacity are used all the same
+    const h = harness(project(), "pencil");
+    expect(h.ctx.tools.get().brush).toBe("pen");
+    draw(h, ZIGZAG);
+    const s = landed(h);
+    expect(s.t).toBe("pencil");
+    expect(s.w).toBe(2);
+    h.handle.dispose();
+  });
+
+  it("the stroke eraser's reach is size ÷ 2 in picture px, in each layer's own px", async () => {
+    // A horizontal pen stroke (w 4) on a half-scale layer, 200 × 100 local:
+    // canvas y = H/2, x 280.5 … 360.5. The eraser runs parallel to it.
+    const HALF: ClipTransform = { rotate: 0, flipH: false, flipV: false, scale: 0.5, x: 0, y: 0, opacity: 1 };
+    const mark = { t: "pen", c: "#112233", w: 4, o: 1, p: encodePoints(new Float32Array([20, 50, 1, 180, 50, 1])) } as Stroke;
+    const pass = (gap: number): number => {
+      const h = harness(project({ drawing: { transform: HALF, strokes: [mark] } }), "eraser");
+      h.ctx.tools.set({ ...h.ctx.tools.get(), sizes: { ...h.ctx.tools.get().sizes, eraser: 40 } });
+      draw(h, [
+        [300, H / 2 + gap],
+        [340, H / 2 + gap],
+      ]);
+      const left = drawingStrokes(h.store.get(), "t-draw").length;
+      h.handle.dispose();
+      return left;
+    };
+    // reach = 20 canvas px = 40 local, + the stroke's half width 2 local:
+    // 18 canvas px away (36 local) is erased; 23 (46 local) is not. 0.9.5's
+    // screen-px radius (53 local here) took both.
+    expect(pass(18)).toBe(0);
+    expect(pass(23)).toBe(1);
+  });
+});
+
+describe("Brush presets (0.9.6)", () => {
+  it("with default settings each preset stores exactly 0.9.5's points and opacity (a pen tablet, pressure 0.2 … 0.9)", () => {
+    for (const kind of ["pen", "pencil", "marker"] as const) {
+      const h = harness(project(), kind);
+      drawPressed(h, PRESSED);
+      const s = landed(h);
+      if (!("p" in s) || s.t !== kind) throw new Error(`no ${kind} stroke`);
+      const want = stored095(kind, h);
+      expect(s.p, kind).toBe(want.p);
+      expect(s.o, kind).toBe(want.o);
+      h.handle.dispose();
+    }
+  });
+
+  it("the marker's points keep the raw pressure (its painters ignore it), as in 0.9.5", () => {
+    const h = harness(project(), "marker");
+    drawPressed(h, PRESSED);
+    const s = landed(h);
+    if (!("p" in s)) throw new Error("no marker stroke");
+    const pts = decodePoints(s.p)!;
+    expect(pts[2]).toBeCloseTo(0.2, 6);
+    h.handle.dispose();
+  });
+
+  it("pressure Off on the pen stores every point at pressure 1, at the preset's opacity", () => {
+    const h = harness(project(), "pen");
+    h.ctx.tools.set({ ...h.ctx.tools.get(), pressure: { ...h.ctx.tools.get().pressure, pen: "off" } });
+    drawPressed(h, PRESSED);
+    const s = landed(h);
+    if (!("p" in s) || s.t !== "pen") throw new Error("no pen stroke");
+    const pts = decodePoints(s.p)!;
+    for (let i = 2; i < pts.length; i += 3) expect(pts[i], `point ${(i - 2) / 3}`).toBe(1);
+    expect(s.o).toBe(1);
+    h.handle.dispose();
+  });
+
+  it("pressure Opacity: points at 1, o = preset opacity × (0.3 + 0.7 × the raw mean)", () => {
+    const h = harness(project(), "pen");
+    const st = h.ctx.tools.get();
+    h.ctx.tools.set({ ...st, pressure: { ...st.pressure, pen: "opacity" }, opacity: { ...st.opacity, pen: 0.5 } });
+    drawPressed(h, PRESSED);
+    const s = landed(h);
+    if (!("p" in s) || s.t !== "pen") throw new Error("no pen stroke");
+    const pts = decodePoints(s.p)!;
+    for (let i = 2; i < pts.length; i += 3) expect(pts[i]).toBe(1);
+    const mean = PRESSED.reduce((a, e) => a + e[2], 0) / PRESSED.length;
+    expect(s.o).toBeCloseTo(0.5 * (0.3 + 0.7 * mean), 9);
+    h.handle.dispose();
+  });
+
+  it("the marker at opacity 60 % stores o = 0.6", () => {
+    const h = harness(project(), "marker");
+    h.ctx.tools.set({ ...h.ctx.tools.get(), opacity: { ...h.ctx.tools.get().opacity, marker: 0.6 } });
+    draw(h, ZIGZAG);
+    expect((landed(h) as { o: number }).o).toBe(0.6);
+    h.handle.dispose();
+  });
+
+  it("smoothing Off keeps the raw samples; Medium (0.9.5's) trails them", () => {
+    const second = (smoothing: "off" | "medium"): [number, number] => {
+      const h = harness(project(), "pen");
+      h.ctx.tools.set({ ...h.ctx.tools.get(), smoothing });
+      draw(h, ZIGZAG, { pointerType: "mouse" });
+      const s = landed(h);
+      if (!("p" in s)) throw new Error("no stroke");
+      const pts = decodePoints(s.p)!;
+      h.handle.dispose();
+      return [pts[3]!, pts[4]!];
+    };
+    const off = second("off");
+    expect(off[0]).toBeCloseTo(70, 3);
+    expect(off[1]).toBeCloseTo(90, 3);
+    const med = second("medium");
+    expect(Math.abs(med[0] - 70) + Math.abs(med[1] - 90)).toBeGreaterThan(5);
+  });
+});
+
+describe("shape looks (0.9.6)", () => {
+  const RECT: [number, number][] = [
+    [40, 40],
+    [220, 140],
+  ];
+
+  it("the next rect takes the tool's fill and dash, and no opacity at 100 %", () => {
+    const h = harness(project(), "shape");
+    h.ctx.tools.set({ ...h.ctx.tools.get(), shape: "rect", shapeFill: "#00ff00", shapeDashed: true });
+    draw(h, RECT);
+    const s = landed(h) as Record<string, unknown>;
+    expect(s.t).toBe("rect");
+    expect(s.f).toBe("#00ff00");
+    expect(s.d).toBe(true);
+    expect("o" in s).toBe(false);
+    expect("r" in s).toBe(false);
+    h.handle.dispose();
+  });
+
+  it("rounded corners and a faded outline land too; a line never takes a fill", () => {
+    const h = harness(project(), "shape");
+    const st = h.ctx.tools.get();
+    h.ctx.tools.set({ ...st, shape: "rect", shapeRounded: true, opacity: { ...st.opacity, shape: 0.5 }, sizes: { ...st.sizes, shape: 7 } });
+    draw(h, RECT);
+    const r = landed(h) as Record<string, unknown>;
+    expect(r.r).toBe(0.15);
+    expect(r.o).toBe(0.5);
+    // the size is picture px on the scale-1 layer, not screen px
+    expect(r.w).toBe(7);
+    h.handle.dispose();
+
+    const l = harness(project(), "shape");
+    l.ctx.tools.set({ ...l.ctx.tools.get(), shape: "line", shapeFill: "#00ff00" });
+    draw(l, RECT);
+    const line = landed(l) as Record<string, unknown>;
+    expect(line.t).toBe("line");
+    expect("f" in line).toBe(false);
+    l.handle.dispose();
+  });
+
+  it("an untouched Shapes tool lands 0.9.5's five keys exactly", () => {
+    const h = harness(project(), "shape");
+    draw(h, RECT);
+    expect(Object.keys(landed(h)).sort()).toEqual(["a", "b", "c", "t", "w"]);
+    h.handle.dispose();
+  });
+
+  it("the live shape carries the look the commit will", () => {
+    const h = harness(project(), "shape");
+    h.ctx.tools.set({ ...h.ctx.tools.get(), shape: "ellipse", shapeFill: "#123456", shapeDashed: true });
+    const surf = h.surface()!;
+    surf.fire("pointerdown", ptr("pointerdown", 40, 40));
+    surf.fire("pointermove", ptr("pointermove", 200, 120));
+    const live = h.lives[h.lives.length - 1] as { paint(c: unknown): void };
+    liveShapes.length = 0;
+    live.paint({});
+    // the painter gets the look, and the scratch a faded fill groups through
+    expect(liveShapes).toHaveLength(1);
+    expect(liveShapes[0]!.shape).toMatchObject({ t: "ellipse", f: "#123456", d: true });
+    expect(liveShapes[0]!.scratch).toBe(true);
+    surf.fire("pointercancel", ptr("pointercancel", 0, 0));
     h.handle.dispose();
   });
 });

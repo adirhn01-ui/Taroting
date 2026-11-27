@@ -16,25 +16,10 @@
   overflow: hidden;
 }
 
-/* The brush circle, at the tool's size on screen. It sits over picture
-   content of any colour, so like the checkerboard it is content-neutral rather
-   than theme-derived: a white ring with a dark hairline either side reads on
-   black, on white and on everything between. */
-.imged-ink__cursor {
-  position: absolute;
-  left: 0;
-  top: 0;
-  box-sizing: border-box;
-  border-radius: 50%;
-  border: 1px solid rgba(255, 255, 255, 0.9);
-  box-shadow:
-    0 0 0 1px rgba(0, 0, 0, 0.55),
-    inset 0 0 0 1px rgba(0, 0, 0, 0.55);
-  pointer-events: none;
-  will-change: transform;
-}
-.imged-ink__cursor[hidden] {
-  display: none;
+/* With a Brush preset or the eraser the brush-size circle (ink-cursor.css)
+   is the cursor; Shapes keep the crosshair. */
+.imged-ink--ring {
+  cursor: none;
 }
 
 /* ---------- ruler ----------

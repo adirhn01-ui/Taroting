@@ -2,9 +2,9 @@ import { describe, expect, it } from "vitest";
 import { createBlankImageProject } from "../core/image-project";
 import type { MediaInfo, ProjectFile } from "../core/types";
 import { IMG_ICON_PATHS } from "./icons";
-import { SIZE_LADDER, canvasMenuButton, dropRefusal, exportSourceHint, stepSize } from "./image-editor";
+import { SIZE_LADDER, canvasMenuButton, dropRefusal, exportSourceHint, nudgeToolSize, stepSize } from "./image-editor";
 import { addPhotoLayer, layersOf } from "./layers";
-import { SIZE_MAX, SIZE_MIN } from "./tool-state";
+import { SIZE_MAX, SIZE_MIN, createToolStore } from "./tool-state";
 
 const photo = (path: string, w = 320, h = 180): MediaInfo => ({
   path,
@@ -60,6 +60,32 @@ describe("stepSize", () => {
   it("the ladder spans exactly the tool range", () => {
     expect(SIZE_LADDER[0]).toBe(SIZE_MIN);
     expect(SIZE_LADDER[SIZE_LADDER.length - 1]).toBe(SIZE_MAX);
+  });
+});
+
+describe("nudgeToolSize ([ and ], 0.9.6)", () => {
+  const base = createToolStore().get();
+
+  it("steps brushes, the eraser and shapes along the picture-px ink ladder", () => {
+    // 4 → 6 on the ink ladder (the text ladder would also say 6: use 5 too)
+    expect(nudgeToolSize({ ...base, tool: "pen" }, 1).sizes.pen).toBe(6);
+    expect(nudgeToolSize({ ...base, tool: "pen", sizes: { ...base.sizes, pen: 200 } }, 1).sizes.pen).toBe(256);
+    expect(nudgeToolSize({ ...base, tool: "eraser", sizes: { ...base.sizes, eraser: 1 } }, -1).sizes.eraser).toBe(0.5);
+    // 300 is past the text ladder's 200 cap: only the ink ladder reaches 384
+    expect(nudgeToolSize({ ...base, tool: "shape", sizes: { ...base.sizes, shape: 300 } }, 1).sizes.shape).toBe(384);
+    const pencil = nudgeToolSize({ ...base, tool: "pencil" }, -1);
+    expect(pencil.sizes.pencil).toBe(2);
+    expect(pencil.sizes.pen).toBe(base.sizes.pen);
+  });
+
+  it("keeps the Text tool on its own screen ladder, and Select on nothing", () => {
+    expect(nudgeToolSize({ ...base, tool: "text", sizes: { ...base.sizes, text: 200 } }, 1).sizes.text).toBe(200);
+    expect(nudgeToolSize({ ...base, tool: "text" }, 1).sizes.text).toBe(stepSize(32, 1));
+    const sel = { ...base, tool: "select" as const };
+    expect(nudgeToolSize(sel, 1)).toBe(sel);
+    // at the end of the ladder nothing moves: the same object, no notification
+    const top = { ...base, tool: "pen" as const, sizes: { ...base.sizes, pen: 1000 } };
+    expect(nudgeToolSize(top, 1)).toBe(top);
   });
 });
 
