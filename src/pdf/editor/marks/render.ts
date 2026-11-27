@@ -8,7 +8,10 @@
 //     multiplied over the page (the export's Multiply ExtGState);
 //   - highlight: its rects filled at its opacity, multiplied;
 //   - line / arrow / rect / ellipse: stroked, round caps and joins, the same
-//     arrow wings;
+//     arrow wings; (0.9.6) a fill (rect, ellipse), a dashed outline (an
+//     arrow's head stays solid: a group of two paths) and rounded corners
+//     (rect), the export's geometry;
+//   - text, shapes, pictures, signatures: their opacity on the node as a whole;
 //   - whiteout: a filled box; image: the picture stretched into its box;
 //   - signature: pen outlines of its normalised strokes scaled into its box,
 //     width SIGNATURE_WIDTH_FRACTION of the box's smaller side;
@@ -25,6 +28,8 @@ import { normalizeRuns, rowMetrics, runFontRequests, segmentsOf, type PdfResolve
 import { rangeMeasurer, type MeasurePiece } from "../../export/layout";
 import { fontRequestOf, isFontId } from "../../../core/font-id";
 import { normalizeHexColor } from "../../../core/session";
+import { cleanShapeLook, cornerRadius, dashPattern } from "../../../core/shape-look";
+import { markOpacity } from "../../opacity";
 import { ensureFonts, facesOf, fontFace, fontsReady } from "../../../fonts";
 import { decodePoints } from "../../../image/strokes";
 import { outlinePolygon, penHalfWidth, pencilHalfWidth, type HalfWidth } from "../../../image/ink/outline";
@@ -116,17 +121,52 @@ export function inkD(kind: "pen" | "pencil" | "marker", w: number, pts: ArrayLik
   return outlineD(pts, count, kind === "pencil" ? pencilHalfWidth(w) : penHalfWidth(w));
 }
 
-/** Path data of a shape (stroked). */
-export function shapeD(t: "line" | "arrow" | "rect", a: [number, number], b: [number, number], w: number): string {
+/** Path data of a shape (stroked). `rounded` (0.9.6): a rect's corner radius
+ *  in points (`cornerRadius`); above 0 the rect is its normalized box drawn
+ *  from the middle of its top edge, clockwise, a quarter arc per corner (the
+ *  export's order, so a dash pattern starts in the same place). */
+export function shapeD(t: "line" | "arrow" | "rect", a: [number, number], b: [number, number], w: number, rounded = 0): string {
   const [ax, ay] = a;
   const [bx, by] = b;
-  if (t === "rect") return `M${n2(ax)} ${n2(ay)}L${n2(bx)} ${n2(ay)}L${n2(bx)} ${n2(by)}L${n2(ax)} ${n2(by)}Z`;
-  let d = `M${n2(ax)} ${n2(ay)}L${n2(bx)} ${n2(by)}`;
-  if (t === "arrow") {
-    const wings = arrowWings(a, b, w);
-    if (wings) d += `M${n2(wings[0][0])} ${n2(wings[0][1])}L${n2(bx)} ${n2(by)}L${n2(wings[1][0])} ${n2(wings[1][1])}`;
+  if (t === "rect") {
+    if (rounded > 0) return roundedRectD(a, b, rounded);
+    return `M${n2(ax)} ${n2(ay)}L${n2(bx)} ${n2(ay)}L${n2(bx)} ${n2(by)}L${n2(ax)} ${n2(by)}Z`;
   }
-  return d;
+  return shaftD(a, b) + (t === "arrow" ? headD(a, b, w) : "");
+}
+
+/** A line's, or an arrow shaft's, path data. */
+export function shaftD(a: [number, number], b: [number, number]): string {
+  return `M${n2(a[0])} ${n2(a[1])}L${n2(b[0])} ${n2(b[1])}`;
+}
+
+/** An arrow head's two wings as path data ("" when the arrow is too short
+ *  for any). */
+export function headD(a: [number, number], b: [number, number], w: number): string {
+  const wings = arrowWings(a, b, w);
+  if (!wings) return "";
+  return `M${n2(wings[0][0])} ${n2(wings[0][1])}L${n2(b[0])} ${n2(b[1])}L${n2(wings[1][0])} ${n2(wings[1][1])}`;
+}
+
+function roundedRectD(a: [number, number], b: [number, number], r: number): string {
+  const x0 = Math.min(a[0], b[0]);
+  const x1 = Math.max(a[0], b[0]);
+  const y0 = Math.min(a[1], b[1]);
+  const y1 = Math.max(a[1], b[1]);
+  const arc = (x: number, y: number): string => `A${n2(r)} ${n2(r)} 0 0 1 ${n2(x)} ${n2(y)}`;
+  return (
+    `M${n2((x0 + x1) / 2)} ${n2(y0)}` +
+    `L${n2(x1 - r)} ${n2(y0)}${arc(x1, y0 + r)}` +
+    `L${n2(x1)} ${n2(y1 - r)}${arc(x1 - r, y1)}` +
+    `L${n2(x0 + r)} ${n2(y1)}${arc(x0, y1 - r)}` +
+    `L${n2(x0)} ${n2(y0 + r)}${arc(x0 + r, y0)}Z`
+  );
+}
+
+/** A shape's dash pattern as a stroke-dasharray. */
+function dashArray(w: number): string {
+  const [on, off] = dashPattern(w);
+  return `${n2(on)} ${n2(off)}`;
 }
 
 /** Path data of a signature's strokes drawn into its upright frame (its box
@@ -484,26 +524,52 @@ export function markNode(
     case "line":
     case "arrow":
     case "rect": {
-      node = svg("path", {
-        d: shapeD(a.t, a.a, a.b, a.w),
-        fill: "none",
+      // (0.9.6) the look fields, cleaned as on load and in the export; a shape
+      // without them takes exactly the 0.9.5 attributes
+      const look = cleanShapeLook(a as unknown as Record<string, unknown>, a.t);
+      const stroke = (d: string): Record<string, string> => ({
+        d,
+        fill: look.f ? col(look.f) : "none",
         stroke: col(a.c),
         "stroke-width": n2(a.w),
         "stroke-linecap": "round",
         "stroke-linejoin": "round",
       });
+      if (look.d && a.t === "arrow") {
+        // a dashed arrow: the shaft dashed, the head solid
+        const head = headD(a.a, a.b, a.w);
+        const shaft = svg("path", { ...stroke(shaftD(a.a, a.b)), "stroke-dasharray": dashArray(a.w) });
+        if (!head) {
+          node = shaft;
+          break;
+        }
+        node = svg("g", {});
+        node.appendChild(shaft);
+        node.appendChild(svg("path", stroke(head)));
+        break;
+      }
+      const rounded = look.r !== undefined ? cornerRadius({ t: a.t, a: a.a, b: a.b, r: look.r }) : 0;
+      const attrs = stroke(shapeD(a.t, a.a, a.b, a.w, rounded));
+      if (look.d) attrs["stroke-dasharray"] = dashArray(a.w);
+      node = svg("path", attrs);
       break;
     }
     case "ellipse": {
+      const look = cleanShapeLook(a as unknown as Record<string, unknown>, a.t);
       node = svg("ellipse", {
         cx: n2((a.a[0] + a.b[0]) / 2),
         cy: n2((a.a[1] + a.b[1]) / 2),
         rx: n2(Math.abs(a.b[0] - a.a[0]) / 2),
         ry: n2(Math.abs(a.b[1] - a.a[1]) / 2),
-        fill: "none",
+        fill: look.f ? col(look.f) : "none",
         stroke: col(a.c),
         "stroke-width": n2(a.w),
       });
+      if (look.d) {
+        // round dash ends, as the other shapes and the export draw them
+        node.setAttribute("stroke-dasharray", dashArray(a.w));
+        node.setAttribute("stroke-linecap", "round");
+      }
       break;
     }
     case "whiteout":
@@ -540,6 +606,12 @@ export function markNode(
     case "cutout":
       node = cutoutNode(a);
       break;
+  }
+  // ink and highlights carry their opacity on the path above; every other
+  // kind with one is faded as a whole (an SVG group opacity), like the export
+  if (node && a.t !== "ink" && a.t !== "highlight") {
+    const o = markOpacity(a);
+    if (o < 1) node.setAttribute("opacity", op(o));
   }
   if (node) node.setAttribute("data-id", a.id);
   return node;

@@ -42,7 +42,11 @@ import {
   type SelRef,
 } from "./select";
 import { highlightSelection, startBox, startEraser, startInk, startShape } from "./draw";
-import { boxForFrame, boxPoints, clampFont, geometryPatch, handleAt, onBoxEdge, rotField, screenToPageDelta, stepSize, topmostAt } from "./geom";
+import { startPartEraser } from "./erase-part";
+import { boxForFrame, boxPoints, clampFont, geometryPatch, handleAt, onBoxEdge, rotField, screenToPageDelta, topmostAt } from "./geom";
+import { createInkCursor } from "../../../image/ink/ink-cursor";
+import { clampInkSize, pdfRingCss, stepInkSize } from "../../../image/ink/sizes";
+import { isInkKind } from "../../../image/ink/brush";
 import type { MarkLayer, PageInfo } from "./layer";
 import { openTextEditor, type CaretAt, type TextEditor } from "./text";
 import { copyMarks, duplicateMarks, pasteMarks } from "./clipboard";
@@ -120,11 +124,14 @@ export function ownKind(tool: PdfToolId): ((a: PdfAnnot) => boolean) | null {
 
 /** Pick a tool (a tool button, its shortcut): the tool's panel comes back,
  *  so the page panel's and the marks' selections give way (also when the
- *  tool was already the active one). */
+ *  tool was already the active one). Picking a Brush preset (pen, pencil,
+ *  marker) also makes it the one the Brush button picks next. */
 export function pickTool(ctx: PdfEditorCtx, tool: PdfToolId): void {
   if (ctx.pageSelection.get().length) ctx.pageSelection.set([]);
   if (ctx.selection.get().length) ctx.selection.set([]);
-  ctx.tools.update((s) => (s.tool === tool ? s : { ...s, tool }));
+  ctx.tools.update((s) =>
+    s.tool === tool && (!isInkKind(tool) || s.brush === tool) ? s : { ...s, tool, ...(isInkKind(tool) ? { brush: tool } : {}) },
+  );
 }
 
 /** How far INSIDE a text box being typed in its frame can still be grabbed
@@ -406,7 +413,8 @@ export function mountMarkTools(ctx: PdfEditorCtx, layer: MarkLayer): MarkTools {
           g = startInk(env, e, key, tool);
           break;
         case "eraser":
-          g = startEraser(env, e, key);
+          // Part cuts ink lines; Whole (the default) removes each mark touched
+          g = ctx.tools.get().eraserMode === "pixel" ? startPartEraser(env, e, key) : startEraser(env, e, key);
           break;
         case "shape":
           g = startShape(env, e, key);
@@ -483,36 +491,63 @@ export function mountMarkTools(ctx: PdfEditorCtx, layer: MarkLayer): MarkTools {
 
   /* ---------- the brush circle ---------- */
 
-  const brush = document.createElement("div");
-  brush.className = "pdfmk-brush";
-  brush.hidden = true;
-  document.body.appendChild(brush);
-  cleanup.push(() => brush.remove());
-  let brushSize = -1;
-  const onHover = (e: PointerEvent): void => {
+  // The size circle (src/image/ink/ink-cursor.ts): the brush's or eraser's
+  // size on the page at the current zoom, the line it will draw. Its hover
+  // listeners and its layout subscription exist ONLY while a brush or the
+  // eraser is active (sync attaches and detaches them), so with any other
+  // tool nothing here runs; the element is one hidden div on <body>.
+  const cursor = createInkCursor(document.body, true);
+  cleanup.push(() => cursor.dispose());
+  /** the last hover position (client px), for a re-place without a move */
+  let hoverX = 0;
+  let hoverY = 0;
+  /** the diameter the circle was last placed at */
+  let shownD = -1;
+  const diameter = (): number => {
     const s = ctx.tools.get();
-    if (!BRUSH_TOOLS.has(s.tool) || ctx.mode.get() === "forms" || !view.clientToPage(e.clientX, e.clientY)) {
-      if (!brush.hidden) brush.hidden = true;
+    const t = s.tool;
+    if (t !== "pen" && t !== "pencil" && t !== "marker" && t !== "eraser") return 0;
+    return pdfRingCss(clampInkSize(s.sizes[t]), env.zoom());
+  };
+  const onHover = (e: PointerEvent): void => {
+    hoverX = e.clientX;
+    hoverY = e.clientY;
+    if (!view.clientToPage(e.clientX, e.clientY)) {
+      cursor.hide();
       return;
     }
-    const size = s.sizes[s.tool as "pen"];
-    if (size !== brushSize) {
-      brushSize = size;
-      brush.style.width = `${size}px`;
-      brush.style.height = `${size}px`;
+    shownD = diameter();
+    cursor.place(e.clientX, e.clientY, shownD);
+  };
+  const onLeave = (): void => cursor.hide();
+  /** A shown circle whose size changed with the pointer resting (a zoom,
+   *  `[` / `]`, the panel's Size): one compare, a write only on a change. */
+  const replaceCursor = (): void => {
+    if (!cursor.shown) return;
+    const d = diameter();
+    if (d === shownD) return;
+    shownD = d;
+    cursor.place(hoverX, hoverY, d);
+  };
+  let unhover: (() => void) | null = null;
+  const hoverCursor = (on: boolean): void => {
+    if (on === (unhover !== null)) return;
+    if (on) {
+      view.el.addEventListener("pointermove", onHover);
+      view.el.addEventListener("pointerleave", onLeave);
+      const offLayout = view.on("layout", replaceCursor);
+      unhover = () => {
+        view.el.removeEventListener("pointermove", onHover);
+        view.el.removeEventListener("pointerleave", onLeave);
+        offLayout();
+      };
+      return;
     }
-    brush.style.transform = `translate(${e.clientX - size / 2}px, ${e.clientY - size / 2}px)`;
-    if (brush.hidden) brush.hidden = false;
+    unhover!();
+    unhover = null;
+    cursor.hide();
   };
-  const onLeave = (): void => {
-    if (!brush.hidden) brush.hidden = true;
-  };
-  view.el.addEventListener("pointermove", onHover);
-  view.el.addEventListener("pointerleave", onLeave);
-  cleanup.push(() => {
-    view.el.removeEventListener("pointermove", onHover);
-    view.el.removeEventListener("pointerleave", onLeave);
-  });
+  cleanup.push(() => hoverCursor(false));
 
   /* ---------- tool / mode side effects ---------- */
 
@@ -540,8 +575,10 @@ export function mountMarkTools(ctx: PdfEditorCtx, layer: MarkLayer): MarkTools {
       if (s.tool !== "select" && ctx.selection.get().length) ctx.selection.set([]);
       if (s.tool !== "signature") armed = null;
       pendingHighlight = false;
-      if (!BRUSH_TOOLS.has(s.tool)) brush.hidden = true;
     }
+    const brushOn = BRUSH_TOOLS.has(s.tool) && mode !== "forms";
+    hoverCursor(brushOn);
+    if (brushOn) replaceCursor();
     const text = wantsTextLayer(s.tool, mode);
     if (text !== lastText) {
       lastText = text;
@@ -708,7 +745,7 @@ export function mountMarkTools(ctx: PdfEditorCtx, layer: MarkLayer): MarkTools {
         return v === s.sizes.text ? s : { ...s, sizes: { ...s.sizes, text: v } };
       }
       if (t === "pen" || t === "pencil" || t === "marker" || t === "eraser" || t === "shape") {
-        const v = stepSize(s.sizes[t], up);
+        const v = stepInkSize(s.sizes[t], up ? 1 : -1);
         return v === s.sizes[t] ? s : { ...s, sizes: { ...s.sizes, [t]: v } };
       }
       return s;

@@ -33,11 +33,16 @@ vi.mock("../../../core/session", async (orig) => {
     }),
   };
 });
+// the Brush panel's preset samples paint on a real canvas; the fake one has no 2D context
+vi.mock("../../../image/ink/brush-sample", async (orig) => ({
+  ...(await orig<typeof import("../../../image/ink/brush-sample")>()),
+  paintBrushSample: () => {},
+}));
 
 const session = await import("../../../core/session");
 const { settingsStore } = session;
 const updateSettings = session.updateSettings as unknown as ReturnType<typeof vi.fn>;
-const { toolsPart, STYLE_SAVE_MS } = await import("../tools");
+const { toolsPart, STYLE_SAVE_MS, toolStyleOf } = await import("../tools");
 const { inspectorPart, nextFocus } = await import("../inspector");
 const { formsPart } = await import("../forms");
 const { resetMarkClipboard, PASTE_STEP } = await import("./clipboard");
@@ -231,9 +236,10 @@ describe("the inspector shows what was touched last", () => {
     kit.ctx.pageSelection.set([1]);
     await kit.flush();
     expect(title()).toBe("1 page selected");
-    toolButton("Pen").click();
+    toolButton("Brush").click();
     await kit.flush();
-    expect(title()).toBe("Pen");
+    expect(title()).toBe("Brush");
+    expect(kit.ctx.tools.get().tool).toBe("pen");
     expect(kit.ctx.pageSelection.get()).toEqual([]);
     kit.ctx.pageSelection.set([0, 1]);
     await kit.flush();
@@ -241,7 +247,7 @@ describe("the inspector shows what was touched last", () => {
     // the SAME tool again still brings its panel back
     kit.action("imgPen");
     await kit.flush();
-    expect(title()).toBe("Pen");
+    expect(title()).toBe("Brush");
     expect(kit.ctx.pageSelection.get()).toEqual([]);
   });
 
@@ -512,6 +518,65 @@ describe("remembered tool styles", () => {
     expect(style.sizes.pen).toBe(9);
   });
 
+  it("toolStyleOf copies every style key, opacity included, and never the Brush preset in hand", async () => {
+    await mount();
+    const s = kit.ctx.tools.get();
+    const style = toolStyleOf(s);
+    expect(style.opacity).toEqual(s.opacity);
+    expect(style.opacity).not.toBe(s.opacity);
+    expect(style).toMatchObject({
+      pressure: s.pressure,
+      smoothing: s.smoothing,
+      eraserMode: s.eraserMode,
+      shapeFill: s.shapeFill,
+      shapeDashed: s.shapeDashed,
+      shapeRounded: s.shapeRounded,
+    });
+    expect("brush" in style).toBe(false);
+    expect("tool" in style).toBe(false);
+  });
+
+  it("an opacity-only or a smoothing-only change is written once, STYLE_SAVE_MS later", async () => {
+    vi.useFakeTimers();
+    await mount();
+    kit.ctx.tools.update((s) => ({ ...s, opacity: { ...s.opacity, shape: 0.5 } }));
+    await kit.flush();
+    vi.advanceTimersByTime(STYLE_SAVE_MS);
+    expect(updateSettings).toHaveBeenCalledTimes(1);
+    expect((updateSettings.mock.calls[0]![0] as { pdfToolStyle: { opacity: { shape: number } } }).pdfToolStyle.opacity.shape).toBe(0.5);
+    kit.ctx.tools.update((s) => ({ ...s, smoothing: "high" }));
+    await kit.flush();
+    vi.advanceTimersByTime(STYLE_SAVE_MS);
+    expect(updateSettings).toHaveBeenCalledTimes(2);
+    expect((updateSettings.mock.calls[1]![0] as { pdfToolStyle: { smoothing: string } }).pdfToolStyle.smoothing).toBe("high");
+    type St = ReturnType<Kit["ctx"]["tools"]["get"]>;
+    const changes: ((s: St) => St)[] = [
+      (s) => ({ ...s, pressure: { ...s.pressure, pen: "off" } }),
+      (s) => ({ ...s, eraserMode: "pixel" }),
+      (s) => ({ ...s, shapeFill: "#ff0000" }),
+      (s) => ({ ...s, shapeDashed: true }),
+      (s) => ({ ...s, shapeRounded: true }),
+    ];
+    for (const change of changes) {
+      kit.ctx.tools.update(change);
+      await kit.flush();
+      vi.advanceTimersByTime(STYLE_SAVE_MS);
+    }
+    expect(updateSettings).toHaveBeenCalledTimes(7);
+  });
+
+  it("switching Brush presets (tool and preset both change) writes nothing", async () => {
+    vi.useFakeTimers();
+    await mount();
+    kit.action("imgPencil");
+    await kit.flush();
+    kit.action("imgMarker");
+    await kit.flush();
+    expect(kit.ctx.tools.get()).toMatchObject({ tool: "marker", brush: "marker" });
+    vi.advanceTimersByTime(STYLE_SAVE_MS * 3);
+    expect(updateSettings).not.toHaveBeenCalled();
+  });
+
   it("a change still waiting when the editor closes is written then", async () => {
     vi.useFakeTimers();
     await mount();
@@ -608,5 +673,62 @@ describe("Fill forms in the inspector", () => {
     await kit.flush();
     expect(kit.ctx.mode.get()).toBe("annotate");
     expect(insp().querySelector("#pdfed-clear-form")).toBeNull();
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/* 8. One Brush button for the Pen, Pencil and Marker presets           */
+/* ------------------------------------------------------------------ */
+
+describe("the Brush button", () => {
+  const toolbar = (): FakeElement => kit.hosts.toolbar as unknown as FakeElement;
+  const brush = (): FakeElement =>
+    toolbar()
+      .querySelectorAll("button")
+      .find((b) => b.dataset.tool === "brush")!;
+
+  it("one Brush where the three preset buttons were, after Highlight text", async () => {
+    await mount();
+    const ids = toolbar()
+      .querySelectorAll("button")
+      .map((b) => b.dataset.tool)
+      .filter((t): t is string => !!t);
+    expect(ids.slice(0, 4)).toEqual(["select", "highlight", "brush", "eraser"]);
+    for (const k of ["pen", "pencil", "marker"]) expect(ids).not.toContain(k);
+    expect(toolButton("Highlight text")).toBeDefined();
+    expect(brush().getAttribute("aria-label")).toBe("Brush");
+  });
+
+  it("wears the preset in hand: its title and icon follow P / B / H, and it is lit for each", async () => {
+    await mount();
+    expect(brush().title).toBe("Brush: Pen (P)");
+    expect(brush().getAttribute("aria-pressed")).toBe("false");
+    const penIcon = brush().innerHTML;
+    kit.action("imgPencil");
+    await kit.flush();
+    expect(brush().title).toBe("Brush: Pencil (B)");
+    expect(brush().getAttribute("aria-pressed")).toBe("true");
+    expect(brush().innerHTML).not.toBe(penIcon);
+    kit.action("imgMarker");
+    await kit.flush();
+    expect(brush().title).toBe("Brush: Marker (H)");
+    expect(brush().getAttribute("aria-pressed")).toBe("true");
+    await setTool("eraser");
+    expect(brush().getAttribute("aria-pressed")).toBe("false");
+    // an unbound shortcut drops the chord
+    settingsStore.set({ ...settingsStore.get(), shortcuts: { ...settingsStore.get().shortcuts, imgMarker: "" } });
+    await kit.flush();
+    expect(brush().title).toBe("Brush: Marker");
+  });
+
+  it("from another tool a click picks the preset last in hand", async () => {
+    await mount();
+    kit.action("imgMarker");
+    await kit.flush();
+    await setTool("select");
+    brush().click();
+    await kit.flush();
+    expect(kit.ctx.tools.get()).toMatchObject({ tool: "marker", brush: "marker" });
+    expect(title()).toBe("Brush");
   });
 });

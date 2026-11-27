@@ -7,17 +7,23 @@
 // selection go, so the inspector shows that tool); Image and Signature act
 // at once (pick a picture / open the signature menu). Every control is
 // disabled in Fill forms mode. Each tool's style is remembered in Settings
-// (pdfToolStyle), written ~300 ms after the last change — never at rest. IDEMPOTENT PAINT: store notifications funnel into
-// `paint()`, which writes the DOM only where a value flipped; titles carry
-// the live chord ("Pen (P)").
+// (pdfToolStyle), written ~300 ms after the last change — never at rest; the
+// Brush preset in hand and the tool itself are not remembered.
+// IDEMPOTENT PAINT: store notifications funnel into `paint()`, which writes
+// the DOM only where a value flipped; titles carry the live chord ("Pen (P)").
+// The one Brush button stands for the Pen, Pencil and Marker presets: it
+// wears the preset in hand's icon and title ("Brush: Pen (P)") and is lit
+// while any of them is the tool.
 
 import "./marks/marks.css";
-import type { ActionId, PdfToolStyle } from "../../core/types";
+import type { ActionId, InkKind, PdfToolStyle } from "../../core/types";
 import { describeError } from "../../core/ipc";
 import { settingsStore, updateSettings } from "../../core/session";
 import { toast } from "../../ui/toast";
 import { imgIcon, type ImgIconName } from "../../image/icons";
+import { BRUSH_PRESETS, isInkKind } from "../../image/ink/brush";
 import type { PdfEditorPart, PdfToolId, PdfToolState } from "../types";
+import { PRESET_ACTION, presetOf } from "./inspector";
 import { mountMarkTools, pickTool } from "./marks/controller";
 import { pdfIcon, type PdfIconName } from "./marks/icons";
 import { createMarkLayer } from "./marks/layer";
@@ -25,18 +31,18 @@ import { insertPicture } from "./marks/picture";
 import { toggleSignatureMenu } from "./marks/signature";
 
 interface ToolDef {
-  id: PdfToolId;
+  /** a tool, or the Brush (whichever preset is in hand) */
+  id: PdfToolId | "brush";
   label: string;
+  /** the shortcut named in the title; the Brush's is its preset's */
   action: ActionId | null;
   icon: { img: ImgIconName } | { pdf: PdfIconName };
 }
 
 export const TOOL_DEFS: readonly ToolDef[] = [
   { id: "select", label: "Select", action: "imgSelect", icon: { img: "select" } },
-  { id: "highlight", label: "Highlight", action: "pdfHighlight", icon: { pdf: "highlight" } },
-  { id: "pen", label: "Pen", action: "imgPen", icon: { img: "pen" } },
-  { id: "pencil", label: "Pencil", action: "imgPencil", icon: { img: "pencil" } },
-  { id: "marker", label: "Marker", action: "imgMarker", icon: { img: "marker" } },
+  { id: "highlight", label: "Highlight text", action: "pdfHighlight", icon: { pdf: "highlight" } },
+  { id: "brush", label: "Brush", action: null, icon: { img: "pen" } },
   { id: "eraser", label: "Eraser", action: "imgEraser", icon: { img: "eraser" } },
   { id: "shape", label: "Shapes", action: "imgShape", icon: { img: "shapes" } },
   { id: "text", label: "Text", action: "pdfText", icon: { img: "text" } },
@@ -46,7 +52,8 @@ export const TOOL_DEFS: readonly ToolDef[] = [
 /** How long after the last style change Settings is written, ms. */
 export const STYLE_SAVE_MS = 300;
 
-/** What Settings remembers of a tool state (pdfToolStyle). */
+/** What Settings remembers of a tool state (pdfToolStyle): every style key,
+ *  never the tool or the Brush preset in hand (`brush`), which start fresh. */
 export function toolStyleOf(s: PdfToolState): PdfToolStyle {
   return {
     colors: { ...s.colors },
@@ -57,16 +64,39 @@ export function toolStyleOf(s: PdfToolState): PdfToolStyle {
     ...(s.fontId !== undefined ? { fontId: s.fontId } : {}),
     textBg: s.textBg,
     textBorder: s.textBorder,
+    opacity: { ...s.opacity },
+    pressure: { ...s.pressure },
+    smoothing: s.smoothing,
+    eraserMode: s.eraserMode,
+    shapeFill: s.shapeFill,
+    shapeDashed: s.shapeDashed,
+    shapeRounded: s.shapeRounded,
   };
+}
+
+/** Do two records differ in any of their keys? (Same object: no.) */
+function recordChanged<T extends object>(a: T, b: T): boolean {
+  if (a === b) return false;
+  for (const k of Object.keys(a) as (keyof T)[]) if (a[k] !== b[k]) return true;
+  return false;
 }
 
 /** Do two tool states differ in anything Settings remembers? */
 function styleChanged(a: PdfToolState, b: PdfToolState): boolean {
-  if (a.colors !== b.colors || a.sizes !== b.sizes) {
-    for (const k of Object.keys(a.colors) as (keyof PdfToolState["colors"])[]) if (a.colors[k] !== b.colors[k]) return true;
-    for (const k of Object.keys(a.sizes) as (keyof PdfToolState["sizes"])[]) if (a.sizes[k] !== b.sizes[k]) return true;
-  }
-  return a.shape !== b.shape || a.font !== b.font || a.fontId !== b.fontId || a.textBg !== b.textBg || a.textBorder !== b.textBorder;
+  if (recordChanged(a.colors, b.colors) || recordChanged(a.sizes, b.sizes)) return true;
+  if (recordChanged(a.opacity, b.opacity) || recordChanged(a.pressure, b.pressure)) return true;
+  return (
+    a.shape !== b.shape ||
+    a.font !== b.font ||
+    a.fontId !== b.fontId ||
+    a.textBg !== b.textBg ||
+    a.textBorder !== b.textBorder ||
+    a.smoothing !== b.smoothing ||
+    a.eraserMode !== b.eraserMode ||
+    a.shapeFill !== b.shapeFill ||
+    a.shapeDashed !== b.shapeDashed ||
+    a.shapeRounded !== b.shapeRounded
+  );
 }
 
 const glyph = (i: ToolDef["icon"]): string => ("img" in i ? imgIcon(i.img) : pdfIcon(i.pdf));
@@ -104,7 +134,7 @@ export const toolsPart: PdfEditorPart = (ctx, hosts) => {
   row.setAttribute("role", "toolbar");
   row.setAttribute("aria-label", "Mark tools");
 
-  const toolBtns = new Map<PdfToolId, HTMLButtonElement>();
+  const toolBtns = new Map<ToolDef["id"], HTMLButtonElement>();
   for (const t of TOOL_DEFS) {
     const b = iconButton(glyph(t.icon), t.label);
     b.dataset.tool = t.id;
@@ -112,11 +142,14 @@ export const toolsPart: PdfEditorPart = (ctx, hosts) => {
     row.appendChild(b);
     on(b, "click", () => {
       if (ctx.mode.get() === "forms") return;
-      pickTool(ctx, t.id);
+      // the Brush picks the preset in hand (re-picking it, when one already is,
+      // brings its panel back like any active tool)
+      pickTool(ctx, t.id === "brush" ? presetOf(ctx.tools.get()) : t.id);
       // Space is the pan key: a focused button would take it as a click
       b.blur();
     });
   }
+  const brushBtn = toolBtns.get("brush")!;
 
   row.appendChild(sep());
 
@@ -157,6 +190,8 @@ export const toolsPart: PdfEditorPart = (ctx, hosts) => {
     ruler: null as boolean | null,
     shapeVisible: null as boolean | null,
     shape: "",
+    /** the preset whose icon the Brush button wears (its markup starts as the Pen's) */
+    preset: "pen" as InkKind,
     titles: new Map<HTMLElement, string>(),
   };
   const setTitle = (b: HTMLElement, t: string): void => {
@@ -173,7 +208,17 @@ export const toolsPart: PdfEditorPart = (ctx, hosts) => {
     const s = ctx.tools.get();
     const forms = ctx.mode.get() === "forms";
     const chords = settingsStore.get().shortcuts;
-    for (const t of TOOL_DEFS) setTitle(toolBtns.get(t.id)!, titled(t.label, t.action ? chords[t.action] : undefined));
+    const preset = presetOf(s);
+    for (const t of TOOL_DEFS) {
+      if (t.id === "brush") continue;
+      setTitle(toolBtns.get(t.id)!, titled(t.label, t.action ? chords[t.action] : undefined));
+    }
+    const presetName = BRUSH_PRESETS.find((p) => p.id === preset)?.label ?? "Pen";
+    setTitle(brushBtn, titled(`Brush: ${presetName}`, chords[PRESET_ACTION[preset]]));
+    if (shown.preset !== preset) {
+      shown.preset = preset;
+      brushBtn.innerHTML = imgIcon(preset);
+    }
     setTitle(rulerBtn, titled("Ruler", chords.imgRuler));
     if (shown.forms !== forms) {
       shown.forms = forms;
@@ -182,7 +227,7 @@ export const toolsPart: PdfEditorPart = (ctx, hosts) => {
     // the armed signature lights the Signature button
     const tool = s.tool;
     if (shown.tool !== tool) {
-      for (const [id, b] of toolBtns) setPressed(b, id === tool);
+      for (const [id, b] of toolBtns) setPressed(b, id === "brush" ? isInkKind(tool) : id === tool);
       setPressed(sigBtn, tool === "signature");
       shown.tool = tool;
     }

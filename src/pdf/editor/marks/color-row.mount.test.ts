@@ -61,6 +61,11 @@ vi.mock("../../../ui/color-picker", () => ({
 }));
 vi.mock("../../../fonts", async () => (await import("./fonts-stand-in.test-util")).fontsStandIn());
 vi.mock("../../../ui/toast", () => ({ toast: { error: () => {}, refuse: () => {}, info: () => {} } }));
+// the Brush panel's preset samples paint on a real canvas; the fake one has no setTransform
+vi.mock("../../../image/ink/brush-sample", async (orig) => ({
+  ...(await orig<typeof import("../../../image/ink/brush-sample")>()),
+  paintBrushSample: () => {},
+}));
 vi.mock("../../../core/session", async (orig) => {
   const real = await orig<typeof import("../../../core/session")>();
   return {

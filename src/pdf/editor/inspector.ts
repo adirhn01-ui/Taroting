@@ -2,11 +2,16 @@
 // (.insp-section, .insp-slider, the twin number). It shows whatever the user
 // touched LAST (`focus`): picking a tool shows that tool, selecting marks
 // shows the marks, clicking a page thumbnail shows the pages:
-//   - marks → their properties: colour, width, opacity, the text style, a
-//     text box's fill and border, Delete;
+//   - marks → their properties: colour, size, opacity (every kind but
+//     whiteout), a shape's fill, dash and corners, the text style, a text
+//     box's fill and border, Delete;
 //   - pages (the rail) → "N pages selected", turn, delete;
-//   - a tool → its style: colour, size, font, a new text box's fill and
-//     border; with Select, the "Document" section and its Fill forms switch;
+//   - a tool → its style: the Brush's presets with their size, opacity,
+//     colour, pressure and smoothing (src/image/ink/ink-panel.ts, the same
+//     controls as the image editor's), the eraser's size and Whole / Part,
+//     the shape with its look, the text font, size, opacity and a new text
+//     box's fill and border; with Select, the "Document" section and its
+//     Fill forms switch;
 //   - Fill forms mode → the "Document" section, whatever the tool.
 // While a text box is open for typing (ctx.textEdit) the panel shows THAT
 // box whatever was touched last: a new box's look is its draft (no history:
@@ -29,19 +34,37 @@
 
 import "../../editor/inspector/inspector.css";
 import "./marks/marks.css";
-import type { FontFamily, FontId, PdfAnnot, ProjectFile, ShapeKind } from "../../core/types";
+import type { ActionId, FontFamily, FontId, InkKind, PdfAnnot, ProjectFile, ShapeKind } from "../../core/types";
 import { isFontId, isLegacyFont } from "../../core/font-id";
 import { mountFontPicker, onFontsChanged } from "../../fonts";
 import { normalizeHexColor, settingsStore } from "../../core/session";
+import { ROUND_FRACTION, fillable } from "../../core/shape-look";
 import { inkPresets, mountColorButton, pushRecentColor } from "../../ui/color-button";
 import { toast } from "../../ui/toast";
 import { imgIcon } from "../../image/icons";
+import { BRUSH_PRESETS, clampBrushOpacity, isInkKind, pressureFor } from "../../image/ink/brush";
+import { mountBrushPanel, mountEraserPanel, mountMore, mountShapePanel, mountSizeControl, type InkControl } from "../../image/ink/ink-panel";
+import { clampInkSize, inkSizeOf, inkWidthFor } from "../../image/ink/sizes";
 import { clearRunFields, type PdfResolvedStyle, type PdfRunField, type PdfRunPatch } from "../../core/pdf-runs";
-import { deletePages, pageAnnots, removeAnnots, rotatePages, setTextBox, setTextFont, setTextRuns, updateAnnot, type PdfAnnotPatch, type TextBoxLook } from "../model";
+import {
+  deletePages,
+  pageAnnots,
+  removeAnnots,
+  rotatePages,
+  setMarkOpacity,
+  setShapeLook,
+  setTextBox,
+  setTextFont,
+  setTextRuns,
+  updateAnnot,
+  type PdfAnnotPatch,
+  type TextBoxLook,
+} from "../model";
+import { hasOpacity, markOpacity } from "../opacity";
 import type { PdfEditorCtx, PdfEditorPart, PdfTextEditing, PdfToolId, PdfToolState } from "../types";
 import { CLEAR_FORM_LABEL, FILL_FORMS_LABEL, FORMS_TIP, NO_FIELDS_NOTE, clearForm, setFillForms } from "./forms";
 import { sameEdit } from "./marks/env";
-import { FONT_MIN, SIZE_MAX, SIZE_MIN, clampFont, clampSize, frameOf, withFrameH } from "./marks/geom";
+import { FONT_MIN, clampFont, clampWidthPt, frameOf, withFrameH } from "./marks/geom";
 import { textBoxHeight, textFaces } from "./marks/render";
 import { selectedMarks } from "./marks/select";
 
@@ -86,7 +109,7 @@ const SHAPE_CHOICES: readonly [ShapeKind, string][] = [
 
 const TOOL_LABEL: Record<PdfToolId, string> = {
   select: "Select",
-  highlight: "Highlight",
+  highlight: "Highlight text",
   pen: "Pen",
   pencil: "Pencil",
   marker: "Marker",
@@ -116,17 +139,42 @@ const KIND_LABEL: Record<PdfAnnot["t"], string> = {
 
 const hasColor = (a: PdfAnnot): boolean => a.t !== "image";
 const hasWidth = (a: PdfAnnot): boolean => a.t === "ink" || a.t === "line" || a.t === "arrow" || a.t === "rect" || a.t === "ellipse";
-const hasOpacity = (a: PdfAnnot): boolean => a.t === "ink" || a.t === "highlight";
+const isShape = (a: PdfAnnot): boolean => a.t === "line" || a.t === "arrow" || a.t === "rect" || a.t === "ellipse";
 
-/** Width limits in the panel, points. */
-export const WIDTH_MIN = 0.5;
-export const WIDTH_MAX = 72;
+/** The Highlight text panel's note: what the tool does, and where freehand
+ *  marking lives instead (the Brush's Marker draws the same yellow by hand). */
+export const HIGHLIGHT_NOTE = "Select text on the page to highlight it, or hold Alt and drag to highlight an area. To draw freehand, use the Brush's Marker.";
+/** The Eraser panel's note while Part is chosen. */
+export const PART_ERASE_NOTE = "Part rubs out pen, pencil and marker lines. Other marks stay as they are.";
+
+/** The shortcut of each Brush preset (they pick it). */
+export const PRESET_ACTION: Readonly<Record<InkKind, ActionId>> = { pen: "imgPen", pencil: "imgPencil", marker: "imgMarker" };
+
+/** The Brush preset in hand: the tool while one is, else the one the Brush
+ *  button would pick. */
+export function presetOf(s: Pick<PdfToolState, "tool" | "brush">): InkKind {
+  return isInkKind(s.tool) ? s.tool : isInkKind(s.brush) ? s.brush : "pen";
+}
+const presetLabel = (k: InkKind): string => BRUSH_PRESETS.find((p) => p.id === k)?.label ?? "Pen";
+
+/** The stroke width a "Size" writes on mark `a`: a size is the widest line the
+ *  mark paints, so a pencil (up to 1.5 × its width) stores less. Points. */
+export function widthForSize(a: PdfAnnot, size: number): number {
+  return clampWidthPt(a.t === "ink" ? inkWidthFor(a.kind, size) : size);
+}
+/** The size a mark's stored width reads as in the panel, or undefined. */
+export function sizeOfMark(a: PdfAnnot): number | undefined {
+  if (a.t === "ink") return inkSizeOf(a.kind, a.w);
+  return isShape(a) && "w" in a ? a.w : undefined;
+}
 
 /** Which panel fields a mark kind takes: a field shared by name across kinds
- *  must not cross them (the Width control's `w` is a stroke width on ink and
- *  shapes, but a BOX width on text, whiteout, pictures and signatures). */
+ *  must not cross them (`w` is a stroke width on ink and shapes, but a BOX
+ *  width on text, whiteout, pictures and signatures). `strokeSize` is the
+ *  Size control's value, turned into each mark's own `w` (widthForSize). */
 const FIELD_KINDS: Record<string, (a: PdfAnnot) => boolean> = {
   w: hasWidth,
+  strokeSize: hasWidth,
   c: hasColor,
   o: hasOpacity,
   font: (a) => a.t === "text",
@@ -142,7 +190,11 @@ export function patchForKind(a: PdfAnnot, patch: Record<string, unknown>): Recor
   const out: Record<string, unknown> = {};
   for (const k of Object.keys(patch)) {
     const ok = FIELD_KINDS[k];
-    if (ok && ok(a)) out[k] = patch[k];
+    if (!ok || !ok(a)) continue;
+    const v = patch[k];
+    if (k === "strokeSize") {
+      if (typeof v === "number" && Number.isFinite(v)) out.w = widthForSize(a, v);
+    } else out[k] = v;
   }
   return out;
 }
@@ -230,26 +282,46 @@ export function patchFor(a: PdfAnnot, patch: Record<string, unknown>): PdfAnnotP
  *  fields its kind has (see FIELD_KINDS). A font pick (`fontPatch`: `font`
  *  with a `fontId` key) on a text mark goes through `setTextFont`, which can
  *  add, replace or take off `fontId`; the rest of the patch (and the box
- *  growing for the new font) follows on the mark as it then stands. */
+ *  growing for the new font) follows on the mark as it then stands.
+ *  Opacity (`o`) goes through `setMarkOpacity`, which can add or take off
+ *  the optional field (a shape or text box at 100 % carries no `o`). */
 export function patchSelected(p: ProjectFile, sel: readonly { key: string; id: string }[], patch: Record<string, unknown>): ProjectFile {
   let next = p;
-  const pick = typeof patch.font === "string" && "fontId" in patch;
+  const { o, ...rest } = patch;
+  const pick = typeof rest.font === "string" && "fontId" in rest;
   for (const m of selectedMarks(p, sel)) {
     let a = m.a;
     if (pick && a.t === "text") {
-      const fontId = typeof patch.fontId === "string" ? patch.fontId : undefined;
-      next = setTextFont(next, m.key, a.id, fontId === undefined ? { legacy: patch.font as FontFamily } : { legacy: patch.font as FontFamily, fontId });
+      const fontId = typeof rest.fontId === "string" ? rest.fontId : undefined;
+      next = setTextFont(next, m.key, a.id, fontId === undefined ? { legacy: rest.font as FontFamily } : { legacy: rest.font as FontFamily, fontId });
       a = pageAnnots(next, m.key).find((x) => x.id === m.a.id) ?? a;
     }
-    const own = patchFor(a, patch);
+    const own = patchFor(a, rest);
     if (Object.keys(own).length) next = updateAnnot(next, m.key, a.id, own);
     // whole-box rule (0.9.4 runs): a per-run property written to the box's
     // base comes off every run, in the same project (so the same step)
     if (a.t === "text" && a.runs) {
-      const fields = runFieldsOf(patchForKind(a, patch));
+      const fields = runFieldsOf(patchForKind(a, rest));
       const cur = pageAnnots(next, m.key).find((x) => x.id === a.id);
       if (fields.length && cur?.t === "text" && cur.runs) next = setTextRuns(next, m.key, a.id, clearRunFields(cur, cur.runs, fields));
     }
+    if (typeof o === "number") next = setMarkOpacity(next, m.key, m.a.id, o);
+  }
+  return next;
+}
+
+/** `p` with a shape look (fill / dash / rounded corners) set on every selected
+ *  shape that can take it: a fill only on rectangles and ellipses, rounded
+ *  corners only on rectangles; other marks are left alone. */
+export function shapeLookSelected(p: ProjectFile, sel: readonly { key: string; id: string }[], patch: { f?: string | null; d?: boolean; r?: number | null }): ProjectFile {
+  let next = p;
+  for (const m of selectedMarks(p, sel)) {
+    if (!isShape(m.a)) continue;
+    const own: { f?: string | null; d?: boolean; r?: number | null } = {};
+    if (patch.f !== undefined && fillable(m.a.t)) own.f = patch.f;
+    if (patch.d !== undefined) own.d = patch.d;
+    if (patch.r !== undefined && m.a.t === "rect") own.r = patch.r;
+    if (Object.keys(own).length) next = setShapeLook(next, m.key, m.a.id, own);
   }
   return next;
 }
@@ -281,9 +353,13 @@ const sameList = (a: readonly unknown[], b: readonly unknown[]): boolean => a.le
 const sameRefs = (a: readonly { key: string; id: string }[], b: readonly { key: string; id: string }[]): boolean =>
   a.length === b.length && a.every((r, i) => r.key === b[i]!.key && r.id === b[i]!.id);
 
-/** A label for the selected marks: "Ink", "3 marks". */
+/** A label for the selected marks: "Pen" (an ink mark reads as the Brush
+ *  preset that drew it), "Rectangle", "3 marks". */
 export function selectionLabel(marks: readonly PdfAnnot[]): string {
-  if (marks.length === 1) return KIND_LABEL[marks[0]!.t];
+  if (marks.length === 1) {
+    const a = marks[0]!;
+    return a.t === "ink" && isInkKind(a.kind) ? presetLabel(a.kind) : KIND_LABEL[a.t];
+  }
   return `${marks.length} marks`;
 }
 
@@ -298,6 +374,9 @@ interface Gesture {
   write(apply: (base: ProjectFile) => void): void;
   hold(): void;
   commit(): void;
+  /** end WITHOUT a step: when the project is still what this gesture last
+   *  wrote, `restore` gets its start snapshot (a picker's Escape) */
+  cancel(restore: (before: ProjectFile) => void): void;
 }
 
 export function createGestures(
@@ -333,6 +412,16 @@ export function createGestures(
         written = null;
         pending.delete(g);
         if (b && mine && !sameEdit(session.project, b)) session.commitFrom(b);
+        release?.();
+        release = null;
+      },
+      cancel(restore) {
+        const b = before;
+        const mine = written !== null && sameEdit(session.project, written);
+        before = null;
+        written = null;
+        pending.delete(g);
+        if (b && mine && !sameEdit(session.project, b)) restore(b);
         release?.();
         release = null;
       },
@@ -391,6 +480,12 @@ export const inspectorPart: PdfEditorPart = (ctx: PdfEditorCtx, hosts) => {
     run();
     syncs.push(run);
   }
+  /** a shared ink control (src/image/ink/ink-panel.ts) living with this build */
+  function inkControl<C extends InkControl>(c: C): C {
+    syncs.push(() => c.sync());
+    cleanup.push(() => c.dispose());
+    return c;
+  }
   function section(title: string): HTMLElement {
     const s = el("div", "insp-section");
     s.appendChild(el("div", "insp-section__title", title));
@@ -448,6 +543,8 @@ export const inspectorPart: PdfEditorPart = (ctx: PdfEditorCtx, hosts) => {
       if (v === null) delete next[k];
       else if (typeof v === "string") next[k] = v;
     }
+    // a box at 100 % carries no `o` (setMarkOpacity's rule)
+    if (typeof next.o === "number" && next.o >= 1) delete next.o;
     ctx.textEdit.set({ ...e, draft: next as unknown as Extract<PdfAnnot, { t: "text" }> });
   };
   /** while a box is open, the Text tool's defaults follow its look */
@@ -462,6 +559,7 @@ export const inspectorPart: PdfEditorPart = (ctx: PdfEditorCtx, hosts) => {
       if ("fontId" in patch && n.fontId !== (isFontId(patch.fontId) ? patch.fontId : undefined)) n = withFontPick(n, patch);
       if (typeof patch.size === "number" && n.sizes.text !== patch.size) n = { ...n, sizes: { ...n.sizes, text: patch.size } };
       if (typeof patch.c === "string" && n.colors.text !== patch.c) n = { ...n, colors: { ...n.colors, text: patch.c } };
+      if (typeof patch.o === "number" && n.opacity.text !== patch.o) n = { ...n, opacity: { ...n.opacity, text: patch.o } };
       if (look && "bg" in look) set("textBg", look.bg ?? null);
       if (look && "border" in look) set("textBorder", look.border ?? null);
       return n;
@@ -543,16 +641,24 @@ export const inspectorPart: PdfEditorPart = (ctx: PdfEditorCtx, hosts) => {
     preview(hex: string): void;
     /** the picker closed: land a pending preview */
     end(): void;
-    label: string;
+    /** the row's name; may be a getter (the Brush's follows its preset) */
+    readonly label: string;
     fallback: string;
     /** a "None" choice first in the row (a text box's fill / border) */
     none?: { read(): boolean; pick(): void };
+    /** the picker is about to show / is gone (every close path) */
+    open?(): void;
+    closed?(): void;
+    /** drop previews that were never committed, with no history step (a
+     *  picker opened on None and cancelled) */
+    revert?(): void;
+    /** an open picker closes when this value changes (the Brush preset) */
+    closeWhen?(): unknown;
   }
 
   function colorRow(t: ColorTarget): HTMLElement {
     const wrap = el("div", "pdfmk-swatches");
     wrap.setAttribute("role", "group");
-    wrap.setAttribute("aria-label", t.label);
     const swatches: { b: HTMLButtonElement; c: string }[] = [];
     const none = t.none;
     let noneBtn: HTMLButtonElement | null = null;
@@ -580,9 +686,18 @@ export const inspectorPart: PdfEditorPart = (ctx: PdfEditorCtx, hosts) => {
     }
     // The hex code, the eyedropper and every other colour sit behind one
     // button that shows the code itself (src/ui/color-button.ts).
-    // Opened on "None", the picker shows the fallback colour; closing it
-    // untouched (Escape, Done) is no pick, so the row stays at None.
-    let untouchedNone = false;
+    // Opened on "None", the picker shows the fallback colour. Escape closes
+    // it putting back the value it opened on — the fallback — while the
+    // colour last shown was another: that is a cancel, so the row goes back
+    // to None (previews never committed are dropped with no step; a colour a
+    // pick inside the picker already landed is taken off again). Closed
+    // untouched it is no pick either. Done on a colour shown last keeps it,
+    // the fallback included.
+    let openedNone = false;
+    let openHex = "";
+    let seen = "";
+    let previewed = false;
+    let landed = false;
     const custom = mountColorButton({
       // read at every paint and open: a caller's label may follow its state
       get label() {
@@ -593,29 +708,56 @@ export const inspectorPart: PdfEditorPart = (ctx: PdfEditorCtx, hosts) => {
       presets: () => inkPresets(settingsStore.get().inkColors),
       recent: true,
       onOpen: () => {
-        untouchedNone = none?.read() === true;
+        openedNone = none?.read() === true;
+        openHex = normalizeHexColor(t.fallback, "#000000");
+        seen = openHex;
+        previewed = false;
+        landed = false;
+        t.open?.();
       },
       onPreview: (hex) => {
-        untouchedNone = false;
+        previewed = true;
+        seen = normalizeHexColor(hex, openHex);
         t.preview(hex);
       },
       onCommit: (hex) => {
         // the picker takes its element away before its closing commit
         const closing = typeof document.querySelector === "function" && document.querySelector(".cp") === null;
-        if (untouchedNone && closing) {
+        const c = normalizeHexColor(hex, openHex);
+        if (none && openedNone && closing && c === openHex && (seen !== openHex || !(previewed || landed))) {
+          t.revert?.();
           t.end();
+          if (!none.read() && (landed || previewed)) none.pick();
           return;
         }
-        untouchedNone = false;
+        if (!closing) {
+          landed = true;
+          seen = c;
+        }
         t.preview(hex);
         t.end();
       },
-      onClose: () => t.end(),
+      onClose: () => {
+        openedNone = false;
+        t.end();
+        t.closed?.();
+      },
       registerOverlay: (close) => ctx.registerOverlay(close),
       op: "PDF editor",
     });
     cleanup.push(() => custom.dispose());
     wrap.appendChild(custom.el);
+    // The group and its button are named by a label that may follow state
+    // (one compare per sync). The button repaints its name here too: two
+    // presets of the same colour leave the value watch below silent.
+    watch(
+      () => t.label,
+      (l) => {
+        wrap.setAttribute("aria-label", l);
+        custom.refresh();
+      },
+    );
+    if (t.closeWhen) watch(t.closeWhen, () => custom.close());
     watch(
       () => (none?.read() ? "none" : normalizeHexColor(t.read(), t.fallback)),
       (cur) => {
@@ -768,6 +910,15 @@ export const inspectorPart: PdfEditorPart = (ctx: PdfEditorCtx, hosts) => {
       any = true;
       const g = gestures.gesture();
       let last: Record<string, unknown> | null = null;
+      // The box and part a picker was opened on. Should that box close while
+      // the picker is still up, its closing commit is dropped: the colour was
+      // meant for the part, never for the whole mark.
+      let heldPart: string | null = null;
+      const partKey = (): string | null => {
+        const e = ranged();
+        return e ? `${e.key}|${e.id}` : null;
+      };
+      const partLost = (): boolean => heldPart !== null && partKey() !== heldPart;
       style.appendChild(
         field(
           "Color",
@@ -777,6 +928,10 @@ export const inspectorPart: PdfEditorPart = (ctx: PdfEditorCtx, hosts) => {
             read: () => rangeStyle()?.c ?? first((a) => ("c" in a ? a.c : undefined), "#000000"),
             commit: (hex) => commitMarks({ c: normalizeHexColor(hex, "#000000") }),
             preview: (hex) => {
+              if (partLost()) {
+                last = null;
+                return;
+              }
               last = { c: normalizeHexColor(hex, "#000000") };
               liveWrite(g, last);
             },
@@ -784,18 +939,74 @@ export const inspectorPart: PdfEditorPart = (ctx: PdfEditorCtx, hosts) => {
               endWrite(g, last);
               last = null;
             },
+            open: () => {
+              heldPart = partKey();
+            },
+            closed: () => {
+              heldPart = null;
+            },
           }),
         ),
       );
     }
+    if (list.some(isShape)) {
+      // a fill (rectangles and ellipses), dashes and rounded corners are the
+      // shape's own look: setShapeLook adds and takes the optional fields off
+      const fills = list.some((a) => fillable(a.t));
+      if (fills) {
+        any = true;
+        const g = gestures.gesture();
+        const fillOf = (): string | undefined => {
+          const a = marks().find((m) => fillable(m.t)) as { f?: string } | undefined;
+          return a?.f;
+        };
+        const land = (f: string | null): void => {
+          const s = sel();
+          session.commit((p) => shapeLookSelected(p, s, { f }));
+        };
+        style.appendChild(
+          field(
+            "Fill",
+            colorRow({
+              label: "Fill color",
+              fallback: "#ffffff",
+              read: () => fillOf() ?? "#ffffff",
+              commit: (hex) => {
+                const c = normalizeHexColor(hex, "");
+                if (c) land(c);
+              },
+              preview: (hex) => {
+                const c = normalizeHexColor(hex, "");
+                if (c) g.write((base) => session.replace(shapeLookSelected(base, sel(), { f: c })));
+              },
+              end: () => g.commit(),
+              revert: () => g.cancel((b) => session.replace(b, { edit: false })),
+              none: { read: () => fillOf() === undefined, pick: () => land(null) },
+            }),
+          ),
+        );
+      }
+    }
     if (list.some(hasWidth)) {
       any = true;
-      style.appendChild(
-        field(
-          "Width",
-          markSlider("Width in points", WIDTH_MIN, WIDTH_MAX, 0.5, "pt", () => first((a) => (hasWidth(a) && "w" in a ? a.w : undefined), 1), (v) => ({ w: v })),
-        ),
-      );
+      const g = gestures.gesture();
+      let last: Record<string, unknown> | null = null;
+      const size = mountSizeControl({
+        unit: "pt",
+        read: () => first(sizeOfMark, 1),
+        write: (v) => {
+          last = { strokeSize: v };
+          liveWrite(g, last);
+        },
+        done: () => {
+          endWrite(g, last);
+          last = null;
+          sync();
+        },
+        hold: () => g.hold(),
+      });
+      inkControl(size);
+      style.appendChild(field("Size", size.el));
     }
     if (list.some(hasOpacity)) {
       any = true;
@@ -808,11 +1019,48 @@ export const inspectorPart: PdfEditorPart = (ctx: PdfEditorCtx, hosts) => {
             100,
             1,
             "%",
-            () => Math.round(first((a) => (hasOpacity(a) && "o" in a ? a.o : undefined), 1) * 100),
+            () => Math.round(first((a) => (hasOpacity(a) ? markOpacity(a) : undefined), 1) * 100),
             (v) => ({ o: Math.min(Math.max(v / 100, 0), 1) }),
           ),
         ),
       );
+    }
+    if (list.some(isShape)) {
+      any = true;
+      const more = mountMore();
+      cleanup.push(() => more.dispose());
+      const shapes = (): PdfAnnot[] => marks().filter(isShape);
+      const lookSwitch = (label: string, read: () => boolean, look: (on: boolean) => { d?: boolean; r?: number | null }): void => {
+        const input = el("input", "switch");
+        input.type = "checkbox";
+        input.setAttribute("aria-label", label);
+        on(input, "change", () => {
+          // Space would flip a still-focused switch again
+          input.blur();
+          const s = sel();
+          const patch = look(input.checked);
+          session.commit((p) => shapeLookSelected(p, s, patch));
+          sync();
+        });
+        watch(read, (v) => {
+          input.checked = v;
+        });
+        more.body.appendChild(field(label, input));
+      };
+      lookSwitch(
+        "Dashed line",
+        () => shapes().some((a) => (a as { d?: true }).d === true),
+        (v) => ({ d: v }),
+      );
+      // only a rectangle has corners to round
+      if (list.some((a) => a.t === "rect")) {
+        lookSwitch(
+          "Rounded corners",
+          () => shapes().some((a) => a.t === "rect" && typeof (a as { r?: number }).r === "number"),
+          (v) => ({ r: v ? ROUND_FRACTION : null }),
+        );
+      }
+      style.appendChild(more.el);
     }
     if (any) root.appendChild(style);
 
@@ -884,6 +1132,10 @@ export const inspectorPart: PdfEditorPart = (ctx: PdfEditorCtx, hosts) => {
               },
               end: () => {
                 endWrite(g, last ? {} : null, last);
+                last = undefined;
+              },
+              revert: () => {
+                g.cancel((b) => session.replace(b, { edit: false }));
                 last = undefined;
               },
               none: {
@@ -1005,9 +1257,210 @@ export const inspectorPart: PdfEditorPart = (ctx: PdfEditorCtx, hosts) => {
     );
   }
 
+  /** The Opacity of the next text box (tool state only). Shapes have theirs
+   *  in the Shapes panel; a Brush preset in the Brush panel. */
+  function toolOpacity(k: "text"): HTMLElement {
+    return field(
+      "Opacity",
+      slider({
+        label: "Opacity",
+        min: 0,
+        max: 100,
+        step: 1,
+        unit: "%",
+        read: () => Math.round(ctx.tools.get().opacity[k] * 100),
+        write: (v) => {
+          const o = Math.min(Math.max(v / 100, 0), 1);
+          ctx.tools.update((st) => (st.opacity[k] === o ? st : { ...st, opacity: { ...st.opacity, [k]: o } }));
+        },
+      }),
+    );
+  }
+
+  /** A tool colour row (tool state only). `key` is read when a colour lands,
+   *  so the Brush's row writes the preset in hand; a picker writes the preset
+   *  it was opened on (`pinned`), even should the preset change under it. */
+  function toolColorRow(label: () => string, key: () => keyof PdfToolState["colors"], closeWhen?: () => unknown): HTMLElement {
+    let pinned: keyof PdfToolState["colors"] | null = null;
+    const setColor = (hex: string): void => {
+      const c = normalizeHexColor(hex, "");
+      if (c === "") return;
+      const k = pinned ?? key();
+      ctx.tools.update((st) => (st.colors[k] === c ? st : { ...st, colors: { ...st.colors, [k]: c } }));
+    };
+    return colorRow({
+      get label() {
+        return label();
+      },
+      fallback: "#000000",
+      read: () => ctx.tools.get().colors[key()],
+      commit: setColor,
+      preview: setColor,
+      end: () => {},
+      open: () => {
+        pinned = key();
+      },
+      closed: () => {
+        pinned = null;
+      },
+      ...(closeWhen ? { closeWhen } : {}),
+    });
+  }
+
+  /** The Brush: its presets, Size, Opacity, Color, then More (Pressure and
+   *  Smoothing). One panel for the three presets: a preset switch syncs it. */
+  function buildBrush(s: HTMLElement): void {
+    const tools = ctx.tools;
+    const preset = (): InkKind => presetOf(tools.get());
+    const color = field(
+      "Color",
+      toolColorRow(
+        () => `${presetLabel(preset())} color`,
+        preset,
+        // an open picker would paint the old preset's colour: it closes
+        preset,
+      ),
+    );
+    const panel = inkControl(
+      mountBrushPanel({
+        unit: "pt",
+        grain: false,
+        pdf: true,
+        slot: color,
+        read: () => {
+          const st = tools.get();
+          return { preset: presetOf(st), colors: st.colors, sizes: st.sizes, opacity: st.opacity, pressure: st.pressure, smoothing: st.smoothing };
+        },
+        write: (p) => {
+          tools.update((st) => {
+            const k = presetOf(st);
+            if ("preset" in p) return st.tool === p.preset && st.brush === p.preset ? st : { ...st, tool: p.preset, brush: p.preset };
+            if ("size" in p) {
+              const v = clampInkSize(p.size);
+              return st.sizes[k] === v ? st : { ...st, sizes: { ...st.sizes, [k]: v } };
+            }
+            if ("opacity" in p) {
+              const v = clampBrushOpacity(p.opacity);
+              return st.opacity[k] === v ? st : { ...st, opacity: { ...st.opacity, [k]: v } };
+            }
+            if ("pressure" in p) {
+              const v = pressureFor(k, p.pressure);
+              return st.pressure[k] === v ? st : { ...st, pressure: { ...st.pressure, [k]: v } };
+            }
+            return st.smoothing === p.smoothing ? st : { ...st, smoothing: p.smoothing };
+          });
+        },
+        chord: (k) => settingsStore.get().shortcuts[PRESET_ACTION[k]] || undefined,
+      }),
+    );
+    s.appendChild(panel.el);
+  }
+
+  function buildEraser(s: HTMLElement): void {
+    const tools = ctx.tools;
+    const panel = inkControl(
+      mountEraserPanel({
+        unit: "pt",
+        withMode: true,
+        read: () => ({ size: tools.get().sizes.eraser, mode: tools.get().eraserMode }),
+        write: (p) =>
+          tools.update((st) => {
+            if ("mode" in p) return st.eraserMode === p.mode ? st : { ...st, eraserMode: p.mode };
+            const v = clampInkSize(p.size);
+            return st.sizes.eraser === v ? st : { ...st, sizes: { ...st.sizes, eraser: v } };
+          }),
+        note: () => (tools.get().eraserMode === "pixel" ? PART_ERASE_NOTE : null),
+      }),
+    );
+    s.appendChild(panel.el);
+  }
+
+  function buildShapes(s: HTMLElement): void {
+    const tools = ctx.tools;
+    // The shape choice lives here, beside its look, so the tool row keeps one
+    // width whatever tool is active.
+    const pick = el("select", "select select--sm");
+    pick.setAttribute("aria-label", "Shape");
+    for (const [v, label] of SHAPE_CHOICES) {
+      const o = el("option", undefined, label);
+      o.value = v;
+      pick.appendChild(o);
+    }
+    watch(
+      () => tools.get().shape,
+      (v) => {
+        pick.value = v;
+      },
+    );
+    on(pick, "change", () => {
+      const v = pick.value as ShapeKind;
+      if (SHAPE_CHOICES.some(([k]) => k === v)) tools.update((st) => (st.shape === v ? st : { ...st, shape: v }));
+    });
+    s.appendChild(field("Shape", pick));
+
+    // two rows in the panel's one slot; `contents` keeps the panel's own gap
+    // between them
+    const slot = el("div");
+    slot.style.display = "contents";
+    slot.appendChild(field("Color", toolColorRow(() => "Line color", () => "shape")));
+    const setFill = (v: string | null): void => tools.update((st) => (st.shapeFill === v ? st : { ...st, shapeFill: v }));
+    const fill = field(
+      "Fill",
+      colorRow({
+        label: "Fill color",
+        fallback: "#ffffff",
+        read: () => tools.get().shapeFill ?? "#ffffff",
+        commit: (hex) => {
+          const c = normalizeHexColor(hex, "");
+          if (c) setFill(c);
+        },
+        preview: (hex) => {
+          const c = normalizeHexColor(hex, "");
+          if (c) setFill(c);
+        },
+        end: () => {},
+        none: { read: () => tools.get().shapeFill === null, pick: () => setFill(null) },
+      }),
+    );
+    slot.appendChild(fill);
+    // only a rectangle or an ellipse has an inside to fill; the fill chosen is
+    // kept while a line or an arrow is picked. `.field` is a flex box, so the
+    // row is hidden through its display, not `hidden`.
+    watch(
+      () => fillable(tools.get().shape),
+      (v) => {
+        fill.style.display = v ? "" : "none";
+      },
+    );
+    const panel = inkControl(
+      mountShapePanel({
+        unit: "pt",
+        slot,
+        read: () => {
+          const st = tools.get();
+          return { kind: st.shape, size: st.sizes.shape, opacity: st.opacity.shape, dashed: st.shapeDashed, rounded: st.shapeRounded };
+        },
+        write: (p) =>
+          tools.update((st) => {
+            if ("size" in p) {
+              const v = clampInkSize(p.size);
+              return st.sizes.shape === v ? st : { ...st, sizes: { ...st.sizes, shape: v } };
+            }
+            if ("opacity" in p) {
+              const v = Math.min(Math.max(p.opacity, 0), 1);
+              return st.opacity.shape === v ? st : { ...st, opacity: { ...st.opacity, shape: v } };
+            }
+            if ("dashed" in p) return st.shapeDashed === p.dashed ? st : { ...st, shapeDashed: p.dashed };
+            return st.shapeRounded === p.rounded ? st : { ...st, shapeRounded: p.rounded };
+          }),
+      }),
+    );
+    s.appendChild(panel.el);
+  }
+
   function buildTool(tool: PdfToolId): void {
     const header = el("div", "insp-header");
-    header.appendChild(el("div", "insp-header__name", TOOL_LABEL[tool]));
+    header.appendChild(el("div", "insp-header__name", isInkKind(tool) ? "Brush" : TOOL_LABEL[tool]));
     root.appendChild(header);
     const ck = toolColorKey(tool);
     const sk = toolSizeKey(tool);
@@ -1018,107 +1471,57 @@ export const inspectorPart: PdfEditorPart = (ctx: PdfEditorCtx, hosts) => {
           ? "Click a mark to change it. Drag to move it, or drag on the page to select several."
           : tool === "whiteout"
             ? "Drag a box to cover part of the page. Put a text box on top to replace what was there."
-            : tool === "eraser"
-              ? "Drag over marks to remove them."
-              : "Use the tool row below the pages.";
+            : "Use the tool row below the pages.";
       s.appendChild(el("div", "insp-note", tip));
       root.appendChild(s);
       if (tool === "select") buildDocument();
       return;
     }
     const s = section("Style");
-    if (tool === "shape") {
-      // The shape choice lives here, beside its colour and size, so the tool
-      // row keeps one width whatever tool is active.
-      const sel = el("select", "select select--sm");
-      sel.setAttribute("aria-label", "Shape");
-      for (const [v, label] of SHAPE_CHOICES) {
-        const o = el("option", undefined, label);
-        o.value = v;
-        sel.appendChild(o);
+    if (isInkKind(tool)) buildBrush(s);
+    else if (tool === "eraser") buildEraser(s);
+    else if (tool === "shape") buildShapes(s);
+    else {
+      if (ck) {
+        // a highlight's colour is the highlight's, whatever the tool is called
+        const label = tool === "highlight" ? "Highlight color" : `${TOOL_LABEL[tool]} color`;
+        s.appendChild(field("Color", toolColorRow(() => label, () => ck)));
       }
-      watch(
-        () => ctx.tools.get().shape,
-        (v) => {
-          sel.value = v;
-        },
-      );
-      on(sel, "change", () => {
-        const v = sel.value as ShapeKind;
-        if (SHAPE_CHOICES.some(([k]) => k === v)) ctx.tools.update((st) => (st.shape === v ? st : { ...st, shape: v }));
-      });
-      s.appendChild(field("Shape", sel));
-    }
-    if (ck) {
-      const setColor = (hex: string): void => {
-        const c = normalizeHexColor(hex, "");
-        if (c === "") return;
-        ctx.tools.update((st) => (st.colors[ck] === c ? st : { ...st, colors: { ...st.colors, [ck]: c } }));
-      };
-      s.appendChild(
-        field(
-          "Color",
-          colorRow({
-            label: `${TOOL_LABEL[tool]} color`,
-            fallback: "#000000",
-            read: () => ctx.tools.get().colors[ck],
-            commit: setColor,
-            preview: setColor,
-            end: () => {},
-          }),
-        ),
-      );
-    }
-    if (sk === "text") {
-      s.appendChild(
-        field(
-          "Font",
-          fontPicker(
-            () => ctx.tools.get(),
-            (patch) =>
-              ctx.tools.update((st) =>
-                st.font === patch.font && st.fontId === (patch.fontId ?? undefined) ? st : withFontPick({ ...st, font: patch.font }, patch),
-              ),
+      if (tool === "highlight") s.appendChild(el("div", "insp-note", HIGHLIGHT_NOTE));
+      if (sk === "text") {
+        s.appendChild(
+          field(
+            "Font",
+            fontPicker(
+              () => ctx.tools.get(),
+              (patch) =>
+                ctx.tools.update((st) =>
+                  st.font === patch.font && st.fontId === (patch.fontId ?? undefined) ? st : withFontPick({ ...st, font: patch.font }, patch),
+                ),
+            ),
           ),
-        ),
-      );
-      s.appendChild(
-        field(
-          "Size",
-          slider({
-            label: "Font size in points",
-            min: FONT_MIN,
-            max: 96,
-            step: 0.5,
-            unit: "pt",
-            read: () => ctx.tools.get().sizes.text,
-            write: (v) => {
-              const f = clampFont(v);
-              ctx.tools.update((st) => (st.sizes.text === f ? st : { ...st, sizes: { ...st.sizes, text: f } }));
-            },
-          }),
-        ),
-      );
-      s.appendChild(toolLookRow("textBg", "Fill", "Text box fill", "#ffffff"));
-      s.appendChild(toolLookRow("textBorder", "Border", "Text box border", "#000000"));
-    } else if (sk) {
-      s.appendChild(
-        field(
-          "Size",
-          slider({
-            label: "Size in pixels",
-            min: SIZE_MIN,
-            max: SIZE_MAX,
-            step: 1,
-            unit: "px",
-            read: () => ctx.tools.get().sizes[sk],
-            write: (v) => {
-              const n = clampSize(v);
-              ctx.tools.update((st) => (st.sizes[sk] === n ? st : { ...st, sizes: { ...st.sizes, [sk]: n } }));
-            },
-          }),
-        ),
-      );
+        );
+        s.appendChild(
+          field(
+            "Size",
+            slider({
+              label: "Font size in points",
+              min: FONT_MIN,
+              max: 96,
+              step: 0.5,
+              unit: "pt",
+              read: () => ctx.tools.get().sizes.text,
+              write: (v) => {
+                const f = clampFont(v);
+                ctx.tools.update((st) => (st.sizes.text === f ? st : { ...st, sizes: { ...st.sizes, text: f } }));
+              },
+            }),
+          ),
+        );
+        s.appendChild(toolLookRow("textBg", "Fill", "Text box fill", "#ffffff"));
+        s.appendChild(toolLookRow("textBorder", "Border", "Text box border", "#000000"));
+        s.appendChild(toolOpacity("text"));
+      }
     }
     root.appendChild(s);
   }
@@ -1143,14 +1546,15 @@ export const inspectorPart: PdfEditorPart = (ctx: PdfEditorCtx, hosts) => {
     // the last thing touched wins; when it is gone, whatever is still there
     if (focus === "marks" && list.length) return markKey();
     if (focus === "pages" && pages) return "pages";
-    if (focus === "tool") {
+    // the three Brush presets share one panel: a preset switch only syncs it
+    const toolKey = (): string => {
       const tool = ctx.tools.get().tool;
-      return `tool:${tool}${tool === "select" ? `:${docKey}` : ""}`;
-    }
+      return isInkKind(tool) ? "tool:brush" : `tool:${tool}${tool === "select" ? `:${docKey}` : ""}`;
+    };
+    if (focus === "tool") return toolKey();
     if (list.length) return markKey();
     if (pages) return "pages";
-    const tool = ctx.tools.get().tool;
-    return `tool:${tool}${tool === "select" ? `:${docKey}` : ""}`;
+    return toolKey();
   }
 
   function teardown(): void {

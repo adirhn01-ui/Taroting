@@ -30,6 +30,11 @@ vi.mock("../../../core/session", async (orig) => {
     }),
   };
 });
+// the Brush panel's preset samples paint on a real canvas; the fake one has no 2D context
+vi.mock("../../../image/ink/brush-sample", async (orig) => ({
+  ...(await orig<typeof import("../../../image/ink/brush-sample")>()),
+  paintBrushSample: () => {},
+}));
 
 const { settingsStore } = await import("../../../core/session");
 const { toolsPart } = await import("../tools");
@@ -140,13 +145,16 @@ describe("marks placed on a turned page read upright (r)", () => {
 });
 
 describe("the inspector", () => {
-  it("Width changes stroke widths only: a selected text box keeps its box width", async () => {
+  it("Size changes stroke widths only: a selected text box keeps its box width", async () => {
     await mount(project({ P1: [ink, text()] }), true);
     await select("i", "t");
-    const range = byLabel("input", "Width in points");
-    range.value = "10";
-    fire(range, "input");
-    fire(range, "change");
+    // the Size's number box (its range is log-mapped and comes first)
+    const box = inspector()
+      .querySelectorAll("input")
+      .find((e) => e.getAttribute("aria-label") === "Size in points" && e.type === "number")!;
+    box.value = "10";
+    fire(box, "input");
+    fire(box, "change");
     expect((marks()[0] as Extract<PdfAnnot, { t: "ink" }>).w).toBe(10);
     expect((marks()[1] as Text).w).toBe(200);
   });

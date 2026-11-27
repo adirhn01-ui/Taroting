@@ -207,6 +207,118 @@ describe("cut-outs and their fills (0.9.6)", () => {
   });
 });
 
+/** Every attribute a fake node holds, in the order written (a snapshot). */
+const attrsOf = (n: FakeElement): [string, string][] => [...(n as unknown as { attrs: Map<string, string> }).attrs];
+
+describe("shape looks (0.9.6)", () => {
+  const rect: Extract<PdfAnnot, { a: [number, number] }> = { id: "r", t: "rect", c: "#000000", w: 2, a: [10, 20], b: [110, 60] };
+
+  it("a plain rect, line and ellipse write exactly the 0.9.5 attributes", () => {
+    expect(attrsOf(node(rect))).toEqual([
+      ["d", "M10 20L110 20L110 60L10 60Z"],
+      ["fill", "none"],
+      ["stroke", "#000000"],
+      ["stroke-width", "2"],
+      ["stroke-linecap", "round"],
+      ["stroke-linejoin", "round"],
+      ["data-id", "r"],
+    ]);
+    expect(attrsOf(node({ id: "l", t: "line", c: "#112233", w: 3, a: [0, 0], b: [50, 10] }))).toEqual([
+      ["d", "M0 0L50 10"],
+      ["fill", "none"],
+      ["stroke", "#112233"],
+      ["stroke-width", "3"],
+      ["stroke-linecap", "round"],
+      ["stroke-linejoin", "round"],
+      ["data-id", "l"],
+    ]);
+    expect(attrsOf(node({ id: "e", t: "ellipse", c: "#000000", w: 2, a: [0, 0], b: [100, 50] }))).toEqual([
+      ["cx", "50"],
+      ["cy", "25"],
+      ["rx", "50"],
+      ["ry", "25"],
+      ["fill", "none"],
+      ["stroke", "#000000"],
+      ["stroke-width", "2"],
+      ["data-id", "e"],
+    ]);
+  });
+
+  it("a filled rect and ellipse are filled with their (normalised) colour", () => {
+    expect(node({ ...rect, f: "#00FF00" }).getAttribute("fill")).toBe("#00ff00");
+    expect(node({ id: "e", t: "ellipse", c: "#000000", w: 2, a: [0, 0], b: [100, 50], f: "#ff0000" }).getAttribute("fill")).toBe("#ff0000");
+    // a stray fill on a line is never painted (the loader drops it too)
+    expect(node({ id: "l", t: "line", c: "#000000", w: 2, a: [0, 0], b: [50, 0], f: "#ff0000" }).getAttribute("fill")).toBe("none");
+    // an untrusted fill never reaches the attribute
+    expect(node({ ...rect, f: 'red" x="' } as PdfAnnot).getAttribute("fill")).toBe("none");
+  });
+
+  it("a dashed shape gets a 2w / 3w dash; an ellipse also round dash ends", () => {
+    expect(node({ ...rect, d: true }).getAttribute("stroke-dasharray")).toBe("4 6");
+    const e = node({ id: "e", t: "ellipse", c: "#000000", w: 2, a: [0, 0], b: [100, 50], d: true });
+    expect([e.getAttribute("stroke-dasharray"), e.getAttribute("stroke-linecap")]).toEqual(["4 6", "round"]);
+    expect(node(rect).getAttribute("stroke-dasharray")).toBeNull();
+  });
+
+  it("a rounded rect is the normalized box from its top edge's middle, four quarter arcs", () => {
+    // drawn from the bottom-right corner up: the path still starts at the top edge
+    const d = node({ ...rect, a: [110, 60], b: [10, 20], r: 0.15 }).getAttribute("d")!;
+    expect(d.startsWith("M60 20L104 20A6 6 0 0 1 110 26")).toBe(true);
+    expect((d.match(/A/g) ?? []).length).toBe(4);
+    expect(d.endsWith("A6 6 0 0 1 16 20Z")).toBe(true);
+    // a radius on an ellipse is ignored, as on load
+    expect(node({ id: "e", t: "ellipse", c: "#000000", w: 2, a: [0, 0], b: [100, 50], r: 0.2 } as PdfAnnot).tagName).toBe("ELLIPSE");
+  });
+
+  it("a dashed arrow is a group: the dashed shaft, then the head without a dash", () => {
+    const g = node({ id: "a", t: "arrow", c: "#000000", w: 2, a: [0, 0], b: [100, 0], d: true });
+    expect(g.tagName).toBe("G");
+    expect(g.getAttribute("data-id")).toBe("a");
+    expect(g.children.map((c) => c.tagName)).toEqual(["PATH", "PATH"]);
+    const [shaft, head] = g.children;
+    expect(shaft!.getAttribute("d")).toBe("M0 0L100 0");
+    expect(shaft!.getAttribute("stroke-dasharray")).toBe("4 6");
+    expect(head!.getAttribute("stroke-dasharray")).toBeNull();
+    expect((head!.getAttribute("d")!.match(/M/g) ?? []).length).toBe(1);
+    // the undashed arrow stays one path (shaft and wings together)
+    const one = node({ id: "a", t: "arrow", c: "#000000", w: 2, a: [0, 0], b: [100, 0] });
+    expect(one.tagName).toBe("PATH");
+    expect(one.getAttribute("d")).toBe(`${shaft!.getAttribute("d")}${head!.getAttribute("d")}`);
+  });
+});
+
+describe("opacity on every mark (0.9.6)", () => {
+  const m = { id: "m1", path: "C:\\p.png" } as MediaRef;
+  const kinds: PdfAnnot[] = [
+    { id: "r", t: "rect", c: "#000000", w: 2, a: [0, 0], b: [10, 10] },
+    { id: "e", t: "ellipse", c: "#000000", w: 2, a: [0, 0], b: [10, 10] },
+    { id: "l", t: "line", c: "#000000", w: 2, a: [0, 0], b: [10, 10] },
+    { id: "a", t: "arrow", c: "#000000", w: 2, a: [0, 0], b: [100, 0] },
+    { id: "s", t: "signature", x: 0, y: 0, w: 20, h: 10, c: "#000000", strokes: [encodePoints(new Float32Array([0, 0, 1, 1, 1, 1]))] },
+    { id: "p", t: "image", x: 0, y: 0, w: 20, h: 10, media: "m1" },
+    { id: "t", t: "text", x: 0, y: 0, w: 60, h: 20, text: "hi", font: "Arial", size: 10, c: "#000000", bold: false, italic: false, align: "left" },
+  ];
+
+  it("a text box, shape, picture or signature at o 0.5 is faded as a whole on its node", () => {
+    for (const a of kinds) {
+      const n = node({ ...a, o: 0.5 } as PdfAnnot, [m]);
+      expect(n.getAttribute("opacity"), a.t).toBe("0.5");
+    }
+    // the text box: on its foreignObject, the box itself keeps no opacity
+    const fo = node({ ...kinds[6]!, o: 0.5 } as PdfAnnot);
+    expect(fo.tagName).toBe("FOREIGNOBJECT");
+    // a dashed arrow's group carries it, not each path
+    const g = node({ ...kinds[3]!, o: 0.5, d: true } as PdfAnnot);
+    expect([g.getAttribute("opacity"), g.children[0]!.getAttribute("opacity")]).toEqual(["0.5", null]);
+  });
+
+  it("without o (or a page picture, or whiteout) nothing is written", () => {
+    for (const a of kinds) expect(node(a, [m]).getAttribute("opacity"), a.t).toBeNull();
+    expect(node({ id: "p", t: "image", x: 0, y: 0, w: 20, h: 10, media: "m1", bg: true, o: 0.5 } as PdfAnnot, [m]).getAttribute("opacity")).toBeNull();
+    expect(node({ id: "w", t: "whiteout", x: 0, y: 0, w: 5, h: 5, c: "#ffffff", o: 0.5 } as PdfAnnot).getAttribute("opacity")).toBeNull();
+  });
+});
+
 describe("text box look", () => {
   const base: Extract<PdfAnnot, { t: "text" }> = { id: "t", t: "text", x: 10, y: 20, w: 100, h: 30, text: "hi", font: "Arial", size: 10, c: "#000000", bold: false, italic: false, align: "left" };
 

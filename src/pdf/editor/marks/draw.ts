@@ -1,5 +1,7 @@
 // The drawing gestures: pen / pencil / marker ink, shapes, box drags
-// (whiteout, a free highlight rectangle) and the stroke eraser. Each gesture
+// (whiteout, a free highlight rectangle) and the Whole eraser (the Part
+// eraser, which cuts ink lines, is erase-part.ts). Sizes are points, the same
+// at every zoom (src/image/ink/sizes.ts). Each gesture
 // lives on the page the pointer went down on, works in that page's space, and
 // lands as ONE history step:
 //   - ink, shapes, boxes: session.commit(addAnnot) on release;
@@ -12,27 +14,18 @@ import type { PdfAnnot, ShapeKind } from "../../../core/types";
 import { normalizeHexColor } from "../../../core/session";
 import { PDF_STROKE_MAX_POINTS } from "../../../core/pdf-sanitize";
 import { encodePoints } from "../../../image/strokes";
-import {
-  EMA_OTHER,
-  EMA_PEN,
-  MIN_SPACING_CSS,
-  SIMPLIFY_CSS,
-  StrokeSampler,
-  collectPoints,
-  pressureOf,
-  simplifyStroke,
-} from "../../../image/ink/input";
+import { MIN_SPACING_CSS, SIMPLIFY_CSS, StrokeSampler, collectPoints, pressureOf, simplifyStroke } from "../../../image/ink/input";
 import { constrainShape, shapeLongEnough, type Pt } from "../../../image/ink/shapes";
+import { clampInkSize, inkWidthFor } from "../../../image/ink/sizes";
+import { RawPressureMean, pressureFor, smoothingAlpha, strokeOpacity, widthPressure } from "../../../image/ink/brush";
+import { newShapeLook } from "../../../core/shape-look";
 import { toast } from "../../../ui/toast";
 import { addAnnot, canAddAnnots, isPagePicture, newId, pageAnnots, removeAnnots, type AnnotRef } from "../../model";
 import type { Env, Gesture } from "./env";
 import { sameEdit } from "./env";
 import {
-  MARKER_OPACITY,
   boxFrom,
   clampWidthPt,
-  cssToPt,
-  pencilOpacity,
   rulerEdge,
   snapStraight,
   snapToRuler,
@@ -91,6 +84,11 @@ export function rulerOn(env: Env, key: string): RulerPose | null {
 /* Ink                                                                 */
 /* ------------------------------------------------------------------ */
 
+/** The Brush (0.9.6): the size is points at every zoom and the widest line
+ *  the mark paints (a pencil stores size / 1.5); the preset's pressure mode
+ *  decides what the points carry and how the opacity fades; the smoothing is
+ *  the EMA weight. With the default settings a stroke is the 0.9.5 stroke
+ *  (same `o`, same points): only `w` follows the size rule. */
 export function startInk(env: Env, e: PointerEvent, key: string, kind: "pen" | "pencil" | "marker"): Gesture | null {
   const { ctx } = env;
   const at = env.pt(key, e);
@@ -98,8 +96,14 @@ export function startInk(env: Env, e: PointerEvent, key: string, kind: "pen" | "
   const s = ctx.tools.get();
   const zoom = env.zoom();
   const color = normalizeHexColor(s.colors[kind], "#000000");
-  const w = clampWidthPt(cssToPt(s.sizes[kind], zoom));
-  const sampler = new StrokeSampler(e.pointerType === "pen" ? EMA_PEN : EMA_OTHER, MIN_SPACING_CSS / zoom);
+  const size = clampInkSize(s.sizes[kind]);
+  const w = clampWidthPt(inkWidthFor(kind, size));
+  const mode = pressureFor(kind, s.pressure[kind]);
+  const base = s.opacity[kind];
+  const sampler = new StrokeSampler(smoothingAlpha(s.smoothing, e.pointerType), MIN_SPACING_CSS / zoom);
+  // the raw pressures, for an "opacity" preset whose points carry 1
+  const raw = new RawPressureMean();
+  const opacity = (): number => strokeOpacity(base, mode, mode === "both" ? sampler.meanPressure() : raw.mean);
   const ruler = rulerOn(env, key);
   const edge = ruler ? rulerEdge(ruler, at.x, at.y, RULER_CATCH_CSS / zoom) : 0;
   let path: SVGElement | null = null;
@@ -112,13 +116,17 @@ export function startInk(env: Env, e: PointerEvent, key: string, kind: "pen" | "
   // (its points were kept all along).
   const start: [number, number] = [at.x, at.y];
   const p0 = pressureOf(e);
+  // what the two ends of a straight segment carry, and its opacity
+  const q0 = widthPressure(kind, mode, p0);
+  const straightO = strokeOpacity(base, mode, p0);
   let straight = e.shiftKey;
   let end: [number, number] = [at.x, at.y];
-  const straightPts = (): Float32Array => Float32Array.from([start[0], start[1], p0, end[0], end[1], p0]);
+  const straightPts = (): Float32Array => Float32Array.from([start[0], start[1], q0, end[0], end[1], q0]);
 
   const add = (x: number, y: number, p: number): void => {
-    if (ruler && edge !== 0) [x, y] = snapToRuler(ruler, edge, w / 2, x, y);
-    sampler.push(x, y, p);
+    if (ruler && edge !== 0) [x, y] = snapToRuler(ruler, edge, size / 2, x, y);
+    raw.add(p);
+    sampler.push(x, y, widthPressure(kind, mode, p));
   };
   const paint = (): void => {
     queued = false;
@@ -132,7 +140,6 @@ export function startInk(env: Env, e: PointerEvent, key: string, kind: "pen" | "
         node.setAttribute("stroke-width", String(w));
         node.setAttribute("stroke-linecap", "round");
         node.setAttribute("stroke-linejoin", "round");
-        node.setAttribute("opacity", String(MARKER_OPACITY));
         node.setAttribute("class", "pdfmk-mark--multiply");
       } else {
         node.setAttribute("fill", color);
@@ -140,7 +147,8 @@ export function startInk(env: Env, e: PointerEvent, key: string, kind: "pen" | "
       path = liveNode(env, key, node, path);
     }
     path?.setAttribute("d", d);
-    if (kind === "pencil") path?.setAttribute("opacity", String(pencilOpacity(straight ? p0 : sampler.meanPressure())));
+    // the opacity the mark will land with, for every preset
+    path?.setAttribute("opacity", String(straight ? straightO : opacity()));
   };
   const queue = (): void => {
     if (queued) return;
@@ -172,14 +180,13 @@ export function startInk(env: Env, e: PointerEvent, key: string, kind: "pen" | "
         if (q) end = snapStraight(start, [q.x, q.y]);
         path?.remove();
         path = null;
-        const o = kind === "marker" ? MARKER_OPACITY : kind === "pencil" ? pencilOpacity(p0) : 1;
-        const annot: PdfAnnot = { id: newId(), t: "ink", kind, c: color, w, o, p: encodePoints(straightPts()) };
+        const annot: PdfAnnot = { id: newId(), t: "ink", kind, c: color, w, o: straightO, p: encodePoints(straightPts()) };
         ctx.session.commit((p) => addAnnot(p, key, annot));
         return;
       }
       if (q) {
         let [x, y] = [q.x, q.y];
-        if (ruler && edge !== 0) [x, y] = snapToRuler(ruler, edge, w / 2, x, y);
+        if (ruler && edge !== 0) [x, y] = snapToRuler(ruler, edge, size / 2, x, y);
         // a lifting pen reports pressure 0: keep the mark's own
         sampler.finish(x, y, Number.NaN);
       }
@@ -187,7 +194,7 @@ export function startInk(env: Env, e: PointerEvent, key: string, kind: "pen" | "
       path = null;
       if (sampler.count < 1) return;
       const pts = capPoints(simplifyStroke(sampler.points, sampler.count, SIMPLIFY_CSS / zoom));
-      const o = kind === "marker" ? MARKER_OPACITY : kind === "pencil" ? pencilOpacity(sampler.meanPressure()) : 1;
+      const o = opacity();
       const annot: PdfAnnot = { id: newId(), t: "ink", kind, c: color, w, o, p: encodePoints(pts) };
       ctx.session.commit((p) => addAnnot(p, key, annot));
     },
@@ -211,13 +218,16 @@ export function startShape(env: Env, e: PointerEvent, key: string): Gesture | nu
   const kind: ShapeKind = s.shape;
   const zoom = env.zoom();
   const color = normalizeHexColor(s.colors.shape, "#000000");
-  const w = clampWidthPt(cssToPt(s.sizes.shape, zoom));
+  // (0.9.6) the size is points at every zoom; the look (opacity, fill, dash,
+  // rounded corners) as the Shapes panel set it, defaults left out
+  const w = clampWidthPt(clampInkSize(s.sizes.shape));
+  const look = newShapeLook(kind, { opacity: s.opacity.shape, fill: s.shapeFill, dashed: s.shapeDashed, rounded: s.shapeRounded });
   const a: Pt = [at.x, at.y];
   let b: Pt = [at.x, at.y];
   let node: SVGElement | null = null;
   let queued = false;
   let ended = false; // see startInk
-  const annot = (): PdfAnnot => ({ id: "live", t: kind, c: color, w, a, b: [b[0], b[1]] });
+  const annot = (): PdfAnnot => ({ id: "live", t: kind, c: color, w, a, b: [b[0], b[1]], ...look });
   const paint = (): void => {
     queued = false;
     if (ended) return;
@@ -240,7 +250,7 @@ export function startShape(env: Env, e: PointerEvent, key: string): Gesture | nu
       node?.remove();
       node = null;
       if (!shapeLongEnough(kind, a, b, 1 / zoom)) return;
-      const mark: PdfAnnot = { id: newId(), t: kind, c: color, w, a: [a[0], a[1]], b: [b[0], b[1]] };
+      const mark: PdfAnnot = { id: newId(), t: kind, c: color, w, a: [a[0], a[1]], b: [b[0], b[1]], ...look };
       ctx.session.commit((p) => addAnnot(p, key, mark));
     },
     cancel() {
@@ -360,7 +370,8 @@ export function startEraser(env: Env, e: PointerEvent, key: string): Gesture | n
   const session = ctx.session;
   const before = session.project;
   let expected = before;
-  const r = cssToPt(ctx.tools.get().sizes.eraser, env.zoom()) / 2;
+  // the size is points at every zoom (0.9.6)
+  const r = clampInkSize(ctx.tools.get().sizes.eraser) / 2;
   const hits = new Set<string>();
   let last = at;
   let stale = false;

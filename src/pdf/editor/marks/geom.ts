@@ -1,5 +1,5 @@
 // The PDF editor's mark geometry — the PURE half of the marks: page-space
-// SVG framing for each display rotation, tool-size conversions, hit testing
+// SVG framing for each display rotation, stored widths and sizes, hit testing
 // (click, eraser sweep, marquee), the resize handles, the image fit, signature
 // normalisation, the ruler's edge snap and the text box's line layout. No DOM,
 // nothing at module load, so every rule is pinned by a node test.
@@ -14,6 +14,7 @@ import { segSegDistance } from "../../../image/ink/eraser";
 import { arrowWings } from "../../../image/ink/shapes";
 import { LINE_HEIGHT, wrapParagraph, wrapRanges, type MeasureRange } from "../../export/layout";
 import { simplifyStroke } from "../../../image/ink/input";
+import { insideFilled } from "../../../core/shape-look";
 
 /* ------------------------------------------------------------------ */
 /* Framing: page space inside the page's on-screen box                 */
@@ -164,12 +165,8 @@ export function rotField(rot: PdfRotation): { r?: PdfRotation } {
 /* Sizes                                                               */
 /* ------------------------------------------------------------------ */
 
-/** Tool sizes (ink, eraser, shapes) are CSS px at the current zoom; marks
- *  store points. */
-export function cssToPt(css: number, zoom: number): number {
-  const z = zoom > 0 && Number.isFinite(zoom) ? zoom : 1;
-  return css / z;
-}
+// Tool sizes (ink, eraser, shapes) are points, the same number at every zoom
+// (0.9.6, src/image/ink/sizes.ts); marks store points too.
 
 /** Stored widths the loader accepts: (0, 1000] points. */
 export const WIDTH_MAX_PT = 1000;
@@ -178,19 +175,6 @@ export function clampWidthPt(w: number): number {
   return Math.min(Math.max(w, 0.05), WIDTH_MAX_PT);
 }
 
-/** The tool size bounds (CSS px) — the image editor's SIZE_MIN/SIZE_MAX
- *  (src/image/tool-state.ts, not importable from the PDF chunk). */
-export const SIZE_MIN = 1;
-export const SIZE_MAX = 200;
-export function clampSize(v: number): number {
-  return Number.isFinite(v) ? Math.min(Math.max(Math.round(v), SIZE_MIN), SIZE_MAX) : SIZE_MIN;
-}
-/** `[` / `]`: one px at a time while small, then ±20 %. */
-export function stepSize(v: number, up: boolean): number {
-  const s = clampSize(v);
-  if (up) return clampSize(s < 10 ? s + 1 : Math.max(s + 1, Math.round(s * 1.2)));
-  return clampSize(s <= 10 ? s - 1 : Math.min(s - 1, Math.round(s / 1.2)));
-}
 export const FONT_MIN = 4;
 export const FONT_MAX = 288;
 export function clampFont(v: number): number {
@@ -211,6 +195,13 @@ export function inkPoints(a: Extract<PdfAnnot, { t: "ink" }>): Float32Array {
     decoded.set(a, pts);
   }
   return pts;
+}
+
+/** Seed `inkPoints`' cache for a mark made from `pts` (its `p` is exactly
+ *  `encodePoints(pts)`): a mark built while erasing is drawn and hit without
+ *  decoding again what was just encoded. */
+export function primeInkPoints(a: Extract<PdfAnnot, { t: "ink" }>, pts: Float32Array): void {
+  decoded.set(a, pts);
 }
 
 function distSqPointSeg(px: number, py: number, ax: number, ay: number, bx: number, by: number): number {
@@ -276,9 +267,10 @@ const PENCIL_REACH = 1.5;
 /**
  * Does a disk of radius `r` swept from A to B touch the mark? The eraser's
  * test (one move = one segment) and, with A = B, the click test. Ink and
- * shapes are hit along their lines (within half their width); every box mark
- * and a highlight anywhere inside. A cut fill is part of the page: never hit
- * (so the eraser never takes one; it goes with its cut-out).
+ * shapes are hit along their lines (within half their width), a FILLED rect
+ * or ellipse (0.9.6) also anywhere inside; every box mark and a highlight
+ * anywhere inside. A cut fill is part of the page: never hit (so the eraser
+ * never takes one; it goes with its cut-out).
  */
 export function sweepHit(a: PdfAnnot, ax: number, ay: number, bx: number, by: number, r: number): boolean {
   if (a.t === "cutfill") return false;
@@ -305,6 +297,8 @@ export function sweepHit(a: PdfAnnot, ax: number, ay: number, bx: number, by: nu
     case "arrow":
     case "rect":
     case "ellipse": {
+      // a filled shape is solid: a click (or a sweep end) inside it is on it
+      if (a.f !== undefined && (insideFilled(a, ax, ay) || insideFilled(a, bx, by))) return true;
       const reach = r + a.w / 2;
       for (const line of shapeLines(a)) {
         for (let i = 2; i + 1 < line.length; i += 2) {

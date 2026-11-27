@@ -198,6 +198,21 @@ describe("a range selected in the open box", () => {
     expect(mark().align).toBe("center");
     expect(kit.session.steps).toBe(1);
   });
+
+  it("Opacity fades the whole box, never the selected part", async () => {
+    await mount([box()]);
+    await edit({ s: 0, e: 5 });
+    const r = byLabel("input", "Opacity");
+    fire(r, "pointerdown");
+    r.value = "40";
+    fire(r, "input");
+    fire(r, "pointerup");
+    fire(r, "change");
+    expect(calls).toEqual([]);
+    expect(mark().o).toBe(0.4);
+    expect(mark().runs).toBeUndefined();
+    expect(kit.session.steps).toBe(1);
+  });
 });
 
 describe("the whole-box path", () => {

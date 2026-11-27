@@ -14,8 +14,6 @@ import {
   SIGNATURE_WIDTH_FRACTION,
   applyPageTransform,
   boxPoints,
-  clampSize,
-  cssToPt,
   fitCentered,
   firstStrongRtl,
   frameOf,
@@ -36,7 +34,6 @@ import {
   resizeBox,
   rulerEdge,
   snapToRuler,
-  stepSize,
   sweepHit,
   topmostAt,
   unionBounds,
@@ -85,23 +82,6 @@ describe("page-space framing", () => {
   });
 });
 
-describe("sizes", () => {
-  it("tool sizes are css px at the zoom; marks store points", () => {
-    expect(cssToPt(4, 2)).toBe(2);
-    expect(cssToPt(4, 0.5)).toBe(8);
-    expect(cssToPt(4, 0)).toBe(4);
-  });
-  it("[ and ] step a px while small, then by a fifth", () => {
-    expect(stepSize(4, true)).toBe(5);
-    expect(stepSize(4, false)).toBe(3);
-    expect(stepSize(50, true)).toBe(60);
-    expect(stepSize(60, false)).toBe(50);
-    expect(stepSize(1, false)).toBe(1);
-    expect(stepSize(200, true)).toBe(200);
-    expect(clampSize(NaN)).toBe(1);
-  });
-});
-
 describe("hit testing", () => {
   const line = ink("i", [0, 0, 1, 100, 0, 1], 4);
   it("ink is hit along its line within half its width (+ reach)", () => {
@@ -120,6 +100,27 @@ describe("hit testing", () => {
     const r: PdfAnnot = { id: "r", t: "rect", c: "#000000", w: 2, a: [0, 0], b: [100, 100] };
     expect(sweepHit(r, 0.5, 50, 0.5, 50, 0)).toBe(true);
     expect(sweepHit(r, 50, 50, 50, 50, 1)).toBe(false);
+  });
+  it("a FILLED rect or ellipse (0.9.6) is hit anywhere inside; unfilled only on its outline", () => {
+    const e: PdfAnnot = { id: "e", t: "ellipse", c: "#000000", w: 2, a: [0, 0], b: [100, 50], f: "#ff0000" };
+    expect(sweepHit(e, 50, 25, 50, 25, 0)).toBe(true);
+    // just inside the rim's bbox corner, outside the ellipse and its outline
+    expect(sweepHit(e, 8, 5, 8, 5, 0)).toBe(false);
+    const { f: _f, ...plain } = e as Extract<PdfAnnot, { a: [number, number] }>;
+    void _f;
+    expect(sweepHit(plain, 50, 25, 50, 25, 0)).toBe(false);
+    // an eraser sweep that ends inside the fill takes it
+    expect(sweepHit(e, 50, 25, 60, 25, 0)).toBe(true);
+    // a click inside a filled rect selects it over the mark under it
+    const r: PdfAnnot = { id: "r", t: "rect", c: "#000000", w: 2, a: [10, 10], b: [90, 60], f: "#00ff00" };
+    const list = [white("under", 0, 0, 100, 100), r];
+    expect(topmostAt(list, 50, 35, 0)?.id).toBe("r");
+    const { f: _g, ...open } = r as Extract<PdfAnnot, { a: [number, number] }>;
+    void _g;
+    expect(topmostAt([white("under", 0, 0, 100, 100), open], 50, 35, 0)?.id).toBe("under");
+    // a line's stray fill (never kept on load) makes no solid area
+    const line: PdfAnnot = { id: "l", t: "line", c: "#000000", w: 2, a: [0, 0], b: [100, 100], f: "#ff0000" } as PdfAnnot;
+    expect(sweepHit(line, 80, 20, 80, 20, 0)).toBe(false);
   });
   it("box marks and highlights are hit anywhere inside", () => {
     expect(sweepHit(white("w", 10, 10, 20, 20), 20, 20, 20, 20, 0)).toBe(true);

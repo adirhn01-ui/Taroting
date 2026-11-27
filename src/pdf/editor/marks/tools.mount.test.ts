@@ -70,11 +70,11 @@ describe("mounting", () => {
     const row = (kit.hosts.toolbar as unknown as FakeElement).querySelector(".pdfmk-toolbar")!;
     expect(row).not.toBeNull();
     expect(toolbarButtons().map((b) => b.getAttribute("aria-label"))).toEqual([
-      "Select", "Highlight", "Pen", "Pencil", "Marker", "Eraser", "Shapes", "Text", "Whiteout", "Image", "Signature", "Ruler",
+      "Select", "Highlight text", "Brush", "Eraser", "Shapes", "Text", "Whiteout", "Image", "Signature", "Ruler",
     ]);
     expect(svgOf("P1")).not.toBeNull();
     expect(kit.view.el.listenerCount("pointerdown")).toBe(1);
-    expect(kit.doc.body.querySelector(".pdfmk-brush")).not.toBeNull();
+    expect(kit.doc.body.querySelector(".ink-cursor")).not.toBeNull();
     const bound = [...kit.keys.values()].reduce((n, l) => n + l.length, 0);
     expect(bound).toBeGreaterThanOrEqual(13);
 
@@ -86,7 +86,7 @@ describe("mounting", () => {
     expect(kit.view.el.listenerCount("pointermove")).toBe(0);
     expect(kit.doc.listenerCount("keydown")).toBe(0);
     expect(kit.doc.listenerCount("pointerup")).toBe(0);
-    expect(kit.doc.body.querySelector(".pdfmk-brush")).toBeNull();
+    expect(kit.doc.body.querySelector(".ink-cursor")).toBeNull();
     expect([...kit.keys.values()].reduce((n, l) => n + l.length, 0)).toBe(0);
     expect(kit.view.listeners("pagevisible")).toBe(0);
     expect(kit.view.listeners("layout")).toBe(0);
@@ -99,8 +99,9 @@ describe("mounting", () => {
     }
     kit.action("imgPen");
     expect(kit.ctx.tools.get().tool).toBe("pen");
+    // the next rung of the size ladder (0.9.6)
     kit.action("imgSizeUp");
-    expect(kit.ctx.tools.get().sizes.pen).toBe(5);
+    expect(kit.ctx.tools.get().sizes.pen).toBe(6);
     kit.action("pdfWhiteout");
     expect(kit.ctx.tools.get().tool).toBe("whiteout");
     kit.action("imgRuler");
@@ -137,7 +138,7 @@ describe("the mark layer", () => {
 });
 
 describe("drawing tools commit one history step each", () => {
-  it("pen: one ink mark in page space, width = size / zoom", async () => {
+  it("pen: one ink mark in page space, width = size in points at any zoom", async () => {
     await mount();
     await setTool("pen");
     kit.view.setZoom(2);
@@ -149,7 +150,7 @@ describe("drawing tools commit one history step each", () => {
     ]);
     expect(kit.session.steps).toBe(1);
     const a = marks()[0] as Extract<PdfAnnot, { t: "ink" }>;
-    expect(a).toMatchObject({ t: "ink", kind: "pen", c: "#000000", w: 2, o: 1 });
+    expect(a).toMatchObject({ t: "ink", kind: "pen", c: "#000000", w: 4, o: 1 });
     const pts = decodePoints(a.p)!;
     expect(pts[0]).toBeCloseTo(100, 3);
     expect(pts[1]).toBeCloseTo(100, 3);
@@ -225,6 +226,23 @@ describe("drawing tools commit one history step each", () => {
     // a click is not a shape
     drag([[300, 300]]);
     expect(kit.session.steps).toBe(1);
+  });
+
+  it("shapes take the Shapes opacity (0.9.6): 50 % lands o 0.5, 100 % no o at all", async () => {
+    await mount();
+    kit.ctx.tools.update((s) => ({ ...s, tool: "shape", opacity: { ...s.opacity, shape: 0.5 } }));
+    await kit.flush();
+    drag([
+      [100, 100],
+      [180, 140],
+    ]);
+    expect(marks()[0]).toMatchObject({ t: "rect", o: 0.5 });
+    kit.ctx.tools.update((s) => ({ ...s, opacity: { ...s.opacity, shape: 1 } }));
+    drag([
+      [300, 300],
+      [380, 340],
+    ]);
+    expect("o" in marks()[1]!).toBe(false);
   });
 
   it("no live preview survives a finished gesture (a frame queued by the last move)", async () => {
@@ -325,6 +343,27 @@ describe("text boxes", () => {
     expect(editorDiv()).toBeNull();
     expect(kit.session.steps).toBe(1);
     expect(marks()[0]).toMatchObject({ t: "text", text: "Hello there", font: "Segoe UI", size: 14, w: 200, align: "left", c: "#000000" });
+  });
+
+  it("a new box takes the Text opacity (0.9.6): faded while typed in, landed with o", async () => {
+    await mount();
+    kit.ctx.tools.update((s) => ({ ...s, tool: "text", opacity: { ...s.opacity, text: 0.6 } }));
+    await kit.flush();
+    kit.pointer("pointerdown", 100, 100);
+    const ed = editorDiv()!;
+    expect(ed.parentNode!.tagName).toBe("FOREIGNOBJECT");
+    expect((ed.parentNode as FakeElement).getAttribute("opacity")).toBe("0.6");
+    ed.textContent = "Faded";
+    ed.dispatchEvent(new FakeEvent("keydown", { key: "Escape" }));
+    expect(marks()[0]).toMatchObject({ t: "text", text: "Faded", o: 0.6 });
+    // at 100 % a box carries no o
+    kit.ctx.tools.update((s) => ({ ...s, opacity: { ...s.opacity, text: 1 } }));
+    kit.pointer("pointerdown", 300, 500);
+    const ed2 = editorDiv()!;
+    expect((ed2.parentNode as FakeElement).getAttribute("opacity")).toBeNull();
+    ed2.textContent = "Solid";
+    ed2.dispatchEvent(new FakeEvent("keydown", { key: "Escape" }));
+    expect("o" in marks()[1]!).toBe(false);
   });
 
   it("a double-click on a text mark with Select edits it", async () => {
@@ -443,14 +482,16 @@ describe("select", () => {
 });
 
 describe("cursor feedback", () => {
-  it("ink tools show a brush circle of the tool size; boxes get a crosshair", async () => {
+  it("ink tools show a brush circle of the tool size on the page; boxes get a crosshair", async () => {
     await mount();
     await setTool("pen");
-    const brush = kit.doc.body.querySelector(".pdfmk-brush")!;
+    // 4 pt at 2 CSS px per point: an 8 px circle (at zoom 1 it would be the tiny dot)
+    kit.view.setZoom(2);
+    const brush = kit.doc.body.querySelector(".ink-cursor")!;
     kit.pointer("pointermove", 100, 100);
     expect(brush.hidden).toBe(false);
-    expect(brush.style.width).toBe("4px");
-    expect(brush.style.transform).toBe("translate(98px, 98px)");
+    expect(brush.style.width).toBe("8px");
+    expect(brush.style.transform).toBe("translate(96px, 96px)");
     expect(kit.view.el.classList.contains("pdfmk-cur-brush")).toBe(true);
     await setTool("whiteout");
     expect(brush.hidden).toBe(true);

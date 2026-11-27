@@ -34,6 +34,7 @@ import {
   type PdfRunPatch,
 } from "../../../core/pdf-runs";
 import { addAnnot, newId, pageAnnots, removeAnnots, setTextRuns, updateAnnot, type Box } from "../../model";
+import { markOpacity, opacityField } from "../../opacity";
 import type { Env } from "./env";
 import {
   HANDLES,
@@ -413,7 +414,7 @@ export function openTextEditor(
   if (!frame) return null;
   const session = ctx.session;
   /** a new box's look: the Text tool's defaults as they are NOW */
-  const toolStyle = (): PdfTextStyle & { bg?: string; border?: string } => {
+  const toolStyle = (): PdfTextStyle & { bg?: string; border?: string; o?: number } => {
     const s = ctx.tools.get();
     const bg = s.textBg ? normalizeHexColor(s.textBg, "") : "";
     const border = s.textBorder ? normalizeHexColor(s.textBorder, "") : "";
@@ -427,6 +428,8 @@ export function openTextEditor(
       align: "left",
       ...(bg ? { bg } : {}),
       ...(border ? { border } : {}),
+      // (0.9.6) the Text tool's opacity; nothing at 100 %
+      ...opacityField(s.opacity.text),
     };
   };
   let base: TextAnnot;
@@ -515,10 +518,15 @@ export function openTextEditor(
     const s = styled;
     if (!unFonts && a.fontId !== undefined) unFonts = onFontsChanged(onFonts);
     // (the mark's runs changed from outside is a change too)
-    if (s && a.font === s.font && a.fontId === s.fontId && a.size === s.size && a.c === s.c && a.bold === s.bold && a.italic === s.italic && a.align === s.align && a.bg === s.bg && a.border === s.border && a.runs === seenRuns) return;
+    if (s && a.font === s.font && a.fontId === s.fontId && a.size === s.size && a.c === s.c && a.bold === s.bold && a.italic === s.italic && a.align === s.align && a.bg === s.bg && a.border === s.border && a.o === s.o && a.runs === seenRuns) return;
     styled = a;
     styleTextBox(div, a);
     styleBoxLook(div, a);
+    // the box shows at its opacity while typed in too, so the panel's
+    // Opacity slider is seen working on an open box
+    const o = markOpacity(a);
+    if (o < 1) fo.setAttribute("opacity", String(o));
+    else fo.removeAttribute("opacity");
     if (!s) return;
     if (rich) baseChanged(s, a);
     else if (a.runs !== seenRuns) {
