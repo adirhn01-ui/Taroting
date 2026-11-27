@@ -6,7 +6,8 @@
 // the hit test all walk one definition and cannot disagree about where an arrow
 // head is.
 
-import type { ShapeKind, Stroke } from "../../core/types";
+import type { ShapeKind, ShapeLook, Stroke } from "../../core/types";
+import { cleanShapeLook, cornerRadius } from "../../core/shape-look";
 
 /** Arrow head: its length in stroke widths, and the half-angle of each wing
  *  from the shaft. `strokeBounds` (paint.ts) pads by exactly this. */
@@ -90,44 +91,72 @@ export interface ShapeSink {
   lineTo(x: number, y: number): void;
   closePath(): void;
   ellipse(x: number, y: number, rx: number, ry: number, rot: number, a0: number, a1: number): void;
+  arcTo(x1: number, y1: number, x2: number, y2: number, r: number): void;
 }
 
 /** Emit a shape's outline into a path (stroked by the painter with round
- *  joins and caps at lineWidth w). */
+ *  joins and caps at lineWidth w). Every 0.9.5 shape gives exactly the path it
+ *  always did: a square rect starts at the drag's first corner. */
 export function emitShape(s: ShapeStroke, path: ShapeSink): void {
+  emitShapeParts(s, path, path);
+}
+
+/** A shape's outline split in two: `body` gets the line, the rectangle, the
+ *  ellipse or an arrow's shaft; `head` gets an arrow's two wings (nothing when
+ *  null). A dashed arrow strokes the two separately, so its head stays solid.
+ *  A rect with rounded corners (`r`) is its normalized box with four arcs,
+ *  starting at the middle of the top edge, so a dash pattern starts in the same
+ *  place however the box was dragged. */
+export function emitShapeParts(s: ShapeStroke, body: ShapeSink, head: ShapeSink | null): void {
   const [ax, ay] = s.a;
   const [bx, by] = s.b;
   switch (s.t) {
     case "line":
-      path.moveTo(ax, ay);
-      path.lineTo(bx, by);
+      body.moveTo(ax, ay);
+      body.lineTo(bx, by);
       return;
     case "arrow": {
-      path.moveTo(ax, ay);
-      path.lineTo(bx, by);
+      body.moveTo(ax, ay);
+      body.lineTo(bx, by);
+      if (!head) return;
       const wings = arrowWings(s.a, s.b, s.w);
       if (wings) {
-        path.moveTo(wings[0][0], wings[0][1]);
-        path.lineTo(bx, by);
-        path.lineTo(wings[1][0], wings[1][1]);
+        head.moveTo(wings[0][0], wings[0][1]);
+        head.lineTo(bx, by);
+        head.lineTo(wings[1][0], wings[1][1]);
       }
       return;
     }
-    case "rect":
-      path.moveTo(ax, ay);
-      path.lineTo(bx, ay);
-      path.lineTo(bx, by);
-      path.lineTo(ax, by);
-      path.closePath();
+    case "rect": {
+      const rad = cornerRadius(s);
+      if (rad > 0) {
+        const x0 = Math.min(ax, bx);
+        const x1 = Math.max(ax, bx);
+        const y0 = Math.min(ay, by);
+        const y1 = Math.max(ay, by);
+        body.moveTo((x0 + x1) / 2, y0);
+        body.arcTo(x1, y0, x1, y1, rad);
+        body.arcTo(x1, y1, x0, y1, rad);
+        body.arcTo(x0, y1, x0, y0, rad);
+        body.arcTo(x0, y0, x1, y0, rad);
+        body.closePath();
+        return;
+      }
+      body.moveTo(ax, ay);
+      body.lineTo(bx, ay);
+      body.lineTo(bx, by);
+      body.lineTo(ax, by);
+      body.closePath();
       return;
+    }
     case "ellipse": {
       const rx = Math.abs(bx - ax) / 2;
       const ry = Math.abs(by - ay) / 2;
       const cx = (ax + bx) / 2;
       const cy = (ay + by) / 2;
-      path.moveTo(cx + rx, cy);
-      path.ellipse(cx, cy, rx, ry, 0, 0, Math.PI * 2);
-      path.closePath();
+      body.moveTo(cx + rx, cy);
+      body.ellipse(cx, cy, rx, ry, 0, 0, Math.PI * 2);
+      body.closePath();
       return;
     }
   }
@@ -169,10 +198,22 @@ export function shapePolylines(s: ShapeStroke): number[][] {
  * tap must not leave a dot-sized rectangle behind. A line or arrow needs
  * length; a rectangle or ellipse needs both a width and a height. Null too
  * when an end is out of the loader's range (`shapeEndsInRange`).
+ *
+ * `look` (fill, dash, rounded corners, opacity) is cleaned for this kind and
+ * spread at the end, so a committed shape is exactly what the loader keeps:
+ * no fill on a line, no radius on an ellipse, no default written out.
  */
-export function shapeStroke(kind: ShapeKind, c: string, w: number, a: Pt, b: Pt, minLen: number): Stroke | null {
+export function shapeStroke(
+  kind: ShapeKind,
+  c: string,
+  w: number,
+  a: Pt,
+  b: Pt,
+  minLen: number,
+  look: ShapeLook = {},
+): Stroke | null {
   if (!(w > 0) || !shapeEndsInRange(a, b) || !shapeLongEnough(kind, a, b, minLen)) return null;
-  return { t: kind, c, w, a: [a[0], a[1]], b: [b[0], b[1]] };
+  return { t: kind, c, w, a: [a[0], a[1]], b: [b[0], b[1]], ...cleanShapeLook(look as Record<string, unknown>, kind) };
 }
 
 /** A drag big enough to be a shape: a line or arrow needs `minLen` of length,

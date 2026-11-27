@@ -2,7 +2,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Stroke } from "../../core/types";
 import { encodePoints } from "../strokes";
 import { GRAIN_ALPHA_MAX, GRAIN_ALPHA_MIN, grainAlpha } from "./grain";
-import { ARROW_HEAD_DEG, ARROW_HEAD_WIDTHS, createScratch, paintLiveMark, paintStroke, strokeBounds } from "./paint";
+import {
+  ARROW_HEAD_DEG,
+  ARROW_HEAD_WIDTHS,
+  createScratch,
+  paintLiveMark,
+  paintLiveShape,
+  paintStroke,
+  strokeBounds,
+} from "./paint";
 
 /** [x, y, pressure]* → the stored `p`. */
 const pts = (...xyp: number[]): string => encodePoints(new Float32Array(xyp));
@@ -80,6 +88,9 @@ class FakePath {
   ellipse(): void {
     this.ops.push("E");
   }
+  arcTo(): void {
+    this.ops.push("R");
+  }
   closePath(): void {
     this.ops.push("Z");
   }
@@ -94,6 +105,8 @@ interface Call {
   stroke: unknown;
   lineWidth: number;
   lineCap: string;
+  lineJoin: string;
+  dash: number[];
 }
 
 /** A 2D context double: state is real (a save/restore stack), draws are logged
@@ -110,6 +123,7 @@ function recorder(width = 400, height = 300) {
     lineWidth: 1,
     lineCap: "butt",
     lineJoin: "miter",
+    dash: [] as number[],
     m: { a: 2, b: 0, c: 0, d: 2, e: 10, f: 20 },
   };
   const log = (op: string, args: unknown[]): void => {
@@ -122,6 +136,8 @@ function recorder(width = 400, height = 300) {
       stroke: st.strokeStyle,
       lineWidth: st.lineWidth,
       lineCap: st.lineCap,
+      lineJoin: st.lineJoin,
+      dash: st.dash,
     });
   };
   const ctx = {
@@ -167,6 +183,10 @@ function recorder(width = 400, height = 300) {
     },
     set lineJoin(v: string) {
       st.lineJoin = v;
+    },
+    setLineDash: (d: number[]) => {
+      st.dash = [...d];
+      log("setLineDash", [[...d]]);
     },
     save: () => stack.push({ ...st, m: { ...st.m } }),
     restore: () => Object.assign(st, stack.pop()),
@@ -338,6 +358,157 @@ describe("paintStroke", () => {
     const r = recorder();
     paintStroke(as(r.ctx), { t: "pen", c: "red; x", w: 3, o: 1, p: P }, createScratch());
     expect(r.calls.find((c) => c.op === "fill")!.fill).toBe("#000000");
+  });
+});
+
+describe("shape looks (0.9.6)", () => {
+  type ShapeS = Extract<Stroke, { a: [number, number] }>;
+  const rect = (look: Partial<ShapeS> = {}): ShapeS => ({ t: "rect", c: "#e5484d", w: 4, a: [0, 0], b: [100, 60], ...look });
+  const arrow = (look: Partial<ShapeS> = {}): ShapeS => ({ t: "arrow", c: "#e5484d", w: 3, a: [0, 0], b: [100, 0], ...look });
+  const ops = (r: ReturnType<typeof recorder>): string[] => r.calls.map((c) => c.op);
+
+  it("paints a rect without look fields exactly as 0.9.5 did", () => {
+    const r = recorder();
+    paintStroke(as(r.ctx), rect(), createScratch());
+    expect(ops(r)).toEqual(["stroke"]);
+    expect(r.calls[0]).toMatchObject({
+      gco: "source-over",
+      alpha: 1,
+      stroke: "#e5484d",
+      lineWidth: 4,
+      lineCap: "round",
+      lineJoin: "round",
+      dash: [],
+    });
+    expect((r.calls[0]!.args[0] as FakePath).ops).toEqual(["M0,0", "L100,0", "L100,60", "L0,60", "Z"]);
+    expect(r.depth()).toBe(0);
+    expect(scratchCtxs).toHaveLength(0);
+  });
+
+  it("fills before it strokes, in the fill colour", () => {
+    const r = recorder();
+    paintStroke(as(r.ctx), rect({ f: "#00ff00" }), createScratch());
+    const fill = r.calls.findIndex((c) => c.op === "fill");
+    const stroke = r.calls.findIndex((c) => c.op === "stroke");
+    expect(fill).toBeGreaterThanOrEqual(0);
+    expect(fill).toBeLessThan(stroke);
+    expect(r.calls[fill]!.fill).toBe("#00ff00");
+    expect(r.calls[stroke]!.stroke).toBe("#e5484d");
+    // the fill and the outline are the same path
+    expect(r.calls[fill]!.args[0]).toBe(r.calls[stroke]!.args[0]);
+    expect(r.depth()).toBe(0);
+  });
+
+  it("never fills a line, whatever a crafted stroke says", () => {
+    const r = recorder();
+    paintStroke(as(r.ctx), { t: "line", c: "#e5484d", w: 4, a: [0, 0], b: [100, 60], f: "#00ff00" }, createScratch());
+    expect(ops(r)).not.toContain("fill");
+  });
+
+  it("dashes at 2w on, 3w off", () => {
+    const r = recorder();
+    paintStroke(as(r.ctx), rect({ w: 2, d: true }), createScratch());
+    expect(r.calls.find((c) => c.op === "setLineDash")!.args[0]).toEqual([4, 6]);
+    expect(r.calls.find((c) => c.op === "stroke")!.dash).toEqual([4, 6]);
+    // the context is left with no dash for the next mark
+    expect(r.depth()).toBe(0);
+  });
+
+  it("strokes a dashed arrow's head solid, after its shaft", () => {
+    const r = recorder();
+    paintStroke(as(r.ctx), arrow({ d: true }), createScratch());
+    const strokes = r.calls.filter((c) => c.op === "stroke");
+    expect(strokes).toHaveLength(2);
+    expect(strokes[0]!.dash).toEqual([6, 9]);
+    expect((strokes[0]!.args[0] as FakePath).ops).toEqual(["M0,0", "L100,0"]);
+    expect(strokes[1]!.dash).toEqual([]);
+    expect((strokes[1]!.args[0] as FakePath).ops).toHaveLength(3);
+    const lastDash = r.calls.map((c, i) => [c, i] as const).filter(([c]) => c.op === "setLineDash");
+    expect(lastDash[lastDash.length - 1]![0].args[0]).toEqual([]);
+  });
+
+  it("rounds a rect's corners when it has a radius", () => {
+    const r = recorder();
+    paintStroke(as(r.ctx), rect({ r: 0.15 }), createScratch());
+    expect((r.calls.find((c) => c.op === "stroke")!.args[0] as FakePath).ops.filter((o) => o === "R")).toHaveLength(4);
+  });
+
+  it("fades a filled shape through the scratch, once, so the outline never darkens over the fill", () => {
+    const r = recorder();
+    r.ctx.globalAlpha = 0.8;
+    paintStroke(as(r.ctx), rect({ f: "#00ff00", o: 0.5 }), createScratch());
+    expect(ops(r).filter((o) => o === "fill" || o === "stroke")).toEqual([]);
+    const draws = r.calls.filter((c) => c.op === "drawImage");
+    expect(draws).toHaveLength(1);
+    expect(draws[0]!.alpha).toBeCloseTo(0.4, 9);
+    const sc = scratchCtxs.find((c) => c.calls.some((k) => k.op === "stroke"))!;
+    expect(sc.calls.filter((c) => c.op === "fill" || c.op === "stroke").map((c) => [c.op, c.alpha])).toEqual([
+      ["fill", 1],
+      ["stroke", 1],
+    ]);
+    expect(r.ctx.globalAlpha).toBe(0.8);
+    expect(r.depth()).toBe(0);
+  });
+
+  it("fades an unfilled outline with one stroke at globalAlpha, no scratch", () => {
+    const r = recorder();
+    r.ctx.globalAlpha = 0.8;
+    paintStroke(as(r.ctx), rect({ o: 0.5 }), createScratch());
+    expect(ops(r).filter((o) => o !== "setLineDash")).toEqual(["stroke"]);
+    expect(r.calls.find((c) => c.op === "stroke")!.alpha).toBeCloseTo(0.4, 9);
+    expect(scratchCtxs).toHaveLength(0);
+    expect(r.ctx.globalAlpha).toBe(0.8);
+  });
+
+  it("fades an undashed arrow as ONE stroke, shaft and head together", () => {
+    const r = recorder();
+    paintStroke(as(r.ctx), arrow({ o: 0.5 }), createScratch());
+    const strokes = r.calls.filter((c) => c.op === "stroke");
+    expect(strokes).toHaveLength(1);
+    expect((strokes[0]!.args[0] as FakePath).ops).toHaveLength(5);
+    expect(strokes[0]!.alpha).toBe(0.5);
+    expect(ops(r)).not.toContain("drawImage");
+  });
+
+  it("fades a dashed arrow through the scratch (its head crosses the shaft)", () => {
+    const r = recorder();
+    paintStroke(as(r.ctx), arrow({ o: 0.5, d: true }), createScratch());
+    expect(r.calls.filter((c) => c.op === "drawImage").map((c) => c.alpha)).toEqual([0.5]);
+    expect(ops(r)).not.toContain("stroke");
+  });
+
+  it("paints nothing at opacity 0", () => {
+    const r = recorder();
+    paintStroke(as(r.ctx), rect({ o: 0, f: "#00ff00" }), createScratch());
+    expect(r.calls).toEqual([]);
+  });
+
+  it("builds a committed shape's paths once, a live shape's every time", () => {
+    for (const look of [{}, { f: "#00ff00" }] as Partial<ShapeS>[]) {
+      const s = rect(look);
+      const r = recorder();
+      paintStroke(as(r.ctx), s, createScratch());
+      paintStroke(as(r.ctx), s, createScratch());
+      const paths = r.calls.filter((c) => c.op === "stroke").map((c) => c.args[0]);
+      expect(paths[0]).toBe(paths[1]);
+      const live = recorder();
+      paintLiveShape(as(live.ctx), s);
+      paintLiveShape(as(live.ctx), s);
+      const lp = live.calls.filter((c) => c.op === "stroke").map((c) => c.args[0]);
+      expect(lp[0]).not.toBe(lp[1]);
+    }
+  });
+
+  it("groups a live faded fill through the scratch it is given, and fades each pass without one", () => {
+    const withScratch = recorder();
+    paintLiveShape(as(withScratch.ctx), rect({ f: "#00ff00", o: 0.5 }), createScratch());
+    expect(withScratch.calls.filter((c) => c.op === "drawImage")).toHaveLength(1);
+    const without = recorder();
+    paintLiveShape(as(without.ctx), rect({ f: "#00ff00", o: 0.5 }));
+    expect(without.calls.filter((c) => c.op === "fill" || c.op === "stroke").map((c) => [c.op, c.alpha])).toEqual([
+      ["fill", 0.5],
+      ["stroke", 0.5],
+    ]);
   });
 });
 

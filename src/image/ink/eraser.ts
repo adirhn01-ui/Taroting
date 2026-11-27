@@ -12,6 +12,7 @@
 // then segment distances only for the strokes whose box the eraser reaches.
 
 import type { Stroke } from "../../core/types";
+import { insideFilled } from "../../core/shape-look";
 import { forEachStroke, pointsOf } from "../strokes";
 import { PENCIL_MAX_WIDTHS, strokeBounds } from "./paint";
 import { shapePolylines } from "./shapes";
@@ -81,6 +82,11 @@ export function strokeHit(s: Stroke, ax: number, ay: number, bx: number, by: num
     }
     return false;
   }
+  // A filled rect or ellipse is hit anywhere on its fill too, not only on its
+  // outline: what you see is what the eraser (and a click to pick the layer)
+  // finds. A segment that crosses the fill without ending in it crosses the
+  // outline, which the loop below catches.
+  if (insideFilled(s, ax, ay) || insideFilled(s, bx, by)) return true;
   for (const line of shapePolylines(s)) {
     for (let i = 2; i + 1 < line.length; i += 2) {
       if (segSegDistance(line[i - 2]!, line[i - 1]!, line[i]!, line[i + 1]!, ax, ay, bx, by) <= reach) return true;

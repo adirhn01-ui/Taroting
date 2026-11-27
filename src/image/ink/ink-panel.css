@@ -1,0 +1,109 @@
+/* The Brush, Eraser and Shapes option panels (ink-panel.ts), in the image
+   editor's tool-row pop-up and the PDF editor's right panel. Fields, sliders,
+   selects and switches are the inspector's own classes; only what is new is
+   here. Tokens only. */
+
+.ink-panel {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-3);
+  min-width: 0;
+}
+
+/* The preset list: one row per preset, its sample stroke, name and size. */
+.ink-presets {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.ink-preset {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  width: 100%;
+  padding: var(--sp-1) var(--sp-2) var(--sp-1) var(--sp-1);
+  border: 0;
+  border-radius: var(--radius-s);
+  background: transparent;
+  color: var(--text-1);
+  font: inherit;
+  font-size: var(--fs-13);
+  text-align: left;
+  cursor: pointer;
+}
+.ink-preset:hover {
+  background: var(--bg-hover);
+}
+.ink-preset:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+/* the preset in hand: the accent ring the colour swatches use when picked */
+.ink-preset--on {
+  box-shadow: inset 0 0 0 2px var(--accent);
+}
+.ink-preset__sample {
+  flex: none;
+  display: block;
+  border-radius: 4px;
+  pointer-events: none;
+}
+.ink-preset__name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ink-preset__size {
+  flex: none;
+  font-size: var(--fs-12);
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+}
+
+/* The unit after a slider's number box (as the PDF inspector's). */
+.ink-unit {
+  flex: none;
+  min-width: 2ch;
+  font-size: var(--fs-12);
+  color: var(--text-2);
+}
+
+/* "More": closed on every build. */
+.ink-more-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-3);
+}
+.ink-more {
+  align-self: flex-start;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-1);
+}
+.ink-more__icon {
+  display: inline-flex;
+  transition: transform 120ms ease;
+}
+.ink-more[aria-expanded="true"] .ink-more__icon {
+  transform: rotate(90deg);
+}
+.ink-more__body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-3);
+}
+/* the flex rule above would otherwise beat the hidden attribute */
+.ink-more__body[hidden] {
+  display: none;
+}
+
+/* Whole / Part (as the image tool row's segmented buttons). */
+.ink-seg {
+  display: flex;
+  gap: 2px;
+}
+.ink-seg[hidden] {
+  display: none;
+}

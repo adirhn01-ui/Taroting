@@ -14,7 +14,14 @@
 //            stroke() call covers its whole area once, so a marker that crosses
 //            itself never darkens where it overlaps.
 //   erase  — one constant-width stroke with destination-out.
-//   shapes — stroked at lineWidth w with round joins and caps.
+//   shapes — stroked at lineWidth w with round joins and caps. A shape with
+//            0.9.6 look fields may be filled first (rect, ellipse), dashed
+//            (an arrow's head stays solid) and faded by `o`; when a fade would
+//            paint two passes over each other (stroke over fill, head over a
+//            dashed shaft) the shape is drawn opaque into the scratch and
+//            composited once at o, as the pencil is, so nothing darkens where
+//            the passes meet. A shape without look fields paints exactly as
+//            in 0.9.5.
 //
 // Every mark multiplies the context's own globalAlpha rather than replacing it,
 // saves and restores the context around itself, and leaves no state behind.
@@ -28,7 +35,8 @@ import { pointsOf } from "../strokes";
 import type { Ctx2D } from "../render";
 import { grainPattern } from "./grain";
 import { outlinePath, penHalfWidth, pencilHalfWidth } from "./outline";
-import { ARROW_HEAD_DEG, ARROW_HEAD_WIDTHS, arrowWings, emitShape } from "./shapes";
+import { dashPattern, fillable } from "../../core/shape-look";
+import { ARROW_HEAD_DEG, ARROW_HEAD_WIDTHS, arrowWings, emitShape, emitShapeParts } from "./shapes";
 
 export { ARROW_HEAD_DEG, ARROW_HEAD_WIDTHS };
 /** The pencil's widest mark, in stroke widths (its width follows pressure over
@@ -144,13 +152,7 @@ export function paintStroke(ctx: Ctx2D, s: Stroke, scratch: Scratch): void {
     paintInk(ctx, s.t, path, c, s.w, clamp01(s.o), strokeBounds(s), dot, scratch);
     return;
   }
-  let path = paths.get(s);
-  if (path === undefined) {
-    path = new Path2D();
-    emitShape(s, path);
-    paths.set(s, path);
-  }
-  paintShapePath(ctx, path, normalizeHexColor(s.c, "#000000"), s.w);
+  paintShape(ctx, s, scratch, true);
 }
 
 /** Paint the mark a pointer is still drawing. The renderer hands `ctx` over
@@ -172,12 +174,13 @@ export function paintLiveMark(ctx: Ctx2D, m: LiveMark, scratch: Scratch): void {
   paintInk(ctx, m.t, path, m.c, m.w, clamp01(m.o), box, dot, scratch);
 }
 
-/** Paint a shape that is still being dragged (same look as committed). */
-export function paintLiveShape(ctx: Ctx2D, s: ShapeStroke): void {
+/** Paint a shape that is still being dragged (same look as committed). With a
+ *  scratch, a faded fill or dashed arrow groups exactly as it will commit;
+ *  without one it fades each pass on its own (slightly darker where they
+ *  meet). Nothing is cached: the shape changes every frame. */
+export function paintLiveShape(ctx: Ctx2D, s: ShapeStroke, scratch?: Scratch): void {
   if (!(s.w > 0)) return;
-  const path = new Path2D();
-  emitShape(s, path);
-  paintShapePath(ctx, path, normalizeHexColor(s.c, "#000000"), s.w);
+  paintShape(ctx, s, scratch ?? null, false);
 }
 
 /* ---------------- the marks ---------------- */
@@ -274,6 +277,91 @@ function paintShapePath(ctx: Ctx2D, path: Path2D, c: string, w: number): void {
   ctx.restore();
 }
 
+/** A shape with look fields, as the paths it strokes: `head` only for a dashed
+ *  arrow (its wings, stroked solid after the dashed shaft). */
+interface ShapeParts {
+  body: Path2D;
+  head: Path2D | null;
+}
+
+/** Look-field shapes' paths, kept apart from `paths` so a plain shape's cached
+ *  path is the single Path2D it always was. */
+const lookPaths = new WeakMap<object, ShapeParts>();
+
+/** Does this shape carry any 0.9.6 look field? None = the 0.9.5 painter. */
+function hasLook(s: ShapeStroke): boolean {
+  return s.o !== undefined || s.f !== undefined || s.d !== undefined || s.r !== undefined;
+}
+
+function shapeParts(s: ShapeStroke, dashed: boolean): ShapeParts {
+  const body = new Path2D();
+  // An arrow that is not dashed stays ONE path, shaft and wings together, so a
+  // faded one is one stroke() and never darkens where the wings meet the shaft.
+  const head = s.t === "arrow" && dashed ? new Path2D() : null;
+  emitShapeParts(s, body, head ?? body);
+  return { body, head };
+}
+
+/** One committed or live shape. `cache` = the stroke is committed (immutable),
+ *  so its path is built once per object. */
+function paintShape(ctx: Ctx2D, s: ShapeStroke, scratch: Scratch | null, cache: boolean): void {
+  const c = normalizeHexColor(s.c, "#000000");
+  if (!hasLook(s)) {
+    let path = cache ? paths.get(s) : undefined;
+    if (path === undefined) {
+      path = new Path2D();
+      emitShape(s, path);
+      if (cache) paths.set(s, path);
+    }
+    paintShapePath(ctx, path, c, s.w);
+    return;
+  }
+  const o = s.o === undefined ? 1 : clamp01(s.o);
+  if (o <= 0) return;
+  const dashed = s.d === true;
+  let parts = cache ? lookPaths.get(s) : undefined;
+  if (parts === undefined) {
+    parts = shapeParts(s, dashed);
+    if (cache) lookPaths.set(s, parts);
+  }
+  const fill = s.f !== undefined && fillable(s.t) ? normalizeHexColor(s.f, "") : "";
+  const w = s.w;
+  const { body, head } = parts;
+  const draw = (g: Ctx2D, alpha: number): void => {
+    g.save();
+    g.globalCompositeOperation = "source-over";
+    g.globalAlpha = alpha;
+    if (fill) {
+      g.fillStyle = fill;
+      g.fill(body);
+    }
+    g.strokeStyle = c;
+    g.lineWidth = w;
+    g.lineCap = "round";
+    g.lineJoin = "round";
+    g.setLineDash(dashed ? dashPattern(w) : []);
+    g.stroke(body);
+    if (head) {
+      g.setLineDash([]);
+      g.stroke(head);
+    }
+    g.restore();
+  };
+  const base = ctx.globalAlpha;
+  if (o >= 1) {
+    draw(ctx, base);
+    return;
+  }
+  // Two passes over each other (stroke over fill, head over shaft) would
+  // darken where they meet at a fade: group them through the scratch.
+  if ((fill || head) && scratch) {
+    paintGrouped(ctx, strokeBounds(s), scratch, (sc) => draw(sc, 1), base * o, () => draw(ctx, base * o));
+    return;
+  }
+  // One stroke() call never darkens where it crosses itself.
+  draw(ctx, base * o);
+}
+
 /**
  * Pencil: the outline filled opaque into a scratch sized to the stroke's box in
  * TARGET pixels (clipped to the target, so an off-screen stroke costs nothing),
@@ -281,6 +369,50 @@ function paintShapePath(ctx: Ctx2D, path: Path2D, c: string, w: number): void {
  * layer-local coordinates, so it is anchored to the drawing, not to the screen.
  */
 function paintPencil(ctx: Ctx2D, path: Path2D, c: string, alpha: number, box: Box, scratch: Scratch): void {
+  paintGrouped(
+    ctx,
+    box,
+    scratch,
+    (sc) => {
+      sc.fillStyle = c;
+      sc.fill(path);
+      const grain = grainPattern(sc);
+      if (grain) {
+        sc.globalCompositeOperation = "destination-in";
+        sc.fillStyle = grain;
+        sc.fillRect(box.x, box.y, box.w, box.h);
+        sc.globalCompositeOperation = "source-over";
+      }
+    },
+    alpha,
+    () => {
+      // No scratch to be had (a box past the browser's canvas limits): paint
+      // the mark without grain rather than lose it.
+      ctx.save();
+      ctx.globalCompositeOperation = "source-over";
+      ctx.globalAlpha = alpha;
+      ctx.fillStyle = c;
+      ctx.fill(path);
+      ctx.restore();
+    },
+  );
+}
+
+/**
+ * Draw something opaque into the scratch over `box` (layer-local, turned into
+ * the target pixels it covers and clipped to the target), then composite it
+ * onto ctx once at `alpha`. The scratch gets ctx's transform shifted to the
+ * box, so `draw` paints in layer-local coordinates. `fallback` paints straight
+ * onto ctx when no scratch can be had, so a mark is never lost.
+ */
+function paintGrouped(
+  ctx: Ctx2D,
+  box: Box,
+  scratch: Scratch,
+  draw: (sc: OffscreenCanvasRenderingContext2D) => void,
+  alpha: number,
+  fallback: () => void,
+): void {
   const dev = deviceBox(ctx, box);
   if (!dev) return;
   const m = ctx.getTransform();
@@ -291,26 +423,11 @@ function paintPencil(ctx: Ctx2D, path: Path2D, c: string, alpha: number, box: Bo
     sc = null;
   }
   if (!sc) {
-    // No scratch to be had (a box past the browser's canvas limits): paint the
-    // mark without grain rather than lose it.
-    ctx.save();
-    ctx.globalCompositeOperation = "source-over";
-    ctx.globalAlpha = alpha;
-    ctx.fillStyle = c;
-    ctx.fill(path);
-    ctx.restore();
+    fallback();
     return;
   }
   sc.setTransform(m.a, m.b, m.c, m.d, m.e - dev.x, m.f - dev.y);
-  sc.fillStyle = c;
-  sc.fill(path);
-  const grain = grainPattern(sc);
-  if (grain) {
-    sc.globalCompositeOperation = "destination-in";
-    sc.fillStyle = grain;
-    sc.fillRect(box.x, box.y, box.w, box.h);
-    sc.globalCompositeOperation = "source-over";
-  }
+  draw(sc);
   ctx.save();
   ctx.setTransform(1, 0, 0, 1, 0, 0);
   ctx.globalCompositeOperation = "source-over";

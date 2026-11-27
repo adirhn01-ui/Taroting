@@ -194,6 +194,38 @@ describe("validateStroke", () => {
     expect(shape).toEqual({ t: "line", c: "#0a1b2c", w: 4, a: [1, 2], b: [3, 4] });
   });
 
+  it("keeps a shape's clean 0.9.6 look fields, and the object itself", () => {
+    // an old 5-key shape and one with every look field valid both come back as-is
+    const plain = { t: "rect", c: "#e5484d", w: 4, a: [0, 0], b: [50, 30] };
+    expect(validateStroke(plain)).toBe(plain);
+    const looked = { t: "rect", c: "#e5484d", w: 4, a: [0, 0], b: [50, 30], o: 0.5, f: "#00ff00", d: true, r: 0.15 };
+    expect(validateStroke(looked)).toBe(looked);
+    const faded = { t: "arrow", c: "#e5484d", w: 4, a: [0, 0], b: [50, 30], o: 0, d: true };
+    expect(validateStroke(faded)).toBe(faded);
+  });
+
+  it("drops a bad or default look field and keeps the shape", () => {
+    const base = { t: "rect", c: "#e5484d", w: 4, a: [0, 0], b: [50, 30] };
+    const plain = { ...base, a: [0, 0], b: [50, 30] };
+    for (const [why, bad, want] of [
+      ["opacity 1", { ...base, o: 1 }, plain],
+      ["opacity a string", { ...base, o: "0.5" }, plain],
+      ["fill a name", { ...base, f: "red" }, plain],
+      ["dash not true", { ...base, d: 1 }, plain],
+      ["radius 0", { ...base, r: 0 }, plain],
+      ["fill upper case", { ...base, f: "#ABCDEF" }, { ...plain, f: "#abcdef" }],
+      ["radius past half", { ...base, r: 0.9 }, { ...plain, r: 0.5 }],
+      ["opacity below 0", { ...base, o: -2 }, { ...plain, o: 0 }],
+      ["one good, one bad", { ...base, o: 0.5, f: "red" }, { ...plain, o: 0.5 }],
+      ["fill on a line", { ...base, t: "line", f: "#00ff00" }, { ...plain, t: "line" }],
+      ["radius on an ellipse", { ...base, t: "ellipse", r: 0.2 }, { ...plain, t: "ellipse" }],
+    ] as const) {
+      const out = validateStroke(bad);
+      expect(out, why).not.toBe(bad);
+      expect(out, why).toEqual(want);
+    }
+  });
+
   it("primes pointsOf with the points it decoded", () => {
     const fixed = validateStroke({ t: "pen", c: "#ABC", w: 4, o: 1, p: P }) as Extract<Stroke, { p: string }>;
     const first = pointsOf(fixed);

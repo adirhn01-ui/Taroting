@@ -1,0 +1,45 @@
+/* The brush-size circle (ink-cursor.ts), in the image and PDF editors.
+
+   It sits over picture or page content of any colour, so like the
+   checkerboard it is content-neutral rather than theme-derived: a white ring
+   with a dark hairline either side reads on black, on white and on everything
+   between. The centre dot marks where the mark starts, at every size. */
+.ink-cursor {
+  position: absolute;
+  left: 0;
+  top: 0;
+  box-sizing: border-box;
+  border-radius: 50%;
+  border: 1px solid rgba(255, 255, 255, 0.9);
+  box-shadow:
+    0 0 0 1px rgba(0, 0, 0, 0.55),
+    inset 0 0 0 1px rgba(0, 0, 0, 0.55);
+  pointer-events: none;
+  will-change: transform;
+}
+.ink-cursor::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 3px;
+  height: 3px;
+  transform: translate(-50%, -50%);
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.95);
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.55);
+}
+/* Too small to read as a circle: the dot alone. The border stays (transparent)
+   so the box, and the dot in its middle, keep their place. */
+.ink-cursor--tiny {
+  border-color: transparent;
+  box-shadow: none;
+}
+/* The PDF editor's circle lives on <body>, over the scrolling page strip. */
+.ink-cursor--fixed {
+  position: fixed;
+  z-index: var(--z-stage-overlay);
+}
+.ink-cursor[hidden] {
+  display: none;
+}

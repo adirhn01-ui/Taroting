@@ -12,9 +12,10 @@
 // padding, so a valid `p` is always a positive multiple of 16 characters and
 // the Rust side can check its shape without decoding it.
 
-import type { InkKind, ShapeKind, Stroke } from "../core/types";
+import type { InkKind, ShapeKind, ShapeLook, Stroke } from "../core/types";
 import { STROKE_CHUNK } from "../core/types";
 import { normalizeHexColor } from "../core/session";
+import { cleanShapeLook } from "../core/shape-look";
 export { STROKE_CHUNK };
 
 /** Bytes per point: three little-endian Float32s. */
@@ -304,6 +305,8 @@ function checkedPoints(p: unknown): Float32Array | null {
  *  - `p` (ink and erase) must decode (`decodePoints`) and hold at most
  *    MAX_STROKE_POINTS points.
  *  - `a` / `b` (shapes) must be finite pairs within ±1e7.
+ *  - `o` / `f` / `d` / `r` (shapes, 0.9.6) go through `cleanShapeLook`: a
+ *    bad or default value is dropped, never the shape.
  *
  *  Returns `raw` ITSELF when it is already exactly clean (nothing repaired, no
  *  extra key), so a healthy project keeps every stroke's identity — and with
@@ -350,8 +353,14 @@ export function validateStroke(raw: unknown): Stroke | null {
     const a = o.a;
     const b = o.b;
     if (!validPair(a) || !validPair(b)) return null;
-    if (keys === 5 && c === o.c) return raw as Stroke;
-    return { t: t as ShapeKind, c, w, a: [a[0], a[1]], b: [b[0], b[1]] };
+    // 0.9.6 look fields: a bad one is dropped and the shape kept. A shape whose
+    // every key is already clean (an old 5-key shape among them) comes back as
+    // the same object.
+    const look = cleanShapeLook(o, t);
+    const lookKeys = Object.keys(look) as (keyof ShapeLook)[];
+    const same = keys === 5 + lookKeys.length && c === o.c && lookKeys.every((k) => o[k] === look[k]);
+    if (same) return raw as Stroke;
+    return { t: t as ShapeKind, c, w, a: [a[0], a[1]], b: [b[0], b[1]], ...look };
   }
 
   return null;

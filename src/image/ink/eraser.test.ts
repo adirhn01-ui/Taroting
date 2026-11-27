@@ -49,6 +49,24 @@ describe("strokeHit", () => {
     expect(strokeHit({ ...arrow, t: "line" }, 83, 9, 83, 9, 1)).toBe(false);
   });
 
+  it("hits a FILLED rect or ellipse anywhere on its fill", () => {
+    const rect: Stroke = { t: "rect", c: "#e5484d", w: 2, a: [100, 60], b: [0, 0], f: "#00ff00" };
+    // a tap at the centre, far from the outline
+    expect(strokeHit(rect, 50, 30, 50, 30, 1)).toBe(true);
+    // the same rect unfilled is only its outline
+    expect(strokeHit({ t: "rect", c: "#e5484d", w: 2, a: [100, 60], b: [0, 0] }, 50, 30, 50, 30, 1)).toBe(false);
+    // a sweep that starts inside counts; one that stays outside does not
+    expect(strokeHit(rect, 40, 30, 60, 30, 1)).toBe(true);
+    expect(strokeHit(rect, 50, 130, 50, 80, 1)).toBe(false);
+    const ell: Stroke = { t: "ellipse", c: "#e5484d", w: 2, a: [0, 0], b: [100, 60], f: "#00ff00" };
+    expect(strokeHit(ell, 50, 30, 50, 30, 0)).toBe(true);
+    // inside the ellipse's box but outside its rim (and away from the outline)
+    expect(strokeHit(ell, 6, 6, 6, 6, 0)).toBe(false);
+    // a fill on a line means nothing
+    const line = { t: "line", c: "#e5484d", w: 2, a: [0, 0], b: [100, 60], f: "#00ff00" } as Stroke;
+    expect(strokeHit(line, 80, 10, 80, 10, 1)).toBe(false);
+  });
+
   it("never picks an erase stroke (removing one would bring back what it cut)", () => {
     const erase: Stroke = { t: "erase", w: 20, p: pts(10, 40, 1, 90, 40, 1) };
     expect(strokeHit(erase, 50, 40, 50, 40, 5)).toBe(false);
