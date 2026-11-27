@@ -573,6 +573,66 @@ describe("Reset one shortcut", () => {
   });
 });
 
+/* ---------------- Check spelling ---------------- */
+
+describe("Check spelling", () => {
+  /** The card (section) an element sits in. */
+  const cardOf = (el: El): El => {
+    let n: El | null = el;
+    while (n && n.tagName !== "SECTION") n = n.parentNode;
+    if (!n) throw new Error("not inside a card");
+    return n;
+  };
+
+  it("is a switch of its own, on by default, in a Typing card before Performance", async () => {
+    mount();
+    await flush();
+    const sw = q("#settings-spellcheck");
+    expect(sw.tagName).toBe("INPUT");
+    expect(sw.getAttribute("type")).toBe("checkbox");
+    expect(sw.hasAttribute("checked")).toBe(true);
+    const rowEl = sw.parentNode!;
+    expect(rowEl.querySelector(".settings__row-label")!.textContent).toBe("Check spelling");
+    expect(rowEl.querySelector(".settings__hint")!.textContent).toBe(
+      "Underline misspelled words in text boxes. Right-click a word for suggestions.",
+    );
+    const card = cardOf(sw);
+    expect(card.querySelector(".settings__section-head")!.textContent).toBe("Typing");
+    // One switch in its card, and a card of its own (not inside Performance).
+    expect(card.querySelectorAll("input")).toHaveLength(1);
+    const cards = inner().children.filter((c) => c.tagName === "SECTION");
+    const perf = cards.indexOf(cardOf(q("#settings-hwaccel")));
+    expect(cards.indexOf(card)).toBe(perf - 1);
+  });
+
+  it("writes spellCheck: false when turned off, and the re-render shows it off", async () => {
+    mount();
+    await flush();
+    const sw = q("#settings-spellcheck");
+    sw.checked = false;
+    sw.fire("change");
+    expect(m.writes).toEqual([{ spellCheck: false }]);
+    await flush();
+    expect(settingsStore.get().spellCheck).toBe(false);
+    // A fresh node (the markup is rebuilt), unchecked.
+    expect(q("#settings-spellcheck")).not.toBe(sw);
+    expect(q("#settings-spellcheck").hasAttribute("checked")).toBe(false);
+  });
+
+  it("shows off when the stored setting is off, and turns back on", async () => {
+    settingsStore.set({ ...settingsStore.get(), spellCheck: false });
+    mount();
+    await flush();
+    const sw = q("#settings-spellcheck");
+    expect(sw.hasAttribute("checked")).toBe(false);
+    sw.checked = true;
+    sw.fire("change");
+    expect(m.writes).toEqual([{ spellCheck: true }]);
+    await flush();
+    expect(q("#settings-spellcheck").hasAttribute("checked")).toBe(true);
+  });
+});
+
 describe("Clear cache, armed", () => {
   it("is not painted destructive red", async () => {
     mount();

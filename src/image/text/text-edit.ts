@@ -40,6 +40,7 @@ import {
   withRunsKey,
 } from "../../core/gen-text-runs";
 import { clearRunFields, normalizeRuns, runsEqual } from "../../core/pdf-runs";
+import { applySpellCheck } from "../../core/spell-check";
 import type { PdfTextRun, ProjectFile } from "../../core/types";
 import {
   dataOf,
@@ -222,7 +223,8 @@ export function openTextEditor(o: OpenTextOpts): TextEditor | null {
   div.setAttribute("aria-multiline", "true");
   div.setAttribute("aria-label", "Text");
   div.setAttribute("dir", "ltr");
-  div.spellcheck = false;
+  // typed content: follows Settings' "Check spelling"
+  applySpellCheck(div);
   div.dataset.track = trackId;
   div.textContent = start.text;
 

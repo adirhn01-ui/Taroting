@@ -634,3 +634,28 @@ describe("the inspector's text section", () => {
     expect(btn.title).toBe("Type in this text on the canvas");
   });
 });
+
+const { settingsStore } = await import("../../core/session");
+
+describe("Check spelling", () => {
+  const saved = settingsStore.get();
+  afterEach(() => settingsStore.set(saved));
+
+  it("the text being typed follows the setting each time it is opened", () => {
+    // Off first: the fake element starts with spellcheck = true, so a missing
+    // call would pass an "on" check by itself.
+    settingsStore.set({ ...saved, spellCheck: false });
+    const t = setup();
+    const off = open(t);
+    expect(off.div.spellcheck).toBe(false);
+    off.key("Escape");
+    expect(off.ed.closed).toBe(true);
+
+    settingsStore.set({ ...saved, spellCheck: true });
+    const on = open(t);
+    expect(on.div).not.toBe(off.div);
+    expect(on.div.spellcheck).toBe(true);
+    on.key("Escape");
+    expect(on.ed.closed).toBe(true);
+  });
+});

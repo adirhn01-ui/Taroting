@@ -21,6 +21,7 @@
 // coalesces into a frame, a settle timer only while zooming.
 
 import "./view.css";
+import { applySpellCheck } from "../../core/spell-check";
 import { Store } from "../../core/store";
 import type { PdfRotation } from "../../core/types";
 import type {
@@ -565,6 +566,9 @@ export function createPdfView(opts: PdfViewOptions): PdfViewExt {
     if (list.length === 0) return;
     const div = document.createElement("div");
     div.className = "annotationLayer";
+    // Fill forms fields are typed content: they follow Check spelling. pdf.js
+    // gives its inputs no spellcheck of their own, so they inherit this.
+    if (forms) applySpellCheck(div);
     // Internal links are href="#" with an onclick that returns false, which
     // covers Shift/Ctrl-click; a middle click is an auxclick that never runs
     // onclick and would open the app's page in a new window.

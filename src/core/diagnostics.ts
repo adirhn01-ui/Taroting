@@ -753,6 +753,9 @@ export function buildReport(ctx: ReportContext): string {
     out.push(row("Hardware accel", onOff(s.hardwareAccel)));
     out.push(row("Proxy media", onOff(s.proxyMedia)));
     out.push(row("Snap guides", onOff(s.snapCenterGuides)));
+    // The switch's own name. Read the way core/spell-check.ts reads it (only a
+    // real `false` is off), so the report says what the text boxes do.
+    out.push(row("Check spelling", onOff(s.spellCheck !== false)));
     // A fixed word either way: the report never echoes a raw settings string.
     // The label stays inside LABEL_W — a longer one would glue straight onto
     // the value, since padEnd cannot shorten.

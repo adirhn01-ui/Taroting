@@ -521,6 +521,17 @@ describe("buildReport", () => {
     expect(buildReport(baseCtx({ settings: makeSettings() }))).toContain("Ink colors      0\n");
   });
 
+  it("says whether Check spelling is on, as its own padded line", () => {
+    // Both values, each with the other's line absent, so a row that ignored
+    // the setting (or printed the default) fails one of the two halves.
+    const on = buildReport(baseCtx({ settings: makeSettings() }));
+    expect(on).toContain("Check spelling  on\n");
+    expect(on).not.toContain("Check spelling  off");
+    const off = buildReport(baseCtx({ settings: makeSettings({ spellCheck: false }) }));
+    expect(off).toContain("Check spelling  off\n");
+    expect(off).not.toContain("Check spelling  on");
+  });
+
   it("says where a file opened from File Explorer lands, as its own padded line", () => {
     // "editor" first: it is NOT the default, so a row that ignored the setting
     // and printed DEFAULT_SETTINGS.openWith fails here. The exact line (label,
