@@ -2033,7 +2033,13 @@ export async function runImageBlocks(ctx: ImageCtx): Promise<void> {
           2_000,
           () => `the colour picker (${onScreen()})`,
         );
-        await until(() => document.activeElement === sv, 500, () => `focus on the picker's square (focus is on ${describeEl(document.activeElement)})`);
+        // The picker opens on its hex field, the value selected, ready to type over.
+        const hexField = await until(() => $<HTMLInputElement>(".cp__hex"), 500, () => "the picker's hex field");
+        await until(
+          () => document.activeElement === hexField && hexField.selectionStart === 0 && hexField.selectionEnd === hexField.value.length,
+          500,
+          () => `focus on the picker's hex field (focus is on ${describeEl(document.activeElement)})`,
+        );
 
         // Preview a colour that shares no channel with the one it opened on,
         // so a commit on the way out could not pass for a cancel.

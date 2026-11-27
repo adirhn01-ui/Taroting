@@ -154,7 +154,19 @@ export class FakeEl {
     this.removed = true;
   }
   focus(): void {}
+  blur(): void {}
   select(): void {}
+  /** Attributes (the shared colour button writes its aria state this way). */
+  attrs = new Map<string, string>();
+  setAttribute(name: string, value: string): void {
+    this.attrs.set(name, String(value));
+  }
+  getAttribute(name: string): string | null {
+    return this.attrs.get(name) ?? null;
+  }
+  removeAttribute(name: string): void {
+    this.attrs.delete(name);
+  }
   /** A canvas context that measures like a real one: an alias names a font
    *  whose face is only used once it is READY; until then (and for any other
    *  family) the fallback draws, 10 px per character. The ready font is 30. */

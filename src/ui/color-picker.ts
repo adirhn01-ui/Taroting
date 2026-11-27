@@ -634,7 +634,11 @@ export function openColorPicker(opts: ColorPickerOptions): ColorPickerHandle {
 
   paint(true);
   place(el, opts.anchor);
-  sv.focus({ preventScroll: true });
+  // The hex field takes the keyboard first, its text selected: a code can be
+  // typed or pasted at once, the eyedropper is the next Tab stop, and the
+  // square is a Shift+Tab away.
+  hex.focus({ preventScroll: true });
+  hex.select();
 
   return { close: () => dismiss(false) };
 }

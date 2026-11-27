@@ -31,10 +31,9 @@ import "../../editor/inspector/inspector.css";
 import "./marks/marks.css";
 import type { FontFamily, FontId, PdfAnnot, ProjectFile, ShapeKind } from "../../core/types";
 import { isFontId, isLegacyFont } from "../../core/font-id";
-import { describeError } from "../../core/ipc";
 import { mountFontPicker, onFontsChanged } from "../../fonts";
-import { INK_COLORS_MAX, normalizeHexColor, settingsStore, updateSettings } from "../../core/session";
-import type { ColorPickerHandle } from "../../ui/color-picker";
+import { normalizeHexColor, settingsStore } from "../../core/session";
+import { inkPresets, mountColorButton, pushRecentColor } from "../../ui/color-button";
 import { toast } from "../../ui/toast";
 import { imgIcon } from "../../image/icons";
 import { clearRunFields, type PdfResolvedStyle, type PdfRunField, type PdfRunPatch } from "../../core/pdf-runs";
@@ -52,33 +51,8 @@ import { selectedMarks } from "./marks/select";
 
 export const FONTS: readonly FontFamily[] = ["Segoe UI", "Arial", "Georgia", "Times New Roman", "Courier New", "Impact"];
 
-/** The image editor's base ink shelf (BASE_INK_COLORS, image/toolbar.ts —
- *  not importable from the PDF chunk). Recents first, these fill to twelve. */
-export const BASE_INK_COLORS: readonly string[] = [
-  "#000000", "#ffffff", "#7f7f7f", "#e5484d", "#f76b15", "#ffd400",
-  "#30a46c", "#12a594", "#0090ff", "#6e56cf", "#d6409f", "#8e4e1d",
-];
-const PRESET_ROW = 12;
-
-/** Recent colours (newest first) then the base shelf, deduped, twelve
- *  (image/toolbar.ts inkPresets). */
-export function inkPresets(recent: readonly string[]): string[] {
-  const out: string[] = [];
-  for (const raw of [...recent.slice(0, INK_COLORS_MAX), ...BASE_INK_COLORS]) {
-    const c = normalizeHexColor(raw, "");
-    if (c !== "" && !out.includes(c)) out.push(c);
-    if (out.length === PRESET_ROW) break;
-  }
-  return out;
-}
-
-/** `hex` first in the recents (deduped, ≤ six), or null when already first
- *  (image/toolbar.ts withRecent). */
-export function withRecent(recent: readonly string[], hex: string): string[] | null {
-  const c = normalizeHexColor(hex, "");
-  if (c === "" || recent[0] === c) return null;
-  return [c, ...recent.filter((x) => x !== c)].slice(0, INK_COLORS_MAX);
-}
+/** The shared ink shelf and recents (one copy for every editor's colour rows). */
+export { BASE_INK_COLORS, inkPresets, withRecent } from "../../ui/color-button";
 
 type ColorKey = keyof PdfToolState["colors"];
 type SizeKey = keyof PdfToolState["sizes"];
@@ -394,9 +368,6 @@ export const inspectorPart: PdfEditorPart = (ctx: PdfEditorCtx, hosts) => {
   let cleanup: (() => void)[] = [];
   let syncs: (() => void)[] = [];
   let builtKey: string | null = null;
-  let picker: ColorPickerHandle | null = null;
-  let unregisterPicker: (() => void) | null = null;
-  let pickerLoading = false;
   const gestures = createGestures(session, () => ctx.holdAutosave());
 
   const el = <K extends keyof HTMLElementTagNameMap>(tag: K, cls?: string, text?: string): HTMLElementTagNameMap[K] => {
@@ -540,7 +511,11 @@ export const inspectorPart: PdfEditorPart = (ctx: PdfEditorCtx, hosts) => {
   const endWrite = (g: Gesture | null, patch: Record<string, unknown> | null, look?: TextBoxLook): void => {
     g?.commit();
     if (patch && !(ranged() && !look && runPatchOf(patch))) mirrorTool(patch, look);
-    editing()?.refocus();
+    // Not while a colour picker is still up: its hex field has the keyboard
+    // (src/ui/color-picker.ts opens on it), and a second code typed there
+    // would land in the box. Its close runs `end` again, and that refocuses.
+    const pickerUp = typeof document.querySelector === "function" && document.querySelector(".cp") !== null;
+    if (!pickerUp) editing()?.refocus();
   };
   /** one finished edit */
   const finishWrite = (patch: Record<string, unknown>, look?: TextBoxLook): void => {
@@ -559,14 +534,6 @@ export const inspectorPart: PdfEditorPart = (ctx: PdfEditorCtx, hosts) => {
   };
 
   /* ---------- controls ---------- */
-
-  const pushRecent = (hex: string): void => {
-    const next = withRecent(settingsStore.get().inkColors, hex);
-    if (!next) return;
-    void updateSettings({ inkColors: next }).catch((e: unknown) => {
-      toast.error("Couldn't save your recent colors.", { detail: describeError(e), op: "Settings", title: "Save" });
-    });
-  };
 
   interface ColorTarget {
     read(): string;
@@ -606,68 +573,57 @@ export const inspectorPart: PdfEditorPart = (ctx: PdfEditorCtx, hosts) => {
       b.style.background = c;
       on(b, "click", () => {
         t.commit(c);
-        pushRecent(c);
+        pushRecentColor(c);
       });
       swatches.push({ b, c });
       wrap.appendChild(b);
     }
-    const more = el("button", "btn btn--ghost btn--icon btn--sm pdfmk-swatch-more");
-    more.type = "button";
-    more.title = "More colors";
-    more.setAttribute("aria-label", "More colors");
-    more.setAttribute("aria-haspopup", "dialog");
-    const face = el("span", "pdfmk-swatch-face");
-    more.appendChild(face);
-    wrap.appendChild(more);
+    // The hex code, the eyedropper and every other colour sit behind one
+    // button that shows the code itself (src/ui/color-button.ts).
+    // Opened on "None", the picker shows the fallback colour; closing it
+    // untouched (Escape, Done) is no pick, so the row stays at None.
+    let untouchedNone = false;
+    const custom = mountColorButton({
+      // read at every paint and open: a caller's label may follow its state
+      get label() {
+        return t.label;
+      },
+      read: () => (none?.read() ? null : t.read()),
+      defaultValue: t.fallback,
+      presets: () => inkPresets(settingsStore.get().inkColors),
+      recent: true,
+      onOpen: () => {
+        untouchedNone = none?.read() === true;
+      },
+      onPreview: (hex) => {
+        untouchedNone = false;
+        t.preview(hex);
+      },
+      onCommit: (hex) => {
+        // the picker takes its element away before its closing commit
+        const closing = typeof document.querySelector === "function" && document.querySelector(".cp") === null;
+        if (untouchedNone && closing) {
+          t.end();
+          return;
+        }
+        untouchedNone = false;
+        t.preview(hex);
+        t.end();
+      },
+      onClose: () => t.end(),
+      registerOverlay: (close) => ctx.registerOverlay(close),
+      op: "PDF editor",
+    });
+    cleanup.push(() => custom.dispose());
+    wrap.appendChild(custom.el);
     watch(
       () => (none?.read() ? "none" : normalizeHexColor(t.read(), t.fallback)),
       (cur) => {
-        face.style.background = cur === "none" ? "" : cur;
-        face.classList.toggle("pdfmk-swatch-face--none", cur === "none");
+        custom.refresh();
         noneBtn?.setAttribute("aria-pressed", String(cur === "none"));
         for (const s of swatches) s.b.setAttribute("aria-pressed", String(s.c === cur));
       },
     );
-    on(more, "click", () => {
-      more.blur();
-      if (picker) {
-        picker.close();
-        return;
-      }
-      if (pickerLoading) return;
-      const opened = normalizeHexColor(t.read(), t.fallback);
-      pickerLoading = true;
-      import("../../ui/color-picker")
-        .then(({ openColorPicker }) => {
-          pickerLoading = false;
-          if (disposed || picker) return;
-          const handle = openColorPicker({
-            anchor: more,
-            value: opened,
-            defaultValue: t.fallback,
-            label: t.label,
-            presets: inkPresets(settingsStore.get().inkColors),
-            onPreview: (hex) => t.preview(hex),
-            onCommit: (hex) => {
-              t.preview(hex);
-              t.end();
-              if (normalizeHexColor(hex, "") !== opened) pushRecent(hex);
-            },
-            onClose: () => {
-              if (picker === handle) picker = null;
-              t.end();
-              unregisterPicker?.();
-              unregisterPicker = null;
-            },
-          });
-          picker = handle;
-          unregisterPicker = ctx.registerOverlay(() => handle.close());
-        })
-        .catch((e: unknown) => {
-          pickerLoading = false;
-          toast.error("Couldn't open the color picker.", { detail: describeError(e), op: "PDF editor" });
-        });
-    });
     return wrap;
   }
 
@@ -1199,7 +1155,6 @@ export const inspectorPart: PdfEditorPart = (ctx: PdfEditorCtx, hosts) => {
 
   function teardown(): void {
     gestures.flush();
-    picker?.close();
     for (const fn of cleanup) fn();
     cleanup = [];
     syncs = [];
