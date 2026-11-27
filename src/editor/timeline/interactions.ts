@@ -878,9 +878,17 @@ export function attachInteractions(tl: TimelineController): () => void {
       // does, so whatever a lane item comes to read, it reads the truth.
       tl.select(null);
       tl.laneMenu(hit.track, e.clientX, e.clientY);
+    } else if (hit.type === "empty") {
+      e.preventDefault();
+      // Same order as the lane branch: drop the selection first, so the menu's
+      // Close gaps reads "nothing selected" and acts on every layer. "empty" is
+      // every row no lane paints: below the last lane and the thin gap rows
+      // between lanes, all of it empty timeline space.
+      tl.select(null);
+      tl.emptyMenu(e.clientX, e.clientY);
     }
-    // ruler / empty: no menu is opened, so there is nothing to disambiguate and
-    // the selection is left alone. The ruler deliberately keeps it on left click
+    // ruler: no menu is opened, so there is nothing to disambiguate and the
+    // selection is left alone. The ruler deliberately keeps it on left click
     // too — scrubbing is not a deselect gesture.
   };
 

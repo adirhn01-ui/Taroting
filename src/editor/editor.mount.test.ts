@@ -10,7 +10,7 @@
 // are the real ones.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { Clip, MediaInfo, MediaRef, ProjectFile } from "../core/types";
+import type { Clip, MediaInfo, MediaRef, ProjectFile, Track } from "../core/types";
 import type { InspectorHandle } from "./inspector/inspector";
 
 const m = vi.hoisted(() => ({
@@ -24,7 +24,7 @@ const m = vi.hoisted(() => ({
   shortcutsAttached: 0,
   shortcutsDetached: 0,
   closeTaskUnreg: 0,
-  menu: [] as { label: string; onSelect: () => void }[],
+  menu: [] as { label: string; onSelect: () => void; disabled?: boolean; title?: string }[],
   toasts: {
     info: [] as string[],
     error: [] as string[],
@@ -56,7 +56,11 @@ const m = vi.hoisted(() => ({
   errorOpts: [] as unknown[],
   timeline: null as unknown as {
     renders: number;
-    deps: { onClipMenu(c: Clip, x: number, y: number): void };
+    deps: {
+      onClipMenu(c: Clip, x: number, y: number): void;
+      onLaneMenu(t: Track, x: number, y: number): void;
+      onEmptyMenu(x: number, y: number): void;
+    };
   },
   overlayCtx: null as unknown as {
     selection: { get(): string | null; set(v: string | null): void };
@@ -130,7 +134,7 @@ vi.mock("../core/shortcuts", async (importOriginal) => ({
   },
 }));
 vi.mock("../ui/menu", () => ({
-  showMenu: (_x: number, _y: number, items: { label: string; onSelect: () => void }[]) => {
+  showMenu: (_x: number, _y: number, items: typeof m.menu) => {
     m.menu = items;
   },
   closeMenu: () => {},
@@ -316,7 +320,17 @@ vi.mock("./timeline/timeline", () => ({
 }));
 
 import { escapeHtml } from "../core/format";
-import { addMedia, createProject, findClip, insertClip, makeClip, removeClip, updateClip } from "../core/project";
+import {
+  addAudioTrack,
+  addMarkerAt,
+  addMedia,
+  createProject,
+  findClip,
+  insertClip,
+  makeClip,
+  removeClip,
+  updateClip,
+} from "../core/project";
 import { currentSession, type ProjectSession } from "../core/session";
 import { mountEditor } from "./editor";
 
@@ -1107,6 +1121,133 @@ describe("the overlay gesture seams", () => {
     expect(m.overlayCtx.playbackUrl!(text)).toBeNull();
     m.media.status.set({});
     expect(m.overlayCtx.playbackUrl!(fx.media)).toBeNull();
+  });
+});
+
+describe("Close gaps", () => {
+  /** V1: `a` at 1 s and `b` at 5 s (2 s each); A1: `s` at 6 s (3 s); markers
+   *  at 4 and 8. Empty time on every layer: 0-1 and 3-5. */
+  function gaps(): { project: ProjectFile } {
+    let p = createProject("Gaps");
+    const v = addMedia(p, videoInfo("D:/clips/harbour.mp4"));
+    p = v.project;
+    const a = addMedia(p, videoInfo("D:/clips/tide.wav", { kind: "audio", width: undefined, height: undefined }));
+    p = a.project;
+    const at = addAudioTrack(p);
+    p = at.project;
+    const v1 = p.timeline.tracks[0]!.id;
+    const clip = (media: MediaRef, id: string, start: number, dur: number): Clip => ({
+      ...makeClip(media, start),
+      id,
+      srcOut: dur,
+    });
+    p = insertClip(p, v1, clip(v.media, "a", 1, 2));
+    p = insertClip(p, v1, clip(v.media, "b", 5, 2));
+    p = insertClip(p, at.trackId, clip(a.media, "s", 6, 3));
+    p = addMarkerAt(p, 4).project;
+    p = addMarkerAt(p, 8, 2).project;
+    return { project: p };
+  }
+  const startOf = (s: ProjectSession, id: string): number => findClip(s.project, id)!.clip.timelineStart;
+  const markers = (s: ProjectSession): number[] => (s.project.timeline.markers ?? []).map((x) => x.t);
+  const item = (label: string) => m.menu.find((i) => i.label === label);
+  /** A layout with no empty time anywhere: one clip at 0:00. */
+  function tight(): ProjectFile {
+    const fx = fixture();
+    return updateClip(fx.project, fx.clip.id, (c) => ({ ...c, timelineStart: 0 }));
+  }
+
+  it("the shortcut with nothing selected removes the empty time in one undo step", async () => {
+    const { session } = await mount(gaps().project);
+    m.keys.get("closeGaps")!();
+    expect(["a", "b", "s"].map((id) => startOf(session, id))).toEqual([0, 2, 3]);
+    expect(markers(session)).toEqual([2, 5]);
+    m.keys.get("undo")!();
+    expect(["a", "b", "s"].map((id) => startOf(session, id))).toEqual([1, 5, 6]);
+    expect(markers(session)).toEqual([4, 8]);
+    // No second step was pushed: a further undo has nothing left to take back.
+    expect(session.history.canUndo).toBe(false);
+  });
+
+  it("with a clip selected only that clip moves, and it stays selected", async () => {
+    const { session } = await mount(gaps().project);
+    m.overlayCtx.selection.set("b");
+    m.keys.get("closeGaps")!();
+    expect(["a", "b", "s"].map((id) => startOf(session, id))).toEqual([1, 3, 6]);
+    expect(markers(session)).toEqual([4, 8]);
+    expect(m.overlayCtx.selection.get()).toBe("b");
+  });
+
+  it("nothing to close is an info toast, not an undo step", async () => {
+    const { session } = await mount(tight());
+    const before = session.project;
+    m.keys.get("closeGaps")!();
+    expect(m.toasts.info).toEqual(["No gaps to close."]);
+    expect(session.project).toBe(before);
+    expect(session.history.canUndo).toBe(false);
+    m.toasts.info = [];
+    // The first clip of its layer, already at 0:00.
+    m.overlayCtx.selection.set(session.project.timeline.tracks[0]!.clips[0]!.id);
+    m.keys.get("closeGaps")!();
+    expect(m.toasts.info).toEqual(["No gap before this clip."]);
+    expect(session.project).toBe(before);
+  });
+
+  it("the clip menu offers Close gaps after Split at playhead, disabled when nothing is before it", async () => {
+    const { session } = await mount(gaps().project);
+    m.timeline.deps.onClipMenu(findClip(session.project, "b")!.clip, 10, 10);
+    expect(m.menu.map((i) => i.label)).toEqual([
+      "Copy",
+      "Split at playhead",
+      "Close gaps",
+      "Replace media",
+      "Delete",
+      "Ripple delete",
+    ]);
+    expect(item("Close gaps")!.disabled).toBe(false);
+    expect(item("Close gaps")!.title).toBeUndefined();
+  });
+
+  it("the clip menu's Close gaps is disabled, with its reason, for a clip with no gap before it", async () => {
+    const { session } = await mount(tight());
+    m.timeline.deps.onClipMenu(session.project.timeline.tracks[0]!.clips[0]!, 10, 10);
+    expect(item("Close gaps")!.disabled).toBe(true);
+    expect(item("Close gaps")!.title).toBe("No gap before this clip");
+  });
+
+  it("the clip menu's Close gaps packs THAT clip even if the selection changed after the menu opened", async () => {
+    const { session } = await mount(gaps().project);
+    m.overlayCtx.selection.set("b");
+    m.timeline.deps.onClipMenu(findClip(session.project, "b")!.clip, 10, 10);
+    m.overlayCtx.selection.set(null);
+    item("Close gaps")!.onSelect();
+    expect(["a", "b", "s"].map((id) => startOf(session, id))).toEqual([1, 3, 6]);
+    expect(markers(session)).toEqual([4, 8]);
+  });
+
+  it("the lane menu's first item is Close gaps for every layer, disabled when there is no empty time", async () => {
+    const { session } = await mount(gaps().project);
+    m.timeline.deps.onLaneMenu(session.project.timeline.tracks[0]!, 10, 10);
+    expect(m.menu.map((i) => i.label)).toEqual(["Close gaps", "Delete layer V1"]);
+    expect(m.menu[0]!.disabled).toBe(false);
+    m.menu[0]!.onSelect();
+    expect(["a", "b", "s"].map((id) => startOf(session, id))).toEqual([0, 2, 3]);
+
+    m.timeline.deps.onLaneMenu(session.project.timeline.tracks[0]!, 10, 10);
+    expect(m.menu[0]!.label).toBe("Close gaps");
+    expect(m.menu[0]!.disabled).toBe(true);
+    expect(m.menu[0]!.title).toBe("No gaps to close");
+  });
+
+  it("the empty-space menu has exactly one item, Close gaps, and it runs the all-layers rule even with a clip selected", async () => {
+    const { session } = await mount(gaps().project);
+    m.overlayCtx.selection.set("b");
+    m.timeline.deps.onEmptyMenu(10, 10);
+    expect(m.menu.map((i) => i.label)).toEqual(["Close gaps"]);
+    expect(m.menu[0]!.disabled).toBe(false);
+    m.menu[0]!.onSelect();
+    expect(["a", "b", "s"].map((id) => startOf(session, id))).toEqual([0, 2, 3]);
+    expect(markers(session)).toEqual([2, 5]);
   });
 });
 

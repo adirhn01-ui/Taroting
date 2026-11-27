@@ -34,6 +34,7 @@ import {
   videoTracks,
 } from "../core/project";
 import { registerCloseTask } from "../core/app-close";
+import { closeGaps as applyCloseGaps } from "../core/close-gaps";
 import { ProjectSession, currentSession, settingsStore, updateSettings } from "../core/session";
 import { ShortcutManager } from "../core/shortcuts";
 import { Store } from "../core/store";
@@ -53,6 +54,7 @@ import type {
 } from "../core/types";
 import { icon } from "../ui/icons";
 import { closeMenu, showMenu } from "../ui/menu";
+import type { MenuItem } from "../ui/menu";
 import { toast } from "../ui/toast";
 import { openExportDialog } from "./export/export-dialog";
 import { mountInspector } from "./inspector/inspector";
@@ -578,6 +580,7 @@ function buildEditor(
     snapEnabled: () => snapOn,
     onClipMenu: (clip, clientX, clientY) => openClipMenu(clip, clientX, clientY),
     onLaneMenu: (track, clientX, clientY) => openLaneMenu(track, clientX, clientY),
+    onEmptyMenu: (clientX, clientY) => openEmptyMenu(clientX, clientY),
   });
   teardown.add(() => timeline.dispose());
 
@@ -657,6 +660,17 @@ function buildEditor(
     timeline.requestRender();
   };
 
+  // Close gaps for `ids` (empty = every layer). A no-op says so instead of
+  // doing nothing silently: the shortcut has no other feedback.
+  function closeGapsFor(ids: ReadonlySet<string>): void {
+    const before = session.project;
+    commit((p) => applyCloseGaps(p, ids));
+    if (session.project === before) toast.info(ids.size > 0 ? "No gap before this clip." : "No gaps to close.");
+  }
+  // Whether Close gaps would change anything; read once when a menu opens.
+  const gapsToClose = (ids: ReadonlySet<string>): boolean =>
+    applyCloseGaps(session.project, ids) !== session.project;
+
   function clipUnderPlayhead(): Clip | null {
     const t = engine.time;
     const p = session.project;
@@ -690,6 +704,12 @@ function buildEditor(
       if (!id) return;
       select(null);
       commit((p) => rippleDelete(p, id));
+    },
+    // The selected clip moves back (and stays selected); with none, every
+    // layer's empty time goes.
+    closeGaps(): void {
+      const sel = selectedClipId();
+      closeGapsFor(new Set(sel !== null && findClip(session.project, sel) ? [sel] : []));
     },
     copy(): void {
       const id = selectedClipId();
@@ -813,9 +833,17 @@ function buildEditor(
   function openClipMenu(clip: Clip, clientX: number, clientY: number): void {
     const t = engine.time;
     const insideClip = t > clip.timelineStart + 1e-6 && t < clipEnd(clip) - 1e-6;
+    // The item acts on THIS clip, whatever the selection is when it is picked.
+    const packable = gapsToClose(new Set([clip.id]));
     showMenu(clientX, clientY, [
       { label: "Copy", onSelect: () => actions.copy() },
       { label: "Split at playhead", disabled: !insideClip, onSelect: () => actions.split() },
+      {
+        label: "Close gaps",
+        disabled: !packable,
+        title: packable ? undefined : "No gap before this clip",
+        onSelect: () => closeGapsFor(new Set([clip.id])),
+      },
       {
         label: "Replace media",
         onSelect: () =>
@@ -853,6 +881,7 @@ function buildEditor(
     const label = laneLabelOf(track);
     const isSoleVideo = track.kind === "video" && videoTracks(session.project).length < 2;
     showMenu(clientX, clientY, [
+      closeGapsItem(),
       {
         label: `Delete layer ${label}`,
         danger: true,
@@ -870,6 +899,24 @@ function buildEditor(
         },
       },
     ]);
+  }
+
+  // The all-layers Close gaps item of the lane and empty-space menus. The
+  // timeline cleared the selection before opening either, and the item passes
+  // an empty set anyway.
+  function closeGapsItem(): MenuItem {
+    const any = gapsToClose(new Set());
+    return {
+      label: "Close gaps",
+      disabled: !any,
+      title: any ? undefined : "No gaps to close",
+      onSelect: () => closeGapsFor(new Set()),
+    };
+  }
+
+  // Right-click on empty timeline space (below or between lanes).
+  function openEmptyMenu(clientX: number, clientY: number): void {
+    showMenu(clientX, clientY, [closeGapsItem()]);
   }
 
   /* ---------------- transport ---------------- */
@@ -1990,6 +2037,7 @@ function buildEditor(
   bind("split", () => actions.split());
   bind("delete", () => actions.remove());
   bind("rippleDelete", () => actions.ripple());
+  bind("closeGaps", () => actions.closeGaps());
   bind("undo", () => actions.undo());
   bind("redo", () => actions.redo());
   bind("redoAlt", () => actions.redo());

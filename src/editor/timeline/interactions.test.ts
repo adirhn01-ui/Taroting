@@ -272,6 +272,9 @@ function harness(initial: ProjectFile): Harness {
     laneMenu(t: Track) {
       log.push(`laneMenu:${t.id}`);
     },
+    emptyMenu() {
+      log.push("emptyMenu");
+    },
     scrollLanesTo(px: number) {
       setLaneScroll(clampLaneScroll(current, px, VIEW_H));
     },
@@ -364,11 +367,19 @@ describe("lane context menu and the selection under it", () => {
     expect(h.log).toEqual([]);
   });
 
-  it("leaves the selection alone below the last lane, which also opens no menu", () => {
+  it("right-click below the last lane clears the selection, then opens the empty-space menu", () => {
     const h = (active = harness(project(1)));
     // 1 video lane: everything past RULER_H + LANE_GAP + VIDEO_LANE_H is empty.
     h.context(200, RULER_H + LANE_GAP + VIDEO_LANE_H + 20);
-    expect(h.log).toEqual([]);
+    // Deselect first, so the menu's Close gaps reads "nothing selected".
+    expect(h.log).toEqual(["select:null", "emptyMenu"]);
+  });
+
+  it("the gap row between two lanes is empty space too", () => {
+    const h = (active = harness(project(2)));
+    // Inside the LANE_GAP rows between lane 0's bottom and lane 1's top.
+    h.context(200, RULER_H + LANE_GAP + VIDEO_LANE_H + 1);
+    expect(h.log).toEqual(["select:null", "emptyMenu"]);
   });
 });
 
@@ -383,7 +394,7 @@ describe("a hit lands on the surface that is painted there", () => {
   const SCROLL_LANE0_FLUSH = RULER_H + LANE_GAP + VIDEO_LANE_H - RULER_H; // 64
 
   /** What the context menu reveals about the hit: a lane id, or null for the
-   *  ruler and for empty space (neither opens a menu). */
+   *  ruler and for empty space (neither opens a lane menu). */
   function hitTrackAt(h: Harness, y: number): string | null {
     const before = h.log.length;
     h.context(200, y);

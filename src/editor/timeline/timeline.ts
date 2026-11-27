@@ -37,6 +37,8 @@ export interface TimelineDeps {
   onClipMenu(clip: Clip, clientX: number, clientY: number): void;
   /** Open the lane context menu at a viewport (client) position. */
   onLaneMenu(track: Track, clientX: number, clientY: number): void;
+  /** Open the menu for empty timeline space (below or between lanes). */
+  onEmptyMenu(clientX: number, clientY: number): void;
 }
 
 const MIN_PX_PER_SEC = 0.5;
@@ -348,6 +350,10 @@ export class TimelineController {
   /** Delegate to the editor to build a lane (layer) context menu. */
   laneMenu(track: Track, clientX: number, clientY: number): void {
     this.deps.onLaneMenu(track, clientX, clientY);
+  }
+  /** Delegate to the editor to build the empty-space context menu. */
+  emptyMenu(clientX: number, clientY: number): void {
+    this.deps.onEmptyMenu(clientX, clientY);
   }
   setDrag(drag: DragState, guide: number | null): void {
     this.drag = drag;
