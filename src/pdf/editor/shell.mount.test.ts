@@ -158,6 +158,12 @@ vi.mock("./forms", () => ({
   },
 }));
 vi.mock("./export-dialog", () => ({ openPdfExportDialog: (_ctx: unknown, opts?: unknown) => void h.exports.push(opts ?? null) }));
+// The Insert pages chooser answers "every page" (its own tests are
+// page-picker.test.ts and page-picking.mount.test.ts).
+vi.mock("./page-picker", () => ({
+  askPdfPages: async (_host: unknown, files: readonly { doc: { numPages: number } }[]) =>
+    files.map((f) => Array.from({ length: f.doc.numPages }, (_, i) => i)),
+}));
 vi.mock("../view", async () => {
   const { Store } = await import("../../core/store");
   const fail = (kind: string): Error => Object.assign(new Error(kind), { kind, retry: false });
@@ -725,15 +731,15 @@ describe("the page panel", () => {
     await m.handle.dispose();
   });
 
-  it("Extract pages and Export page as image open the export dialog on that page", async () => {
+  it("Extract pages and Export page as image open the export dialog on the chosen pages", async () => {
     const m = await mount();
     m.rail.opts.onContextMenu([2], { clientX: 5, clientY: 5 });
     const items = h.menus.pop()!;
     items.find((i) => i.label === "Extract pages")!.onSelect();
     items.find((i) => i.label === "Export page as image")!.onSelect();
     expect(h.exports).toEqual([
-      { pageSlot: 2, tab: "pdf" },
-      { pageSlot: 2, tab: "image" },
+      { pageSlots: [2], tab: "pdf" },
+      { pageSlots: [2], tab: "image" },
     ]);
     await m.handle.dispose();
   });

@@ -628,7 +628,7 @@ function mount(
       }
       if (!disposed) syncPages(true);
     },
-    openExport: (pageSlot, tab) => openExport({ pageSlot, tab }),
+    openExport: (slots, tab) => openExport({ pageSlots: slots, tab }),
     relinkPictures: (ids) => void relinkPictures(ids),
   });
   undo.push(() => panel.dispose());

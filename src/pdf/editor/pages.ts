@@ -55,9 +55,9 @@ export interface PagePanelDeps {
   addDocs(docs: PdfDoc[]): void;
   /** documents a refused insert opened and nothing uses */
   dropDocs(docs: PdfDoc[]): void;
-  /** the export dialog, opened on a page: Extract pages (the PDF tab),
-   *  Export page as image (the image tab) */
-  openExport(pageSlot: number, tab: "pdf" | "image"): void;
+  /** the export dialog on these 0-based slots (sorted): Extract pages (the PDF
+   *  tab), Export page(s) as image(s) (the image tab) */
+  openExport(pageSlots: readonly number[], tab: "pdf" | "image"): void;
   /** tests: stands in for the native multi-picture picker */
   pickPictures?(): Promise<string[]>;
   /** (0.9.5) open the picture relink for these media ids (the files of the
@@ -82,7 +82,10 @@ export interface PageOps {
   /** false when refused (it would delete every page) */
   remove(slots: readonly number[]): boolean;
   insertBlank(afterSlot: number): Promise<void>;
-  insertFromPdf(afterSlot: number): Promise<void>;
+  /** Pages of PDF files after `afterSlot`; the chooser asks which (0.9.6).
+   *  `given.paths` skips the native picker, `given.pages` (per file, 0-based)
+   *  skips the chooser. */
+  insertFromPdf(afterSlot: number, given?: { paths?: readonly string[]; pages?: readonly (readonly number[])[] }): Promise<void>;
   /** Pictures as pages after `afterSlot` (0.9.5). `given` skips the picker
    *  (its paths are used in the order given) and/or the size question. */
   insertPictures(afterSlot: number, given?: { paths?: readonly string[]; sizing?: PicturePageSizing }): Promise<void>;
@@ -251,9 +254,19 @@ export function railThumbs(ask: (ref: MediaRef) => Promise<string> = (ref) => ip
   };
 }
 
+/** A given choice of one file's pages, made safe: whole numbers inside
+ *  0..count-1, ascending, no repeats (anything else is left out). */
+export function cleanPicks(raw: readonly unknown[] | undefined, count: number): number[] {
+  if (!Array.isArray(raw)) return [];
+  const ok = new Set<number>();
+  for (const v of raw) if (typeof v === "number" && Number.isInteger(v) && v >= 0 && v < count) ok.add(v);
+  return [...ok].sort((a, b) => a - b);
+}
+
 export function createPageOps(ctx: PdfEditorCtx, deps: PagePanelDeps): PageOps {
   const { session } = ctx;
   let picturesBusy = false;
+  let pdfBusy = false;
 
   const targets = (slots?: readonly number[]): number[] => {
     const n = pagesOf(session.project).length;
@@ -350,11 +363,40 @@ export function createPageOps(ctx: PdfEditorCtx, deps: PagePanelDeps): PageOps {
     if (added.length > 0) ctx.view.scrollToPage(afterSlot + 1);
   };
 
-  const insertFromPdf = async (afterSlot: number): Promise<void> => {
-    const paths = await pickPdfFiles(true);
+  const insertFromPdf = async (afterSlot: number, given?: { paths?: readonly string[]; pages?: readonly (readonly number[])[] }): Promise<void> => {
+    if (pdfBusy) return;
+    pdfBusy = true;
+    try {
+      await insertFromPdfNow(afterSlot, given);
+    } finally {
+      pdfBusy = false;
+    }
+  };
+
+  const insertFromPdfNow = async (afterSlot: number, given?: { paths?: readonly string[]; pages?: readonly (readonly number[])[] }): Promise<void> => {
+    // A full project is told so before any picker opens.
+    if (!canAddPages(session.project, 1)) {
+      toast.refuse(`A PDF project holds up to ${PDF_MAX_PAGES.toLocaleString()} pages.`);
+      return;
+    }
+    // The picker, the opening and the chooser all wait on the user or the
+    // disk: pages may be deleted or moved meanwhile. The new pages go after
+    // the page that was asked for, wherever it is by then — or at the end
+    // when it is gone (as insertPictures).
+    const anchor = afterSlot >= 0 ? pagesOf(session.project)[afterSlot]?.id : undefined;
+    const gapNow = (p: ProjectFile): number => {
+      const list = pagesOf(p);
+      if (afterSlot < 0) return 0;
+      const i = anchor === undefined ? -1 : list.findIndex((pg) => pg.id === anchor);
+      return i >= 0 ? i + 1 : list.length;
+    };
+    const paths = given?.paths ? [...given.paths] : await pickPdfFiles(true);
     if (deps.isDisposed() || paths.length === 0) return;
-    const opened: { source: PdfSource; doc: PdfDoc }[] = [];
-    const giveBack = (): void => deps.dropDocs(opened.map((o) => o.doc));
+    let opened: { source: PdfSource; doc: PdfDoc }[] = [];
+    const giveBack = (): void => {
+      if (opened.length > 0) deps.dropDocs(opened.map((o) => o.doc));
+      opened = [];
+    };
     let refusedProtected = false;
     for (const path of paths) {
       let stat: { size: number; mtimeMs: number } | null;
@@ -384,21 +426,54 @@ export function createPageOps(ctx: PdfEditorCtx, deps: PagePanelDeps): PageOps {
     }
     if (refusedProtected) toast.refuse("Protected PDFs can't be added.");
     if (opened.length === 0) return;
-    const total = opened.reduce((n, o) => n + o.source.pages, 0);
+
+    // Which pages of each file come in. A file of one page has nothing to
+    // choose; otherwise the chooser shows them (its own chunk, loaded here).
+    let picks: (readonly number[])[] | null;
+    if (opened.every((o) => o.source.pages === 1)) picks = opened.map(() => [0]);
+    else if (given?.pages) picks = opened.map((o, i) => cleanPicks(given.pages![i], o.source.pages));
+    else {
+      let ask: typeof import("./page-picker").askPdfPages;
+      try {
+        ({ askPdfPages: ask } = await import("./page-picker"));
+      } catch (e) {
+        giveBack();
+        if (!deps.isDisposed()) toast.error(`Couldn't add the pages: ${describeError(e)}`);
+        return;
+      }
+      if (deps.isDisposed()) return giveBack();
+      picks = await ask(
+        ctx,
+        opened.map((o) => ({ name: fileName(o.source.path), doc: o.doc })),
+        PDF_MAX_PAGES - pagesOf(session.project).length,
+      );
+    }
+    if (deps.isDisposed() || picks === null) return giveBack();
+    const chosen = opened.map((o, i) => ({ o, pages: picks![i] ?? [] })).filter((c) => c.pages.length > 0);
+    // nothing chosen: nothing changes (Insert is disabled for that anyway)
+    if (chosen.length === 0) return giveBack();
+    const total = chosen.reduce((n, c) => n + c.pages.length, 0);
     if (!canAddPages(session.project, total)) {
       toast.refuse(`A PDF project holds up to ${PDF_MAX_PAGES.toLocaleString()} pages.`);
       return giveBack();
     }
-    // Shown before the commit: the strip's sync after it finds every new page's document.
-    deps.addDocs(opened.map((o) => o.doc));
+    // A file nothing was chosen from is closed now; only the chosen ones are
+    // shown, before the commit, so the strip's sync after it finds every new
+    // page's document.
+    const kept = new Set(chosen.map((c) => c.o));
+    const unchosen = opened.filter((o) => !kept.has(o)).map((o) => o.doc);
+    if (unchosen.length > 0) deps.dropDocs(unchosen);
+    opened = [];
+    deps.addDocs(chosen.map((c) => c.o.doc));
     const before = new Set(pagesOf(session.project).map((pg) => pg.id));
     // One undo step for the whole pick.
+    let at0 = 0;
     session.commit((p) => {
       let q = p;
-      let at = afterSlot + 1;
-      for (const o of opened) {
+      let at = (at0 = gapNow(p));
+      for (const c of chosen) {
         const n = pagesOf(q).length;
-        q = insertSourcePages(q, at, o.source);
+        q = insertSourcePages(q, at, c.o.source, c.pages);
         at += pagesOf(q).length - n;
       }
       return q;
@@ -406,11 +481,11 @@ export function createPageOps(ctx: PdfEditorCtx, deps: PagePanelDeps): PageOps {
     // A file already in the project under the same identity is reused: its
     // freshly opened copy is not needed.
     const used = new Set((session.project.pdf?.sources ?? []).map((s) => s.id));
-    const spare = opened.filter((o) => !used.has(o.doc.id)).map((o) => o.doc);
+    const spare = chosen.filter((c) => !used.has(c.o.doc.id)).map((c) => c.o.doc);
     if (spare.length > 0) deps.dropDocs(spare);
     const added = pagesOf(session.project).filter((pg) => !before.has(pg.id)).map((pg) => pg.id);
     reselect(added);
-    if (added.length > 0) ctx.view.scrollToPage(afterSlot + 1);
+    if (added.length > 0) ctx.view.scrollToPage(at0);
   };
 
   const insertPictures = async (afterSlot: number, given?: { paths?: readonly string[]; sizing?: PicturePageSizing }): Promise<void> => {
@@ -545,8 +620,9 @@ export function createPageOps(ctx: PdfEditorCtx, deps: PagePanelDeps): PageOps {
       },
       { label: "Insert blank page after", icon: icon("plus", 14), onSelect: () => void insertBlank(last) },
       { label: "Insert pages from PDF", onSelect: () => void insertFromPdf(last) },
-      { label: "Extract pages", onSelect: () => deps.openExport(t[0] ?? 0, "pdf") },
-      { label: "Export page as image", onSelect: () => deps.openExport(t[0] ?? 0, "image") },
+      // a menu entry acts on what the menu was opened on: every selected page
+      { label: "Extract pages", onSelect: () => deps.openExport(t, "pdf") },
+      { label: many ? "Export pages as images" : "Export page as image", onSelect: () => deps.openExport(t, "image") },
       ...extra,
     ];
   };
