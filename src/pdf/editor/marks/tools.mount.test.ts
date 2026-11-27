@@ -27,6 +27,26 @@ const { settingsStore } = await import("../../../core/session");
 const { toolsPart } = await import("../tools");
 const { insertPicture, withPicture } = await import("./picture");
 const { withSignature, withoutSignature } = await import("./signature");
+const { setCutIo } = await import("./cut-render");
+
+/** A pdf.js stand-in for cut-out pieces: every render resolves at once. */
+function quietCutIo(): Parameters<typeof setCutIo>[0] {
+  return {
+    page: async () => ({
+      getViewport: (o: { scale: number }) => ({ width: 612 * o.scale, height: 792 * o.scale }),
+      render: () => ({ promise: Promise.resolve(), cancel() {} }),
+      cleanup() {},
+    }),
+    disabled: async () => 0,
+    dpr: () => 1,
+    canvas: () => new FakeElement("canvas") as unknown as HTMLCanvasElement,
+  };
+}
+/** let the lazy cut-out renderer and its fake pdf.js settle */
+async function settleCuts(): Promise<void> {
+  for (let i = 0; i < 5; i++) await new Promise((r) => setTimeout(r, 0));
+  await kit.flush();
+}
 
 const white = (id: string, x: number, y: number, w: number, h: number): PdfAnnot => ({ id, t: "whiteout", x, y, w, h, c: "#ffffff" });
 const ink = (id: string, pts: number[]): PdfAnnot => ({ id, t: "ink", kind: "pen", c: "#000000", w: 4, o: 1, p: encodePoints(new Float32Array(pts)) });
@@ -61,18 +81,31 @@ beforeEach(() => {
 });
 afterEach(() => {
   part?.dispose();
+  setCutIo(null);
   vi.unstubAllGlobals();
 });
 
 describe("mounting", () => {
   it("puts the tool row in the toolbar host and removes everything on dispose", async () => {
-    await mount(project({ P1: [white("w", 10, 10, 50, 50)] }));
+    // a cut-out on the page: its renderer (and its layout listener) must go too
+    setCutIo(quietCutIo());
+    await mount(
+      project({
+        P1: [
+          white("w", 10, 10, 50, 50),
+          { id: "f", t: "cutfill", x: 50, y: 40, w: 100, h: 30, of: "c", c: "#ffffff" },
+          { id: "c", t: "cutout", x: 50, y: 300, w: 100, h: 30, src: "src", page: 0, cut: [50, 40, 100, 30] },
+        ],
+      }),
+    );
+    await settleCuts();
     const row = (kit.hosts.toolbar as unknown as FakeElement).querySelector(".pdfmk-toolbar")!;
     expect(row).not.toBeNull();
     expect(toolbarButtons().map((b) => b.getAttribute("aria-label"))).toEqual([
-      "Select", "Highlight text", "Brush", "Eraser", "Shapes", "Text", "Whiteout", "Image", "Signature", "Ruler",
+      "Select", "Highlight text", "Brush", "Eraser", "Shapes", "Text", "Whiteout", "Cut out", "Image", "Signature", "Ruler",
     ]);
     expect(svgOf("P1")).not.toBeNull();
+    expect(svgOf("P1")!.querySelector(".pdfmk-cutout canvas")).not.toBeNull();
     expect(kit.view.el.listenerCount("pointerdown")).toBe(1);
     expect(kit.doc.body.querySelector(".ink-cursor")).not.toBeNull();
     const bound = [...kit.keys.values()].reduce((n, l) => n + l.length, 0);
@@ -94,9 +127,18 @@ describe("mounting", () => {
 
   it("registers every tool chord through ctx.bindKey", async () => {
     await mount();
-    for (const a of ["imgSelect", "imgPen", "imgPencil", "imgMarker", "imgEraser", "imgShape", "imgRuler", "imgSizeDown", "imgSizeUp", "pdfHighlight", "pdfText", "pdfWhiteout", "delete"] as const) {
+    for (const a of ["imgSelect", "imgPen", "imgPencil", "imgMarker", "imgEraser", "imgShape", "imgRuler", "imgSizeDown", "imgSizeUp", "pdfHighlight", "pdfText", "pdfWhiteout", "pdfCutOut", "delete"] as const) {
       expect(kit.keys.get(a)?.length, a).toBe(1);
     }
+    // Cut out (0.9.6): its chord picks it, its button names the chord, a cross cursor
+    kit.action("pdfCutOut");
+    expect(kit.ctx.tools.get().tool).toBe("cutout");
+    await kit.flush();
+    const cut = toolbarButtons().find((b) => b.dataset.tool === "cutout")!;
+    expect(cut.title).toBe("Cut out (C)");
+    expect(cut.getAttribute("aria-pressed")).toBe("true");
+    expect(kit.view.el.classList.contains("pdfmk-cur-cross")).toBe(true);
+    expect(kit.view.textLayer[kit.view.textLayer.length - 1]).toBe(false);
     kit.action("imgPen");
     expect(kit.ctx.tools.get().tool).toBe("pen");
     // the next rung of the size ladder (0.9.6)

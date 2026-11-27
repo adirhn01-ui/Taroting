@@ -2,7 +2,8 @@
 // pointerdown on the page strip decides who owns a press:
 //   - Fill forms mode: nobody here (form widgets own the pointer);
 //   - the ruler, when the press lands on it;
-//   - the active tool (draw.ts, select.ts, text.ts, the armed signature). Text, Shapes, Whiteout and Highlight also act on a mark OF
+//   - the active tool (draw.ts, select.ts, text.ts, cutout.ts, the armed
+//     signature). Text, Shapes, Whiteout, Cut out and Highlight also act on a mark OF
 //     THEIR OWN KIND under the press (and on the selection's handles): it is
 //     selected and moved (or resized) instead of a new one being drawn. With
 //     Text, a click on a box types in it, caret where clicked;
@@ -50,6 +51,7 @@ import { isInkKind } from "../../../image/ink/brush";
 import type { MarkLayer, PageInfo } from "./layer";
 import { openTextEditor, type CaretAt, type TextEditor } from "./text";
 import { copyMarks, duplicateMarks, pasteMarks } from "./clipboard";
+import { startCut } from "./cutout";
 
 /** A placed signature's default width, points (aspect kept). */
 export const SIGNATURE_W = 160;
@@ -117,6 +119,9 @@ export function ownKind(tool: PdfToolId): ((a: PdfAnnot) => boolean) | null {
       return (a) => a.t === "whiteout";
     case "highlight":
       return (a) => a.t === "highlight";
+    // a press on a piece moves it (Paint's "select an area, then drag it")
+    case "cutout":
+      return (a) => a.t === "cutout";
     default:
       return null;
   }
@@ -160,6 +165,7 @@ export function cursorClass(tool: PdfToolId): string | null {
     case "shape":
     case "whiteout":
     case "signature":
+    case "cutout":
       return "pdfmk-cur-cross";
     case "text":
     case "highlight":
@@ -421,6 +427,9 @@ export function mountMarkTools(ctx: PdfEditorCtx, layer: MarkLayer): MarkTools {
           break;
         case "whiteout":
           g = startBox(env, e, key, "whiteout");
+          break;
+        case "cutout":
+          g = startCut(env, e, key, () => !disposed);
           break;
         case "highlight":
           if (onNativeTarget(e.target) && !e.altKey) {
@@ -733,6 +742,7 @@ export function mountMarkTools(ctx: PdfEditorCtx, layer: MarkLayer): MarkTools {
   bind("pdfHighlight", () => setTool("highlight"));
   bind("pdfText", () => setTool("text"));
   bind("pdfWhiteout", () => setTool("whiteout"));
+  bind("pdfCutOut", () => setTool("cutout"));
   bind("imgRuler", () => {
     if (!blocked()) toggleRuler();
   });
@@ -758,11 +768,11 @@ export function mountMarkTools(ctx: PdfEditorCtx, layer: MarkLayer): MarkTools {
     if (!blocked()) deleteSelection();
   });
   bind("copy", () => {
-    if (!blocked() && !editor && copyMarks(ctx)) return;
+    if (!blocked() && !editor && copyMarks(ctx, layer)) return;
     copyPageText();
   });
   bind("paste", () => {
-    if (!blocked() && !editor) pasteMarks(ctx, layer, currentKey());
+    if (!blocked() && !editor) void pasteMarks(ctx, layer, currentKey(), () => !disposed);
   });
   bind("duplicate", () => {
     if (!blocked() && !editor) duplicateMarks(ctx, layer);

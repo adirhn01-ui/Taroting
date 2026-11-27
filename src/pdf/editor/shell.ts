@@ -54,7 +54,7 @@ import { closeMenu, showMenu } from "../../ui/menu";
 import { bindPanelHandle, paintPanelHandle, panelEdge } from "../../ui/panel-handle";
 import { createTempExits, createTempLeaveGate } from "../../ui/temp-project";
 import { toast } from "../../ui/toast";
-import { deletePages, formValue, isPagePicture, mediaFileKey, missingPicturesOn, pageAnnots, setFormValue } from "../model";
+import { cutoutsPastEnd, deletePages, formValue, isPagePicture, mediaFileKey, missingPicturesOn, pageAnnots, removeAnnots, setFormValue } from "../model";
 import type { PdfDoc, PdfEditorCtx, PdfEditorHosts, PdfTextEditing, PdfToolState, PdfViewPage } from "../types";
 import { createPdfView, createSearch, renderPageToBlob } from "../view";
 import { button, el } from "./el";
@@ -67,7 +67,7 @@ import type { MissingPictureButtons } from "./missing-pictures";
 import { PageSelection, mountPagePanel } from "./pages";
 import { clampFont } from "./marks/geom";
 import { blankCover, writeCover, type CoverPicture } from "./save";
-import { openSources, openSourcesDialog } from "./sources";
+import { openSource, openSources, openSourcesDialog } from "./sources";
 import type { SourceIssue } from "./sources";
 import { toolsPart } from "./tools";
 
@@ -596,6 +596,8 @@ function mount(
     return target.closest(".textLayer [contenteditable], .annotationLayer [contenteditable]") !== null;
   };
 
+  /** sources being opened by ctx.openSource, by id */
+  const opening = new Map<string, Promise<PdfDoc | null>>();
   const ctx: PdfEditorCtx = {
     session,
     view,
@@ -612,6 +614,36 @@ function mount(
     bindKey,
     isTyping,
     leave: (to) => leave(to),
+    // A source the project gains after mount (a cut-out pasted from another
+    // project): stat-checked and opened like the ones opened on mount, then
+    // registered in `docs`. One open per source id at a time: two quick
+    // pastes of the same clip must not open the file twice and leak the first.
+    openSource: (src, need = 0) => {
+      const have = docs.get(src.id);
+      if (have) return Promise.resolve(have.numPages >= need ? have : null);
+      let job = opening.get(src.id);
+      if (!job) {
+        job = (async (): Promise<PdfDoc | null> => {
+          const r = await openSource(src, need);
+          if (disposed || !r.doc || r.issue) {
+            void r.doc?.destroy();
+            return null;
+          }
+          // opened meanwhile by another path
+          const again = docs.get(src.id);
+          if (again) {
+            void r.doc.destroy();
+            return again;
+          }
+          docs.set(src.id, r.doc);
+          return r.doc;
+        })()
+          .catch(() => null)
+          .finally(() => opening.delete(src.id));
+        opening.set(src.id, job);
+      }
+      return job;
+    },
   };
 
   /* ---------------- page panel, find ---------------- */
@@ -1182,7 +1214,8 @@ function mount(
   });
   /** Continue past the sources dialog: a source that opened with fewer pages
    *  than the project shows from it (a crafted or replaced file) loses those
-   *  pages, as ONE step. */
+   *  pages, and the cut-outs that read a page it no longer has (with their
+   *  fills), as ONE step. */
   function dropImpossiblePages(): void {
     if (disposed) return;
     const p = session.project;
@@ -1191,16 +1224,27 @@ function mount(
       const d = docs.get(pg.src);
       return !!d && pg.page >= d.numPages;
     });
-    if (gone.length === 0) return;
     const ids = gone.map((pg) => pg.id);
-    session.commit((q) => deletePages(q, ids));
-    if (session.project === p) {
-      // deletePages keeps at least one page: nothing could go.
-      toast.refuse("None of this project's pages are in its PDFs any more.");
-      return;
-    }
+    const paged = ids.length > 0 ? deletePages(p, ids) : p;
+    // deletePages keeps at least one page: then no page could go (cut-outs still can)
+    const pagesRefused = ids.length > 0 && paged === p;
+    // pieces on deleted pages went with them; these are the ones left
+    const cuts = cutoutsPastEnd(paged, (id) => docs.get(id)?.numPages ?? null);
+    const next = cuts.length > 0 ? removeAnnots(paged, cuts) : paged;
+    if (next !== p) session.commit(() => next);
+    if (pagesRefused) toast.refuse("None of this project's pages are in its PDFs any more.");
+    const said: string[] = [];
     const n = gone.length;
-    toast.info(`${n} ${n === 1 ? "page wasn't" : "pages weren't"} in the PDF any more and ${n === 1 ? "was" : "were"} removed.`);
+    if (n > 0 && !pagesRefused) said.push(`${n} ${n === 1 ? "page wasn't" : "pages weren't"} in the PDF any more and ${n === 1 ? "was" : "were"} removed.`);
+    const c = cuts.length;
+    if (c > 0) {
+      said.push(
+        c === 1
+          ? "1 cut-out came from a page that isn't in the PDF any more and was removed."
+          : `${c} cut-outs came from pages that aren't in the PDF any more and were removed.`,
+      );
+    }
+    if (said.length > 0) toast.info(said.join(" "));
   }
   const sourcesAsked = settle();
   if (issues.length > 0) {

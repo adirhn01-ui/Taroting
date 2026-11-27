@@ -76,7 +76,7 @@ vi.mock("../../../ui/color-picker", () => ({
 }));
 
 const { settingsStore } = await import("../../../core/session");
-const { inspectorPart, inkPresets, withRecent, patchFor, HIGHLIGHT_NOTE, PART_ERASE_NOTE } = await import("../inspector");
+const { inspectorPart, inkPresets, withRecent, patchFor, HIGHLIGHT_NOTE, PART_ERASE_NOTE, CUT_NOTE, CUT_TIP } = await import("../inspector");
 
 type Ink = Extract<PdfAnnot, { t: "ink" }>;
 type Text = Extract<PdfAnnot, { t: "text" }>;
@@ -631,5 +631,64 @@ describe("colour pickers on a row at None, and on a selected part", () => {
     expect(markOf("t")).toBe(text);
     expect(kit.session.steps).toBe(0);
     expect(kit.ctx.tools.get().colors.text).toBe("#000000");
+  });
+});
+
+describe("cut-outs (0.9.6)", () => {
+  const cut: PdfAnnot = { id: "c", t: "cutout", x: 100, y: 400, w: 200, h: 50, src: "src", page: 0, cut: [50, 40, 200, 50] };
+  const copy: PdfAnnot = { id: "c2", t: "cutout", x: 110, y: 410, w: 200, h: 50, src: "src", page: 0, cut: [50, 40, 200, 50] };
+  const spot: PdfAnnot = { id: "f", t: "cutfill", x: 50, y: 40, w: 200, h: 50, of: "c", c: "#f0f0f0" };
+  const fillOf = (): Extract<PdfAnnot, { t: "cutfill" }> => markOf("f") as Extract<PdfAnnot, { t: "cutfill" }>;
+  const fillRow = (): FakeElement | undefined => host().querySelectorAll(".insp-field").find((f) => f.children[0]!.textContent === "Fill behind");
+
+  it("a selected piece: the header, Fill behind with None first, no Color row, the export note", async () => {
+    await mount([spot, cut]);
+    await select("c");
+    expect(title()).toBe("Cut-out");
+    const labels = fieldLabels(host());
+    expect(labels).toContain("Fill behind");
+    expect(labels).not.toContain("Color");
+    expect(labels).not.toContain("Opacity");
+    const buttons = group("Fill behind")!.querySelectorAll("button");
+    expect(buttons[0]!.title).toBe("None");
+    expect(buttons[0]!.getAttribute("aria-pressed")).toBe("false");
+    expect(swatchIn("Fill behind", "#000000")).toBeDefined();
+    expect(host().querySelectorAll(".insp-note").map((n) => n.textContent)).toContain(CUT_NOTE);
+    expect(fillRow()!.style.display).toBe("");
+  });
+
+  it("None is one step that takes the colour off; a swatch is one step that sets it", async () => {
+    await mount([spot, cut]);
+    await select("c");
+    swatchIn("Fill behind", "None").click();
+    await kit.flush();
+    expect(kit.session.steps).toBe(1);
+    expect("c" in fillOf()).toBe(false);
+    expect(swatchIn("Fill behind", "None").getAttribute("aria-pressed")).toBe("true");
+    swatchIn("Fill behind", "#000000").click();
+    await kit.flush();
+    expect(kit.session.steps).toBe(2);
+    expect(fillOf().c).toBe("#000000");
+    // the piece itself is untouched
+    expect(markOf("c")).toBe(cut);
+  });
+
+  it("selecting a pasted copy hides the row in place (the panel is not rebuilt)", async () => {
+    await mount([spot, cut, copy]);
+    await select("c");
+    const row = fillRow()!;
+    await select("c2");
+    expect(fillRow()).toBe(row);
+    expect(row.style.display).toBe("none");
+    expect(title()).toBe("Cut-out");
+    await select("c");
+    expect(row.style.display).toBe("");
+  });
+
+  it("the Cut out tool panel shows the tip and the export note", async () => {
+    await mount([]);
+    await setTool("cutout");
+    expect(title()).toBe("Cut out");
+    expect(host().querySelectorAll(".insp-note").map((n) => n.textContent)).toEqual([CUT_TIP, CUT_NOTE]);
   });
 });

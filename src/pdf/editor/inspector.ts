@@ -4,7 +4,7 @@
 // shows the marks, clicking a page thumbnail shows the pages:
 //   - marks → their properties: colour, size, opacity (every kind but
 //     whiteout), a shape's fill, dash and corners, the text style, a text
-//     box's fill and border, Delete;
+//     box's fill and border, a cut-out's Fill behind, Delete;
 //   - pages (the rail) → "N pages selected", turn, delete;
 //   - a tool → its style: the Brush's presets with their size, opacity,
 //     colour, pressure and smoothing (src/image/ink/ink-panel.ts, the same
@@ -47,10 +47,12 @@ import { mountBrushPanel, mountEraserPanel, mountMore, mountShapePanel, mountSiz
 import { clampInkSize, inkSizeOf, inkWidthFor } from "../../image/ink/sizes";
 import { clearRunFields, type PdfResolvedStyle, type PdfRunField, type PdfRunPatch } from "../../core/pdf-runs";
 import {
+  cutFillOf,
   deletePages,
   pageAnnots,
   removeAnnots,
   rotatePages,
+  setCutFill,
   setMarkOpacity,
   setShapeLook,
   setTextBox,
@@ -137,7 +139,8 @@ const KIND_LABEL: Record<PdfAnnot["t"], string> = {
   cutfill: "Fill behind",
 };
 
-const hasColor = (a: PdfAnnot): boolean => a.t !== "image";
+// a picture and a cut-out draw what they hold: no colour of their own
+const hasColor = (a: PdfAnnot): boolean => a.t !== "image" && a.t !== "cutout";
 const hasWidth = (a: PdfAnnot): boolean => a.t === "ink" || a.t === "line" || a.t === "arrow" || a.t === "rect" || a.t === "ellipse";
 const isShape = (a: PdfAnnot): boolean => a.t === "line" || a.t === "arrow" || a.t === "rect" || a.t === "ellipse";
 
@@ -146,6 +149,20 @@ const isShape = (a: PdfAnnot): boolean => a.t === "line" || a.t === "arrow" || a
 export const HIGHLIGHT_NOTE = "Select text on the page to highlight it, or hold Alt and drag to highlight an area. To draw freehand, use the Brush's Marker.";
 /** The Eraser panel's note while Part is chosen. */
 export const PART_ERASE_NOTE = "Part rubs out pen, pencil and marker lines. Other marks stay as they are.";
+
+/** The Cut out tool's tip. */
+export const CUT_TIP = "Drag a box around part of a page to lift it out. Move it, resize it, squish it, or copy it to another page.";
+/** What an exported cut-out carries (the tool's panel and a piece's). */
+export const CUT_NOTE =
+  "An exported PDF still holds the whole page this came from, hidden, and what is under the fill. To share only what shows, export the pages as pictures.";
+
+/** `p` with the fill colour of every selected cut-out set (`c`) or taken off
+ *  (`null` = None: the original shows again); other marks are left alone. */
+export function setCutFillSelected(p: ProjectFile, sel: readonly { key: string; id: string }[], c: string | null): ProjectFile {
+  let next = p;
+  for (const m of selectedMarks(p, sel)) if (m.a.t === "cutout") next = setCutFill(next, m.a.id, c);
+  return next;
+}
 
 /** The shortcut of each Brush preset (they pick it). */
 export const PRESET_ACTION: Readonly<Record<InkKind, ActionId>> = { pen: "imgPen", pencil: "imgPencil", marker: "imgMarker" };
@@ -1149,6 +1166,56 @@ export const inspectorPart: PdfEditorPart = (ctx: PdfEditorCtx, hosts) => {
       root.appendChild(t);
     }
 
+    if (list.some((a) => a.t === "cutout")) {
+      // Fill behind: the spot a cut-out left, on the page it was cut from. A
+      // pasted or duplicated piece is a copy and has none: the row hides in
+      // place (the panel is not rebuilt for a selection of the same kinds).
+      const s = section("Cut-out");
+      const g = gestures.gesture();
+      const fillNow = (): ReturnType<typeof cutFillOf> => {
+        const p = session.project;
+        for (const a of marks()) {
+          if (a.t !== "cutout") continue;
+          const f = cutFillOf(p, a.id);
+          if (f) return f;
+        }
+        return null;
+      };
+      const land = (c: string | null): void => {
+        const ss = sel();
+        session.commit((p) => setCutFillSelected(p, ss, c));
+      };
+      const row = field(
+        "Fill behind",
+        colorRow({
+          label: "Fill behind",
+          fallback: "#ffffff",
+          read: () => fillNow()?.c ?? "#ffffff",
+          commit: (hex) => {
+            const c = normalizeHexColor(hex, "");
+            if (c) land(c);
+          },
+          preview: (hex) => {
+            const c = normalizeHexColor(hex, "");
+            if (c) g.write((base) => session.replace(setCutFillSelected(base, sel(), c)));
+          },
+          end: () => g.commit(),
+          revert: () => g.cancel((b) => session.replace(b, { edit: false })),
+          none: { read: () => fillNow()?.c === undefined, pick: () => land(null) },
+        }),
+      );
+      // `.field` is display: flex, which beats [hidden]
+      watch(
+        () => fillNow() !== null,
+        (v) => {
+          row.style.display = v ? "" : "none";
+        },
+      );
+      s.appendChild(row);
+      s.appendChild(el("div", "insp-note", CUT_NOTE));
+      root.appendChild(s);
+    }
+
     const actions = section("Mark");
     actions.appendChild(
       button("Delete", "btn btn--sm insp-block", () => {
@@ -1471,8 +1538,11 @@ export const inspectorPart: PdfEditorPart = (ctx: PdfEditorCtx, hosts) => {
           ? "Click a mark to change it. Drag to move it, or drag on the page to select several."
           : tool === "whiteout"
             ? "Drag a box to cover part of the page. Put a text box on top to replace what was there."
-            : "Use the tool row below the pages.";
+            : tool === "cutout"
+              ? CUT_TIP
+              : "Use the tool row below the pages.";
       s.appendChild(el("div", "insp-note", tip));
+      if (tool === "cutout") s.appendChild(el("div", "insp-note", CUT_NOTE));
       root.appendChild(s);
       if (tool === "select") buildDocument();
       return;

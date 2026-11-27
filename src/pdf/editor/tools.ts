@@ -47,6 +47,7 @@ export const TOOL_DEFS: readonly ToolDef[] = [
   { id: "shape", label: "Shapes", action: "imgShape", icon: { img: "shapes" } },
   { id: "text", label: "Text", action: "pdfText", icon: { img: "text" } },
   { id: "whiteout", label: "Whiteout", action: "pdfWhiteout", icon: { pdf: "whiteout" } },
+  { id: "cutout", label: "Cut out", action: "pdfCutOut", icon: { pdf: "cutout" } },
 ];
 
 /** How long after the last style change Settings is written, ms. */

@@ -1411,3 +1411,117 @@ describe("the missing-font notice on open (0.9.4)", () => {
     await m.handle.dispose();
   });
 });
+
+/* ---------------- cut-outs (0.9.6) ---------------- */
+
+describe("ctx.openSource (a cut-out pasted from another project)", () => {
+  const other = { id: "zz", path: "D:/other.pdf", size: 100, mtimeMs: 5, pages: 3 };
+
+  it("a source already open is that document (none when it has fewer pages than asked)", async () => {
+    const m = await mount();
+    const src = m.session.project.pdf!.sources[0]!;
+    expect(await m.ctx.openSource(src, 3)).toBe(h.docs[0]);
+    expect(await m.ctx.openSource(src, 5)).toBeNull();
+    expect(h.docs[0]!.destroyed).toBe(0);
+    await m.handle.dispose();
+  });
+
+  it("a new one is stat-checked and opened, then registered in docs", async () => {
+    h.files.set("D:/other.pdf", { pages: 3 });
+    const m = await mount();
+    const d = await m.ctx.openSource(other, 2);
+    expect(d).toBe(h.docs[1]);
+    expect(m.ctx.docs.get("zz")).toBe(d);
+    await m.handle.dispose();
+    // the editor's documents go with it
+    expect(h.docs[1]!.destroyed).toBe(1);
+  });
+
+  it("a changed file is null and its document destroyed", async () => {
+    h.files.set("D:/other.pdf", { pages: 3 });
+    h.stats.set("D:/other.pdf", { size: 101, mtimeMs: 5 });
+    const m = await mount();
+    expect(await m.ctx.openSource(other, 1)).toBeNull();
+    expect(h.docs[1]!.destroyed).toBe(1);
+    expect(m.ctx.docs.has("zz")).toBe(false);
+    await m.handle.dispose();
+  });
+
+  it("a 3-page file asked for 5 pages is null and its document destroyed", async () => {
+    h.files.set("D:/other.pdf", { pages: 3 });
+    const m = await mount();
+    expect(await m.ctx.openSource(other, 5)).toBeNull();
+    expect(h.docs[1]!.destroyed).toBe(1);
+    expect(m.ctx.docs.has("zz")).toBe(false);
+    await m.handle.dispose();
+  });
+
+  it("two calls for the same new source before the first answers open the file ONCE", async () => {
+    h.files.set("D:/other.pdf", { pages: 3 });
+    const m = await mount();
+    const [a, b] = await Promise.all([m.ctx.openSource(other, 1), m.ctx.openSource(other, 1)]);
+    expect(a).not.toBeNull();
+    expect(a).toBe(b);
+    expect(h.docs.filter((d) => d.path === "D:/other.pdf")).toHaveLength(1);
+    await m.handle.dispose();
+  });
+
+  it("after the editor closed it opens nothing that stays open", async () => {
+    h.files.set("D:/other.pdf", { pages: 3 });
+    const m = await mount();
+    const ctx = m.ctx;
+    await m.handle.dispose();
+    expect(await ctx.openSource(other, 1)).toBeNull();
+    expect(h.docs.filter((d) => d.path === "D:/other.pdf").every((d) => d.destroyed === 1)).toBe(true);
+  });
+});
+
+describe("a source with fewer pages than a cut-out reads", () => {
+  /** page 1 holds a piece of source page `page` (0-based) and its fill */
+  function withCut(p: ProjectFile, page: number): ProjectFile {
+    const src = p.pdf!.sources[0]!.id;
+    const key = p.pdf!.pages[0]!.id;
+    const annots = Object.create(null) as Record<string, unknown[]>;
+    annots[key] = [
+      { id: "f", t: "cutfill", x: 50, y: 40, w: 200, h: 50, of: "c", c: "#ffffff" },
+      { id: "c", t: "cutout", x: 50, y: 400, w: 200, h: 50, src, page, cut: [50, 40, 200, 50] },
+      { id: "w", t: "whiteout", x: 1, y: 2, w: 3, h: 4, c: "#ffffff" },
+    ];
+    return { ...p, pdf: { ...p.pdf!, annots: annots as never } };
+  }
+
+  it("Continue removes the pages AND the piece with its fill as ONE step; the toast says both", async () => {
+    h.files.set("C:/docs/report.pdf", { pages: 2 });
+    const m = await mount(withCut(project(), 2));
+    const ids = pageIds(m.session.project);
+    const dialog = doc.body.querySelector(".pdfed-sources")!;
+    expect(dialog.querySelector(".relink-row__status")!.textContent).toMatch(/^Changed: it now has 2 pages; this project uses 3/);
+    dialog.querySelector("[data-continue]")!.click();
+    await flush();
+    expect(pageIds(m.session.project)).toEqual([ids[0], ids[1]]);
+    expect(m.session.project.pdf!.annots[ids[0]!]!.map((a) => a.id)).toEqual(["w"]);
+    expect(h.toasts).toContain(
+      "info:1 page wasn't in the PDF any more and was removed. 1 cut-out came from a page that isn't in the PDF any more and was removed.",
+    );
+    m.session.undo();
+    expect(m.session.project.pdf!.annots[ids[0]!]!.map((a) => a.id)).toEqual(["f", "c", "w"]);
+    expect(m.session.history.canUndo).toBe(false);
+    await m.handle.dispose();
+  });
+
+  it("with every page still there, Continue removes only the piece and its fill", async () => {
+    h.files.set("C:/docs/report.pdf", { pages: 2 });
+    const base = project();
+    const two = { ...base, pdf: { ...base.pdf!, pages: base.pdf!.pages.slice(0, 2) } };
+    const m = await mount(withCut(two, 2));
+    const ids = pageIds(m.session.project);
+    const dialog = doc.body.querySelector(".pdfed-sources")!;
+    expect(dialog.querySelector(".relink-row__status")!.textContent).toMatch(/^Changed: it now has 2 pages; this project uses 3/);
+    dialog.querySelector("[data-continue]")!.click();
+    await flush();
+    expect(pageIds(m.session.project)).toEqual(ids);
+    expect(m.session.project.pdf!.annots[ids[0]!]!.map((a) => a.id)).toEqual(["w"]);
+    expect(h.toasts).toEqual(["info:1 cut-out came from a page that isn't in the PDF any more and was removed."]);
+    await m.handle.dispose();
+  });
+});

@@ -7,7 +7,7 @@
 // commitFrom(before) on release.
 
 import type { PdfAnnot, ProjectFile } from "../../../core/types";
-import { annotBounds, moveAnnot, pageAnnots, scaleAnnot, translateAnnot, updateAnnot, type Box, type PdfAnnotPatch } from "../../model";
+import { annotBounds, moveAnnot, pageAnnots, replaceAnnot, scaleAnnot, translateAnnot, turnCutout, updateAnnot, type Box, type PdfAnnotPatch } from "../../model";
 import type { Env, Gesture } from "./env";
 import { sameEdit } from "./env";
 import {
@@ -70,9 +70,12 @@ function mapSelected(p: ProjectFile, marks: readonly { key: string; a: PdfAnnot 
   return next;
 }
 
-/** Does a selection keep picture / signature proportions on a corner drag? */
-function keepsAspect(marks: readonly { a: PdfAnnot }[]): boolean {
-  return marks.length === 1 && (marks[0]!.a.t === "image" || marks[0]!.a.t === "signature");
+/** Does a selection keep picture / signature / cut-out proportions on a
+ *  corner drag? (Side handles still squish.) */
+export function keepsAspect(marks: readonly { a: PdfAnnot }[]): boolean {
+  if (marks.length !== 1) return false;
+  const t = marks[0]!.a.t;
+  return t === "image" || t === "signature" || t === "cutout";
 }
 
 /** Is the event's target text the native selection should own (a text-layer
@@ -174,10 +177,14 @@ export function moveGesture(env: Env, key: string, start: { x: number; y: number
         let next = before;
         const dx = drop.x - start.x;
         const dy = drop.y - start.y;
+        // a cut-out shows its content the way its source page did: on a page
+        // shown turned another way it turns by the difference (its fill stays)
+        const turn = (env.layer.info(drop.key)?.rot ?? 0) - (env.layer.info(key)?.rot ?? 0);
         for (const m of marks) {
           const t = translateAnnot(m.a, dx, dy);
           next = moveAnnot(next, { pageId: key, id: m.a.id }, drop.key);
-          next = updateAnnot(next, drop.key, m.a.id, geometryPatch(t) as PdfAnnotPatch);
+          if (t.t === "cutout" && turn % 360 !== 0) next = replaceAnnot(next, drop.key, turnCutout(t, turn));
+          else next = updateAnnot(next, drop.key, m.a.id, geometryPatch(t) as PdfAnnotPatch);
         }
         if (next !== before) {
           session.replace(next, { edit: false });
