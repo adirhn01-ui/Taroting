@@ -19,8 +19,9 @@ export function pageOutside(n: number, count: number): string {
   return `There's no page ${n}. ${rangeOutside(count)}`;
 }
 
-/** Any dash or minus sign reads as a hyphen. */
-const DASHES = /[‐-―−]/g;
+/** Any dash or minus sign reads as a hyphen: U+2010..U+2015 (hyphen, en and
+ *  em dashes…) and U+2212 (minus). Escaped so no look-alike dash hides here. */
+const DASHES = /[\u2010-\u2015\u2212]/g;
 
 /** "1, 3, 5-8" → [1, 3, 5, 6, 7, 8] (1-based, ascending, distinct). The first
  *  bad part, in typed order, is the error. */

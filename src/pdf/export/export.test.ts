@@ -109,6 +109,21 @@ describe.skipIf(!hasFixture("plain_3p.pdf", "rotated.pdf"))("pages: order, dupli
     expect(pages[1]!.text).toContain("Page 3 of 3");
   });
 
+  it("exports a list of output pages in document order (0.9.6)", async () => {
+    const plain = source("plain_3p.pdf");
+    // page 2 of the project is a blank, so the list must skip it AND keep the
+    // blank-page numbering right for what follows
+    const p = project([plain], [pg(plain, 0), pg(null, 0, 0, 300, 400), pg(plain, 2)]);
+    const out = await buildPdf(p, { ...NO_FLAT, pages: [3, 1] }, nodeDeps());
+    const { pages } = await readBack(out);
+    expect(pages.length).toBe(2);
+    expect(pages[0]!.text).toContain("Page 1 of 3");
+    expect(pages[1]!.text).toContain("Page 3 of 3");
+    // and a list wins over a range given with it
+    const one = await readBack(await buildPdf(p, { ...NO_FLAT, range: [1, 3], pages: [2] }, nodeDeps()));
+    expect(one.pages.map((x) => x.view)).toEqual([[0, 0, 300, 400]]);
+  });
+
   it("an all-blank document still exports", async () => {
     const out = await buildPdf(project([], [pg(null, 0, 0, 100, 100), pg(null, 0, 0, 200, 300)]), NO_FLAT, nodeDeps());
     const { pages } = await readBack(out);
@@ -449,6 +464,28 @@ describe.skipIf(!hasFixture("plain_3p.pdf"))("exportPdf", () => {
     const res = await exportPdf(p, { ...NO_FLAT, range: [2, 2] }, "C:/out/x.pdf", nodeDeps(), io);
     expect(calls).toEqual(["begin", "chunk", "commit"]);
     expect(res).toEqual({ path: "C:/out/x.pdf", pages: 1, bytes: written });
+  });
+
+  it("counts the pages of a list, not of the whole document (0.9.6)", async () => {
+    const plain = source("plain_3p.pdf");
+    const p = project([plain], [pg(plain, 0), pg(plain, 1), pg(plain, 2)]);
+    let written = 0;
+    const io: PdfSaveIpc = {
+      async pdfSaveBegin(dest) {
+        return { token: 1, path: dest.path };
+      },
+      async imageSaveChunk(_t, b) {
+        written += b.length;
+      },
+      async imageSaveCommit() {
+        return { token: 1, path: "C:/out/y.pdf" };
+      },
+      async imageSaveAbort() {},
+    };
+    const res = await exportPdf(p, { ...NO_FLAT, pages: [2] }, "C:/out/y.pdf", nodeDeps(), io);
+    expect(res).toEqual({ path: "C:/out/y.pdf", pages: 1, bytes: written });
+    const two = await exportPdf(p, { ...NO_FLAT, pages: [3, 1, 3] }, "C:/out/y.pdf", nodeDeps(), io);
+    expect(two.pages).toBe(2);
   });
 });
 

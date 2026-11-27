@@ -154,16 +154,16 @@ vi.mock("../../ui/toast", () => ({
 const dlg = await import("./export-dialog");
 const {
   openPdfExportDialog,
-  checkPageRange,
   pageImageSize,
   describeExportFailure,
   PDF_EXPORT_MESSAGES,
-  RANGE_REVERSED,
-  RANGE_NOT_NUMBERS,
   rangeOutside,
   PAGE_IMAGE_MAX_SIDE,
   defaultPdfFolder,
+  preselectedSlots,
+  tidyPageList,
 } = dlg;
+const { pageOutside, pagesBadPart, PAGES_EMPTY } = await import("./page-list");
 
 let doc: FakeDocument;
 let uninstall: () => void;
@@ -232,7 +232,7 @@ interface Opened {
 }
 
 function open(
-  opts?: { pageSlot?: number; tab?: "pdf" | "image" },
+  opts?: { pageSlot?: number; pageSlots?: readonly number[]; tab?: "pdf" | "image" },
   hasForms = true,
   pageInfo: (i: number) => Promise<{ w: number; h: number; rotate: 0 | 90 | 180 | 270 }> = async () => ({ w: 612, h: 792, rotate: 0 }),
   withSource = true,
@@ -291,27 +291,31 @@ function open(
   };
 }
 
-function pickRange(d: Opened, from: string, to: string): void {
-  d.$('[data-range="range"]').click();
-  d.$("#px-from").typeText(from);
-  d.$("#px-to").typeText(to);
+/** PDF tab: Custom, then the page list typed. */
+function pickList(d: Opened, list: string): void {
+  d.$('[data-range="custom"]').click();
+  d.$("#px-pages").typeText(list);
 }
 
 /* ---------------- pure helpers ---------------- */
 
-describe("checkPageRange", () => {
-  it("accepts an inside range, and a full one as the whole document", () => {
-    expect(checkPageRange("2", "3", 5)).toEqual({ ok: true, range: [2, 3] });
-    expect(checkPageRange(" 4 ", "4", 5)).toEqual({ ok: true, range: [4, 4] });
-    expect(checkPageRange("1", "5", 5)).toEqual({ ok: true, range: undefined });
+describe("preselectedSlots and tidyPageList", () => {
+  it("cleans the slots a caller passes: whole, inside the document, distinct, ascending", () => {
+    expect(preselectedSlots({ pageSlots: [2, 0, 2] }, 3)).toEqual([0, 2]);
+    expect(preselectedSlots({ pageSlots: [1.5, -1, 3, Number.NaN, "1" as never, 1] }, 3)).toEqual([1]);
+    expect(preselectedSlots({ pageSlot: 1 }, 3)).toEqual([1]);
+    expect(preselectedSlots({ pageSlot: 5 }, 3)).toEqual([]);
+    // the list wins over the single slot, even an empty one
+    expect(preselectedSlots({ pageSlot: 1, pageSlots: [0, 2] }, 3)).toEqual([0, 2]);
+    expect(preselectedSlots({ pageSlot: 1, pageSlots: [] }, 3)).toEqual([]);
+    expect(preselectedSlots(undefined, 3)).toEqual([]);
   });
-  it("refuses pages outside the document, reversed ranges and non-numbers", () => {
-    expect(checkPageRange("0", "2", 5)).toEqual({ ok: false, error: rangeOutside(5) });
-    expect(checkPageRange("2", "6", 5)).toEqual({ ok: false, error: rangeOutside(5) });
-    expect(checkPageRange("4", "2", 5)).toEqual({ ok: false, error: RANGE_REVERSED });
-    for (const bad of ["", "1.5", "-1", "1e2", "x"]) {
-      expect(checkPageRange(bad, "2", 5)).toEqual({ ok: false, error: RANGE_NOT_NUMBERS });
-    }
+  it("tidies a readable list into document order and leaves an unreadable one alone", () => {
+    expect(tidyPageList("8-5, 3, 3", 8)).toBe("3, 5-8");
+    expect(tidyPageList("3, 1-2", 3)).toBe("1-3");
+    expect(tidyPageList("3, x", 3)).toBeNull();
+    expect(tidyPageList("9", 3)).toBeNull();
+    // still importable from the dialog, where it lived before
     expect(rangeOutside(1)).toBe("This document has only 1 page.");
   });
 });
@@ -374,7 +378,9 @@ describe("PDF export", () => {
     expect(h.exportCalls).toHaveLength(1);
     const [proj, opts, target, deps, io, onProgress] = h.exportCalls[0]!;
     expect(proj).toBe(d.s.project);
-    expect(opts).toEqual({ flattenMarks: false, flattenForms: false, range: undefined, signal: expect.any(AbortSignal) });
+    expect(opts).toEqual({ flattenMarks: false, flattenForms: false, pages: undefined, signal: expect.any(AbortSignal) });
+    // the dialog asks for pages by list only
+    expect((opts as { range?: unknown }).range).toBeUndefined();
     expect(target).toBe("E:\\Out\\Lease.pdf");
     expect(deps).toBeUndefined();
     expect(typeof (io as { pdfSaveBegin?: unknown }).pdfSaveBegin).toBe("function");
@@ -385,35 +391,97 @@ describe("PDF export", () => {
     expect(d.s.replaced).toBe(0);
   });
 
-  it("a range goes to exportPdf as 1-based [from, to]", async () => {
+  it("Custom: the typed list goes to exportPdf as its pages in document order", async () => {
     const d = open();
-    pickRange(d, "2", "3");
+    pickList(d, "3, 1");
     d.$("#px-run").click();
     await settle();
-    expect((h.exportCalls[0]![1] as { range: unknown }).range).toEqual([2, 3]);
+    const opts = h.exportCalls[0]![1] as { pages?: unknown; range?: unknown };
+    expect(opts.pages).toEqual([1, 3]);
+    expect(opts.range).toBeUndefined();
   });
 
-  it("an invalid range disables Export and says why", () => {
+  it("Custom naming every page is the whole document", async () => {
     const d = open();
-    pickRange(d, "3", "2");
+    pickList(d, "1-3");
+    d.$("#px-run").click();
+    await settle();
+    expect(h.exportCalls).toHaveLength(1);
+    expect((h.exportCalls[0]![1] as { pages?: unknown }).pages).toBeUndefined();
+  });
+
+  it("an unreadable list disables Export and says why; All pages needs no list", () => {
+    const d = open();
+    pickList(d, "3-9");
     expect(d.$("#px-run").disabled).toBe(true);
     expect(d.$("#px-note-range").hidden).toBe(false);
-    expect(d.$("#px-note-range").textContent).toBe(RANGE_REVERSED);
-    d.$("#px-to").typeText("9");
-    expect(d.$("#px-note-range").textContent).toBe(rangeOutside(3));
-    d.$("#px-to").typeText("3");
+    expect(d.$("#px-note-range").textContent).toBe(pageOutside(9, 3));
+    d.$("#px-pages").typeText("2, x");
+    expect(d.$("#px-note-range").textContent).toBe(pagesBadPart("x"));
+    d.$("#px-pages").typeText(" , ");
+    expect(d.$("#px-note-range").textContent).toBe(PAGES_EMPTY);
+    d.$('[data-range="all"]').click();
+    expect(d.$("#px-run").disabled).toBe(false);
+    expect(d.$("#px-note-range").hidden).toBe(true);
+    expect(d.$("#px-range-row").classList.contains("export-row--hidden")).toBe(true);
+    d.$('[data-range="custom"]').click();
+    d.$("#px-pages").typeText("2-3");
     expect(d.$("#px-run").disabled).toBe(false);
     expect(d.$("#px-note-range").hidden).toBe(true);
   });
 
+  it("leaving the field rewrites a readable list in its tidy form; an unreadable one stays as typed", () => {
+    const d = open();
+    pickList(d, "3, 1-2");
+    expect(d.$("#px-pages").value).toBe("3, 1-2");
+    d.$("#px-pages").dispatch("change");
+    expect(d.$("#px-pages").value).toBe("1-3");
+    d.$("#px-pages").typeText("3, x");
+    d.$("#px-pages").dispatch("change");
+    expect(d.$("#px-pages").value).toBe("3, x");
+  });
+
+  it("opened on rail slots preselects exactly those pages", async () => {
+    const d = open({ pageSlots: [2, 0] });
+    expect(d.$('[data-range="custom"]').classList.contains("btn--on")).toBe(true);
+    expect(d.$('[data-range="all"]').classList.contains("btn--on")).toBe(false);
+    expect(d.$("#px-range-row").classList.contains("export-row--hidden")).toBe(false);
+    expect(d.$("#px-pages").value).toBe("1, 3");
+    d.$("#px-run").click();
+    await settle();
+    expect((h.exportCalls[0]![1] as { pages?: unknown }).pages).toEqual([1, 3]);
+  });
+
   it("opened with a page slot preselects that one page", async () => {
     const d = open({ pageSlot: 1 });
-    expect(d.$("#px-from").value).toBe("2");
-    expect(d.$("#px-to").value).toBe("2");
+    expect(d.$('[data-range="custom"]').classList.contains("btn--on")).toBe(true);
+    expect(d.$("#px-pages").value).toBe("2");
     expect(d.$("#px-range-row").classList.contains("export-row--hidden")).toBe(false);
     d.$("#px-run").click();
     await settle();
-    expect((h.exportCalls[0]![1] as { range: unknown }).range).toEqual([2, 2]);
+    expect((h.exportCalls[0]![1] as { pages?: unknown }).pages).toEqual([2]);
+  });
+
+  it("Custom opened without slots holds the page on screen; the field is one plain text field", () => {
+    const d = open();
+    expect(d.$('[data-range="all"]').classList.contains("btn--on")).toBe(true);
+    d.$('[data-range="custom"]').click();
+    const f = d.$("#px-pages");
+    expect(f.value).toBe("2"); // view.current = slot 1
+    expect(f.getAttribute("type")).toBe("text");
+    expect(f.getAttribute("spellcheck")).toBe("false");
+    expect(f.getAttribute("placeholder")).toBe("1, 3, 5-8");
+    expect(f.getAttribute("title")).toBe("Page numbers and ranges, separated by commas");
+    expect(d.$('label[for="px-pages"]').textContent).toBe("Page numbers");
+    expect(d.has("#px-from")).toBe(false);
+    expect(d.has("#px-to")).toBe(false);
+    expect(d.has('[data-range="range"]')).toBe(false);
+  });
+
+  it("a slot list out of the document opens on All pages", () => {
+    const d = open({ pageSlots: [7, -1] });
+    expect(d.$('[data-range="all"]').classList.contains("btn--on")).toBe(true);
+    expect(d.$("#px-range-row").classList.contains("export-row--hidden")).toBe(true);
   });
 
   it("changed flags are stored on the project once, as a non-edit", async () => {
@@ -429,7 +497,7 @@ describe("PDF export", () => {
     expect(d.s.replaced).toBe(1);
     expect(d.s.edits).toEqual([false]);
     expect(d.s.project.pdf!.export).toEqual({ flattenMarks: true, flattenForms: true });
-    expect(h.exportCalls[0]![1]).toEqual({ flattenMarks: true, flattenForms: true, range: undefined, signal: expect.any(AbortSignal) });
+    expect(h.exportCalls[0]![1]).toEqual({ flattenMarks: true, flattenForms: true, pages: undefined, signal: expect.any(AbortSignal) });
 
   });
 
@@ -717,17 +785,7 @@ describe("the default export name never names a source", () => {
 
 /* ---------------- the dialog: several pages as pictures ---------------- */
 
-describe("imagePageList and pageImageFileName", () => {
-  it("All pages is every page; a range is its pages, read by the PDF tab's parser", () => {
-    const { imagePageList } = dlg;
-    expect(imagePageList("all", "9", "1", 4)).toEqual({ ok: true, pages: [1, 2, 3, 4] });
-    expect(imagePageList("range", "2", "3", 4)).toEqual({ ok: true, pages: [2, 3] });
-    expect(imagePageList("range", "1", "4", 4)).toEqual({ ok: true, pages: [1, 2, 3, 4] });
-    expect(imagePageList("range", "3", "3", 4)).toEqual({ ok: true, pages: [3] });
-    expect(imagePageList("range", "3", "2", 4)).toEqual({ ok: false, error: RANGE_REVERSED });
-    expect(imagePageList("range", "2", "5", 4)).toEqual({ ok: false, error: rangeOutside(4) });
-    expect(imagePageList("range", "x", "2", 4)).toEqual({ ok: false, error: RANGE_NOT_NUMBERS });
-  });
+describe("pageImageFileName", () => {
   it("names a page like the single-page export: no padding, the page as the user sees it", () => {
     const { pageImageFileName } = dlg;
     expect(pageImageFileName("Lease", 7, "png")).toBe("Lease - page 7.png");
@@ -735,8 +793,13 @@ describe("imagePageList and pageImageFileName", () => {
   });
 });
 
-function pickPages(d: Opened, mode: "one" | "all" | "range"): void {
+function pickPages(d: Opened, mode: "one" | "all" | "custom"): void {
   d.$(`[data-pages="${mode}"]`).click();
+}
+/** Image tab: Custom, then the page list typed. */
+function pickImageList(d: Opened, list: string): void {
+  pickPages(d, "custom");
+  d.$("#px-img-pages").typeText(list);
 }
 const savedPaths = (): string[] => h.saves.map((s) => (s.dest as { path: string }).path);
 
@@ -786,15 +849,15 @@ describe("Image export: several pages", () => {
     expect(h.log).toEqual([...steps(1), ...steps(2), ...steps(3)]);
   });
 
-  it("Page range: only those pages, JPEG quality and size on every one, progress names the page", async () => {
+  it("Custom: only those pages, JPEG quality and size on every one, progress names the page", async () => {
     let releaseLast: () => void = () => {};
     h.renderImpl = (page) => (page === 3 ? new Promise<void>((r) => (releaseLast = r)) : Promise.resolve());
     const d = open({ tab: "image" });
     await settle();
-    pickPages(d, "range");
+    pickPages(d, "custom");
     expect(d.$("#px-img-range-row").classList.contains("export-row--hidden")).toBe(false);
-    d.$("#px-img-from").typeText("2");
-    d.$("#px-img-to").typeText("3");
+    expect(d.$("#px-img-pages").value).toBe("2"); // the page on screen
+    d.$("#px-img-pages").typeText("3, 2");
     d.$('[data-format="jpeg"]').click();
     d.$("#px-quality").typeText("70");
     d.$('[data-scale="200"]').click();
@@ -825,14 +888,62 @@ describe("Image export: several pages", () => {
     await settle();
   });
 
-  it("an invalid range disables Export and says why in the PDF tab's words", () => {
+  it("an unreadable list disables Export and says why in the PDF tab's words", () => {
     const d = open({ tab: "image" });
-    pickPages(d, "range");
-    d.$("#px-img-from").typeText("3");
-    d.$("#px-img-to").typeText("2");
+    pickImageList(d, "2, 5");
     expect(d.$("#px-run").disabled).toBe(true);
     expect(d.$("#px-note-img-range").hidden).toBe(false);
-    expect(d.$("#px-note-img-range").textContent).toBe(RANGE_REVERSED);
+    expect(d.$("#px-note-img-range").textContent).toBe(pageOutside(5, 3));
+    d.$("#px-img-pages").typeText("1.5");
+    expect(d.$("#px-note-img-range").textContent).toBe(pagesBadPart("1.5"));
+    d.$("#px-img-pages").typeText("1, 3");
+    expect(d.$("#px-run").disabled).toBe(false);
+    expect(d.$("#px-note-img-range").hidden).toBe(true);
+  });
+
+  it("Custom picks only the listed pages, skipping the ones between", async () => {
+    const d = open({ tab: "image" });
+    await settle();
+    pickImageList(d, "3, 1");
+    d.$("#px-img-pages").dispatch("change");
+    expect(d.$("#px-img-pages").value).toBe("1, 3");
+    expect(d.$("#px-outpath").textContent).toBe("E:\\Out\\Lease - page 1.png … Lease - page 3.png");
+    d.$("#px-run").click();
+    await settle();
+    expect(h.opens).toEqual([[1, 3]]);
+    expect(savedPaths()).toEqual(["E:\\Out\\Lease - page 1.png", "E:\\Out\\Lease - page 3.png"]);
+    expect(d.$(".export-result__title").textContent).toBe("Exported 2 pages");
+  });
+
+  it("opened on several rail slots: Custom with the list, and Export writes those pages", async () => {
+    const d = open({ tab: "image", pageSlots: [0, 2] });
+    await settle();
+    expect(d.$('[data-pages="custom"]').classList.contains("btn--on")).toBe(true);
+    expect(d.$("#px-img-range-row").classList.contains("export-row--hidden")).toBe(false);
+    expect(d.$("#px-page-row").classList.contains("export-row--hidden")).toBe(true);
+    expect(d.$("#px-img-pages").value).toBe("1, 3");
+    d.$("#px-run").click();
+    await settle();
+    expect(h.opens).toEqual([[1, 3]]);
+    expect(savedPaths()).toEqual(["E:\\Out\\Lease - page 1.png", "E:\\Out\\Lease - page 3.png"]);
+  });
+
+  it("opened on one rail slot: This page with that page", async () => {
+    const d = open({ tab: "image", pageSlots: [1] });
+    await settle();
+    expect(d.$('[data-pages="one"]').classList.contains("btn--on")).toBe(true);
+    expect(d.$("#px-page").value).toBe("2");
+    expect(d.$("#px-name").value).toBe("Lease - page 2");
+  });
+
+  it("the Image tab has one page field, no From / To", () => {
+    const d = open({ tab: "image" });
+    pickPages(d, "custom");
+    expect(d.has("#px-img-from")).toBe(false);
+    expect(d.has("#px-img-to")).toBe(false);
+    expect(d.has('[data-pages="range"]')).toBe(false);
+    expect(d.$('label[for="px-img-pages"]').textContent).toBe("Page numbers");
+    expect(d.$("#px-img-pages").getAttribute("spellcheck")).toBe("false");
   });
 
   it("files already there: one strip with the count, Cancel focused, no Rename; Replace writes them", async () => {
@@ -934,12 +1045,11 @@ describe("Image export: several pages", () => {
     // page 1 (index 0) is a long banner that cannot fit at 300 %
     const d = open({ tab: "image" }, true, async (i) => (i === 0 ? { w: 14400, h: 200, rotate: 0 } : { w: 612, h: 792, rotate: 0 }));
     await settle();
-    pickPages(d, "range");
-    d.$("#px-img-from").typeText("2");
+    pickImageList(d, "2-3");
     await settle();
     d.$('[data-scale="300"]').click();
     expect(d.$("#px-note-reduced").hidden).toBe(true);
-    d.$("#px-img-from").typeText("1");
+    d.$("#px-img-pages").typeText("1-3");
     await settle();
     expect(d.$("#px-note-reduced").hidden).toBe(false);
     expect(d.$("#px-note-reduced").textContent).toBe(dlg.PAGES_REDUCED_NOTE);
@@ -948,12 +1058,10 @@ describe("Image export: several pages", () => {
   it("a chosen page whose PDF didn't open is named and blocks Export", async () => {
     const d = open({ tab: "image", pageSlot: 2 }, true, undefined, false);
     await settle();
-    pickPages(d, "range");
-    d.$("#px-img-from").typeText("2");
-    d.$("#px-img-to").typeText("3");
+    pickImageList(d, "2-3");
     expect(d.$("#px-note-source").textContent).toBe("Page 2's PDF couldn't be opened.");
     expect(d.$("#px-run").disabled).toBe(true);
-    d.$("#px-img-from").typeText("3");
+    d.$("#px-img-pages").typeText("3");
     expect(d.$("#px-note-source").hidden).toBe(true);
     expect(d.$("#px-run").disabled).toBe(false);
   });
@@ -963,9 +1071,7 @@ describe("Image export: several pages, one preparation", () => {
   it("prepares the chosen pages ONCE for the whole run, renders each from it, and frees it", async () => {
     const d = open({ tab: "image" });
     await settle();
-    pickPages(d, "range");
-    d.$("#px-img-from").typeText("2");
-    d.$("#px-img-to").typeText("3");
+    pickImageList(d, "2-3");
     d.$("#px-run").click();
     await settle();
     expect(h.opens).toEqual([[2, 3]]);

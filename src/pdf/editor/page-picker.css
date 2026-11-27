@@ -1,0 +1,55 @@
+/* "Insert pages from PDF" chooser (page-picker.ts). The thumbnails are the
+ * page rail's (view.css) laid out as a grid; a page not chosen is faded, a
+ * chosen one outlined in the accent. Tokens only, no z-index of its own. */
+
+.pdfed-pick {
+  width: 600px;
+  max-width: calc(100vw - 48px);
+}
+.pdfed-pick__body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-3);
+}
+.pdfed-pick__bar {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+}
+.pdfed-pick__count {
+  margin-left: auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--fs-12);
+  color: var(--text-3);
+}
+.pdfed-pick__file {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pdfed-pick__rail {
+  height: min(52vh, 440px);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-s);
+}
+.pdfed-pick__rail .pdfv-rail__list {
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: flex-start;
+}
+.pdfed-pick__rail .pdfv-thumb:not(.pdfv-thumb--selected) .pdfv-thumb__img {
+  opacity: 0.4;
+}
+.pdfed-pick__rail .pdfv-thumb--selected .pdfv-thumb__img {
+  outline: 2px solid var(--accent);
+}
+.pdfed-pick__hint,
+.pdfed-pick__note {
+  font-size: var(--fs-12);
+  color: var(--text-3);
+}

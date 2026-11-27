@@ -6,7 +6,8 @@
 // through the rail. Rendered images are cached (a few dozen small canvases,
 // LRU) so scrolling back and forth or a setPages after a page op re-uses them.
 // Editor-only extras: Ctrl/Shift multi-select through the selection store,
-// drag to reorder with a drop line, a context-menu callback.
+// drag to reorder with a drop line, a context-menu callback. Chooser extra
+// (0.9.6, `toggle`): every press adds or removes a page (Insert pages from PDF).
 
 import type { PdfRotation } from "../../core/types";
 import type { PdfDoc, PdfThumbRail, PdfThumbRailOptions, PdfViewPage } from "../types";
@@ -359,6 +360,10 @@ export function createThumbRail(opts: PdfThumbRailOptions): PdfThumbRail {
     }
     queue.clear();
     running?.cancel();
+    // A chooser swaps whole files through setPages: a Shift+click on the next
+    // file must not range from a page clicked in the last one. (The editor's
+    // rail rebuilds after every page op and keeps its anchor.)
+    if (opts.toggle) anchor = -1;
     list.textContent = "";
     const frag = document.createDocumentFragment();
     items = pages.map((p, i) => {
@@ -427,7 +432,10 @@ export function createThumbRail(opts: PdfThumbRailOptions): PdfThumbRail {
     items.forEach((it, i) => {
       const on = opts.selection ? sel.has(i) : i === current;
       it.el.setAttribute("aria-selected", on ? "true" : "false");
-      it.el.classList.toggle("pdfv-thumb--selected", opts.selection ? sel.has(i) && sel.size > 1 : false);
+      // the editor marks a selection only when it is more than the current
+      // page; a chooser marks every chosen page, one included
+      const marked = opts.selection ? (opts.toggle ? sel.has(i) : sel.has(i) && sel.size > 1) : false;
+      it.el.classList.toggle("pdfv-thumb--selected", marked);
     });
     if (items[focus]) el.setAttribute("aria-activedescendant", items[focus]!.el.id);
   }
@@ -469,10 +477,12 @@ export function createThumbRail(opts: PdfThumbRailOptions): PdfThumbRail {
   function click(i: number, mods: { ctrl: boolean; shift: boolean }): void {
     focus = i;
     if (opts.selection) {
-      const next = nextSelection(opts.selection.get(), i, anchor, mods);
-      if (!mods.shift) anchor = i;
+      // a chooser: every press adds or removes, as Ctrl does in the editor
+      const m = opts.toggle ? { ctrl: true, shift: mods.shift } : mods;
+      const next = nextSelection(opts.selection.get(), i, anchor, m);
+      if (!m.shift) anchor = i;
       opts.selection.set(next);
-      if (mods.ctrl || mods.shift) return;
+      if (m.ctrl || m.shift) return;
     }
     opts.onPick(i);
   }
@@ -587,7 +597,8 @@ export function createThumbRail(opts: PdfThumbRailOptions): PdfThumbRail {
       const to = focus + step[e.key]!;
       setFocus(to);
       if (e.shiftKey && opts.selection) {
-        opts.selection.set(nextSelection(opts.selection.get(), focus, anchor < 0 ? focus : anchor, { ctrl: false, shift: true }));
+        // a chooser adds the run to what is chosen instead of replacing it
+        opts.selection.set(nextSelection(opts.selection.get(), focus, anchor < 0 ? focus : anchor, { ctrl: !!opts.toggle, shift: true }));
       }
       return;
     }

@@ -65,6 +65,61 @@ describe("planExtract", () => {
   });
 });
 
+describe("planExtract with a page list (0.9.6)", () => {
+  const all = [P("a", 0), P("a", 1), P("a", 2)];
+
+  it("takes exactly the listed pages, in document order", () => {
+    const plan = planExtract(all, undefined, [3, 1]);
+    expect(plan.pages).toEqual([all[0], all[2]]);
+    expect(plan.entries).toEqual([{ src: "a", includePages: [0, 2], pageIndices: [0, 1] }]);
+    expect(plan.slotOf).toEqual([0, 1]);
+  });
+
+  it("drops repeats", () => {
+    expect(planExtract(all, undefined, [2, 2, 2]).pages).toEqual([all[1]]);
+  });
+
+  it("wins over a range given with it", () => {
+    expect(planExtract(all, [1, 2], [3]).pages).toEqual([all[2]]);
+  });
+
+  it("refuses a page outside the document or not a whole number, and an empty list", () => {
+    for (const pick of [[0], [4], [1.5], [1, Number.NaN]]) {
+      let err: unknown = null;
+      try {
+        planExtract(all, undefined, pick);
+      } catch (e) {
+        err = e;
+      }
+      expect(err).toBeInstanceOf(PdfExportError);
+      expect((err as PdfExportError).code).toBe("range");
+      expect((err as PdfExportError).message).toBe("Choose pages between 1 and 3.");
+    }
+    let empty: unknown = null;
+    try {
+      planExtract(all, undefined, []);
+    } catch (e) {
+      empty = e;
+    }
+    expect(empty).toBeInstanceOf(PdfExportError);
+    expect((empty as PdfExportError).code).toBe("empty");
+    expect((empty as PdfExportError).message).toBe("No pages were chosen to export.");
+  });
+
+  it("the primary is the source of the first PICKED page, not of the project's page 1", () => {
+    const mixed = [P("a", 0), P("b", 0), P("b", 1), P(null, 0)];
+    const plan = planExtract(mixed, undefined, [4, 3]);
+    expect(plan.primary).toBe("b");
+    expect(plan.pages).toEqual([mixed[2], mixed[3]]);
+    expect(plan.slotOf).toEqual([0, -1]);
+    expect(plan.entries).toEqual([{ src: "b", includePages: [1], pageIndices: [0] }]);
+  });
+
+  it("checks the list against the document even when it is empty of pages", () => {
+    expect(() => planExtract([], undefined, [1])).toThrow(/no pages/);
+  });
+});
+
 describe("wrapParagraph", () => {
   const mono = (s: string): number => s.length; // 1 unit per char
   const lines = (s: string, w: number): string[] => wrapParagraph(s, w, mono).map(([a, b]) => s.slice(a, b));

@@ -1,5 +1,6 @@
 // 0.9.5 E2E blocks: several PDF pages exported as pictures from the PDF
-// editor's Export dialog (Image tab → All pages / Page range, into a folder).
+// editor's Export dialog (Image tab → All pages / Custom page list, into a
+// folder).
 // DEV-only: imported lazily by autotest.ts, never part of a release bundle.
 //
 // Like autotest-pdf.ts, nothing under src/pdf is imported statically (the PDF
@@ -214,7 +215,7 @@ export async function runPdfPagesBlocks(ctx: PdfPagesCtx): Promise<void> {
 
   /** Open the Export dialog on the Image tab, pick `mode`, point it at the
    *  scratch folder and press Export. */
-  const startRun = async (d: PdfEditorDev, mode: "all" | "range", setup?: () => void): Promise<void> => {
+  const startRun = async (d: PdfEditorDev, mode: "all" | "custom", setup?: () => void): Promise<void> => {
     const { openPdfExportDialog } = await import("../pdf/editor/export-dialog");
     openPdfExportDialog(d.ctx, { tab: "image" });
     const pagesBtn = await until(() => $<HTMLElement>(`[data-pages="${mode}"]`), 1_000, () => `the "${mode}" pages button`);
@@ -296,12 +297,11 @@ export async function runPdfPagesBlocks(ctx: PdfPagesCtx): Promise<void> {
       for (const p of [...paths, page1]) assert(!(await ipc.pathExists(p)), `${baseName(p)} is already there before the run`);
 
       const rangeJpeg200 = (): void => {
-        setInput("#px-img-from", "2");
-        setInput("#px-img-to", "3");
+        setInput("#px-img-pages", "2-3");
         $<HTMLElement>('[data-format="jpeg"]')!.click();
         $<HTMLElement>('[data-scale="200"]')!.click();
       };
-      await startRun(d, "range", rangeJpeg200);
+      await startRun(d, "custom", rangeJpeg200);
       const title = await awaitDone();
       assert(title === "Exported 2 pages", `the first run says "${title}", not "Exported 2 pages"`);
       closeDialog();
@@ -310,7 +310,7 @@ export async function runPdfPagesBlocks(ctx: PdfPagesCtx): Promise<void> {
       await sleep(30);
 
       // Second run onto the same names: one strip with the count, then Replace.
-      await startRun(d, "range", rangeJpeg200);
+      await startRun(d, "custom", rangeJpeg200);
       const strip = await until(() => $(".export-warn__msg"), 2_000, () => "the replace strip");
       assert(strip.textContent === "2 files in this folder will be replaced.", `the strip says "${strip.textContent}"`);
       assert(document.activeElement === $('[data-w="cancel"]'), "the strip's Cancel is not focused");
@@ -334,8 +334,8 @@ export async function runPdfPagesBlocks(ctx: PdfPagesCtx): Promise<void> {
         );
         got.push(`${i + 2}: ${size!.w}x${size!.h}`);
       }
-      assert(!(await ipc.pathExists(page1)), "page 1 was written although the range was 2 to 3");
-      return `Page range 2-3, JPEG 200 % → ${got.join(", ")}; second run: "2 files in this folder will be replaced.", Cancel focused, Replace rewrote both — ${ms(t0)}`;
+      assert(!(await ipc.pathExists(page1)), "page 1 was written although the list was 2-3");
+      return `Custom 2-3, JPEG 200 % → ${got.join(", ")}; second run: "2 files in this folder will be replaced.", Cancel focused, Replace rewrote both — ${ms(t0)}`;
     } finally {
       closeDialog();
       for (const p of written) await removeTestFile(p).catch(() => {});

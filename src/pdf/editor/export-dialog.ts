@@ -1,7 +1,9 @@
 // The PDF editor's Export dialog: the document as a new PDF (all pages or a
-// range, marks and form fields optionally flattened), or pages as pictures
-// (PNG / JPEG at 100-300 %): one page (a Save As name, plus "Open as image
-// project"), or all pages / a range into a folder, one file per page.
+// typed page list such as "1, 3, 5-8", marks and form fields optionally
+// flattened), or pages as pictures (PNG / JPEG at 100-300 %): one page (a Save
+// As name, plus "Open as image project"), or all pages / a typed page list
+// into a folder, one file per page. A page list always means its pages in
+// document order: the rail is the one place that reorders pages.
 //
 // Mirrors the image editor's export dialog (src/image/export-dialog.ts) —
 // the same `.export-*` rows, segmented controls, file name + folder row with
@@ -50,6 +52,10 @@ import { setExportPreset } from "../model";
 import type { PdfEditorCtx } from "../types";
 import { CANVAS_MAX_AREA } from "../view/math";
 import { openPageImages, renderPageImage, saveImageBlob } from "./page-image";
+import { formatPageList, NO_PAGES, parsePageList, type PageListCheck } from "./page-list";
+
+// Kept importable from here, where they lived before the page list.
+export { rangeOutside, type PageListCheck } from "./page-list";
 
 /* ---------------- pure helpers (tested) ---------------- */
 
@@ -73,10 +79,10 @@ export const PAGE_IMAGE_MAX_SIDE = 8000;
  *  fallback, src/pdf/export/export.ts DEFAULT_BLANK). */
 const DEFAULT_BLANK: [number, number] = [595.28, 841.89];
 
-export type RangeCheck = { ok: true; range: [number, number] | undefined } | { ok: false; error: string };
+/** The page field's placeholder and tooltip (both tabs). */
+export const PAGES_PLACEHOLDER = "1, 3, 5-8";
+export const PAGES_FIELD_TIP = "Page numbers and ranges, separated by commas";
 
-export const RANGE_NOT_NUMBERS = "Enter the first and last page as whole numbers.";
-export const RANGE_REVERSED = "The first page must come before the last page.";
 /** `name` (no extension), or "name (edited)", "name (edited 2)"… — the first
  *  whose `folder/name.pdf` is none of `taken` (compared like Windows paths:
  *  case-insensitive, either slash). */
@@ -92,24 +98,12 @@ export function nameClearOf(name: string, folder: string, taken: readonly string
   return `${name} (edited)`;
 }
 
-export function rangeOutside(count: number): string {
-  return count === 1 ? "This document has only 1 page." : `Pages go from 1 to ${count}.`;
-}
-
-/** A typed "Pages from __ to __" (1-based, inclusive, over the CURRENT page
- *  order) → the export's range. A range that covers every page is the whole
- *  document (undefined). Refused: anything but whole numbers, a page outside
- *  1..count, and a reversed range. */
-export function checkPageRange(from: string, to: string, count: number): RangeCheck {
-  const f = from.trim();
-  const t = to.trim();
-  if (!/^\d{1,6}$/.test(f) || !/^\d{1,6}$/.test(t)) return { ok: false, error: RANGE_NOT_NUMBERS };
-  const a = Number(f);
-  const b = Number(t);
-  if (a < 1 || b < 1 || a > count || b > count) return { ok: false, error: rangeOutside(count) };
-  if (a > b) return { ok: false, error: RANGE_REVERSED };
-  if (a === 1 && b === count) return { ok: true, range: undefined };
-  return { ok: true, range: [a, b] };
+/** The 0-based slots a caller asked to preselect, cleaned: whole numbers
+ *  inside 0..count-1, distinct, ascending. `pageSlots` wins over `pageSlot`. */
+export function preselectedSlots(opts: { pageSlot?: unknown; pageSlots?: unknown } | undefined, count: number): number[] {
+  const raw: unknown[] = Array.isArray(opts?.pageSlots) ? (opts.pageSlots as unknown[]) : opts?.pageSlot !== undefined ? [opts.pageSlot] : [];
+  const ok = raw.filter((s): s is number => typeof s === "number" && Number.isInteger(s) && s >= 0 && s < count);
+  return [...new Set(ok)].sort((a, b) => a - b);
 }
 
 /** A typed page number for the Image tab, or null. */
@@ -147,26 +141,15 @@ export function pageImageSize(
 
 /* ---------------- several pages as pictures (tested) ---------------- */
 
-/** The Image tab's pages choice: the one page typed (the original export),
- *  every page, or a typed range. */
-export type ImagePagesMode = "one" | "all" | "range";
-export type PageListCheck = { ok: true; pages: number[] } | { ok: false; error: string };
+/** The Image tab's pages choice: the one page typed (the original export,
+ *  through Save As), every page, or a typed page list (into a folder). */
+export type ImagePagesMode = "one" | "all" | "custom";
 
-/** "All pages" / "Page range" → the 1-based pages to write, in document
- *  order. The range is read and refused by checkPageRange (the PDF tab's own
- *  parser and wording). */
-export function imagePageList(mode: "all" | "range", from: string, to: string, count: number): PageListCheck {
-  if (count < 1) return { ok: false, error: PDF_EXPORT_MESSAGES.empty };
-  let a = 1;
-  let b = count;
-  if (mode === "range") {
-    const r = checkPageRange(from, to, count);
-    if (!r.ok) return r;
-    if (r.range) [a, b] = r.range;
-  }
-  const pages: number[] = [];
-  for (let n = a; n <= b; n++) pages.push(n);
-  return { ok: true, pages };
+/** The field's text in its tidy form once it reads ("8-5, 3, 3" → "3, 5-8"),
+ *  or null when it does not read (it is then left as typed, with its note). */
+export function tidyPageList(raw: string, count: number): string | null {
+  const r = parsePageList(raw, count);
+  return r.ok ? formatPageList(r.pages) : null;
 }
 
 /** A page picture's file name — the single-page export's default name:
@@ -317,8 +300,12 @@ function isTextField(t: EventTarget | null): boolean {
 let openCloser: (() => void) | null = null;
 
 export interface PdfExportDialogOptions {
-  /** 0-based slot: preselect that page (PDF: a one-page range; Image: the page) */
+  /** 0-based slot: preselect that page (PDF: Custom with that page; Image: This page) */
   pageSlot?: number;
+  /** 0-based slots (the rail's selection): preselect exactly these pages.
+   *  Wins over pageSlot. PDF tab: Custom with the list. Image tab: one slot →
+   *  This page; several → Custom with the list. */
+  pageSlots?: readonly number[];
   /** which tab opens (default "pdf"); "Export page as image" passes "image" */
   tab?: PdfExportTab;
 }
@@ -329,23 +316,21 @@ export function openPdfExportDialog(ctx: PdfEditorCtx, opts?: PdfExportDialogOpt
   const pages = (): number => session.project.pdf?.pages.length ?? 0;
 
   let tab: PdfExportTab = opts?.tab === "image" ? "image" : "pdf";
-  const slot0 =
-    typeof opts?.pageSlot === "number" && Number.isInteger(opts.pageSlot) && opts.pageSlot >= 0 && opts.pageSlot < pages()
-      ? opts.pageSlot
-      : null;
+  const slots = preselectedSlots(opts, pages());
+  const current = Math.min(Math.max(0, ctx.view.state.get().current), Math.max(0, pages() - 1));
+  // Custom always opens readable: the given pages, else the page on screen.
+  const listOpen = slots.length > 0 ? formatPageList(slots.map((s) => s + 1)) : String(current + 1);
 
   // PDF tab
   const preset0: PdfExportPreset = session.project.pdf?.export ?? { flattenMarks: false, flattenForms: false };
   let flattenMarks = preset0.flattenMarks;
   let flattenForms = preset0.flattenForms;
-  let rangeMode: "all" | "range" = slot0 !== null ? "range" : "all";
-  let rangeFrom = String(slot0 !== null ? slot0 + 1 : 1);
-  let rangeTo = String(slot0 !== null ? slot0 + 1 : Math.max(1, pages()));
+  let rangeMode: "all" | "custom" = slots.length > 0 ? "custom" : "all";
+  let pagesText = listOpen;
   let pdfName = sanitizeFileName(session.project.name);
 
   // Image tab
-  const current = Math.min(Math.max(0, ctx.view.state.get().current), Math.max(0, pages() - 1));
-  let pageText = String((slot0 ?? current) + 1);
+  let pageText = String((slots[0] ?? current) + 1);
   let imgFormat: PageImageFormat = "png";
   let quality = DEFAULT_QUALITY;
   let scale: ImageScale = 100;
@@ -354,9 +339,8 @@ export function openPdfExportDialog(ctx: PdfEditorCtx, opts?: PdfExportDialogOpt
   /** the page box (points, as shown) of the Image tab's page, once known */
   let pageBox: { page: number; w: number; h: number; rotate: number } | null = null;
   /** several pages: which, and the boxes read so far (1-based page → box) */
-  let imgPages: ImagePagesMode = "one";
-  let imgFrom = "1";
-  let imgTo = String(Math.max(1, pages()));
+  let imgPages: ImagePagesMode = slots.length > 1 ? "custom" : "one";
+  let imgPagesText = slots.length > 1 ? listOpen : String(current + 1);
   const boxes = new Map<number, { w: number; h: number; rotate: number } | null>();
   let scanGen = 0;
 
@@ -492,9 +476,10 @@ export function openPdfExportDialog(ctx: PdfEditorCtx, opts?: PdfExportDialogOpt
     return pdfSourcePaths(session.project).map((path) => ({ path }));
   }
 
-  function rangeCheck(): RangeCheck {
-    if (rangeMode === "all") return { ok: true, range: undefined };
-    return checkPageRange(rangeFrom, rangeTo, pages());
+  /** The PDF tab's pages: null = the whole document. */
+  function pdfPages(): PageListCheck | null {
+    if (rangeMode === "all") return null;
+    return parsePageList(pagesText, pages());
   }
   function imagePage(): number | null {
     return parsePageNumber(pageText, pages());
@@ -553,8 +538,12 @@ export function openPdfExportDialog(ctx: PdfEditorCtx, opts?: PdfExportDialogOpt
   function multi(): boolean {
     return tab === "image" && imgPages !== "one";
   }
+  /** The Image tab's several pages, 1-based, in document order. */
   function imageList(): PageListCheck {
-    return imagePageList(imgPages === "range" ? "range" : "all", imgFrom, imgTo, pages());
+    const n = pages();
+    if (n < 1) return { ok: false, error: NO_PAGES };
+    if (imgPages === "all") return { ok: true, pages: Array.from({ length: n }, (_, i) => i + 1) };
+    return parsePageList(imgPagesText, n);
   }
   /** Reads the boxes of the chosen pages not read yet (for the "reduced"
    *  note), one after another; a newer choice takes over. */
@@ -577,6 +566,34 @@ export function openPdfExportDialog(ctx: PdfEditorCtx, opts?: PdfExportDialogOpt
 
   /* ============================ FORM ============================ */
 
+  /** The one page field of either tab. A page number is never spell checked. */
+  function pagesField(id: string, value: string): string {
+    return (
+      `<input class="input" id="${id}" type="text" maxlength="500" autocomplete="off" spellcheck="false"` +
+      ` placeholder="${escapeHtml(PAGES_PLACEHOLDER)}" title="${escapeHtml(PAGES_FIELD_TIP)}" value="${escapeHtml(value)}" />`
+    );
+  }
+
+  /** Wires a page field: every keystroke re-reads it; leaving it (or Enter)
+   *  rewrites a readable list in its tidy form, so "3, 1" shows as "1, 3" —
+   *  the order the pages are exported in. */
+  function wirePagesField(id: string, set: (v: string) => void, after: () => void): void {
+    const input = q<HTMLInputElement>(`#${id}`);
+    if (!input) return;
+    input.addEventListener("input", () => {
+      set(input.value);
+      refresh();
+      after();
+    });
+    input.addEventListener("change", () => {
+      const tidy = tidyPageList(input.value, pages());
+      if (tidy === null || tidy === input.value) return;
+      input.value = tidy;
+      set(tidy);
+      refresh();
+    });
+  }
+
   function renderForm(): void {
     const n = pages();
     const tabs = `
@@ -592,15 +609,13 @@ export function openPdfExportDialog(ctx: PdfEditorCtx, opts?: PdfExportDialogOpt
         <label>Pages</label>
         <div class="export-seg" id="px-range-mode">
           <button class="btn ${rangeMode === "all" ? "btn--on" : ""}" data-range="all">All pages</button>
-          <button class="btn ${rangeMode === "range" ? "btn--on" : ""}" data-range="range">Range</button>
+          <button class="btn ${rangeMode === "custom" ? "btn--on" : ""}" data-range="custom">Custom</button>
         </div>
       </div>
-      <div class="export-row ${rangeMode === "range" ? "" : "export-row--hidden"}" id="px-range-row">
-        <label for="px-from">From</label>
+      <div class="export-row ${rangeMode === "custom" ? "" : "export-row--hidden"}" id="px-range-row">
+        <label for="px-pages">Page numbers</label>
         <div class="export-row__control">
-          <input class="input export-num" id="px-from" type="number" min="1" max="${n}" step="1" value="${escapeHtml(rangeFrom)}" aria-label="First page" />
-          <span class="export-dim-x">to</span>
-          <input class="input export-num" id="px-to" type="number" min="1" max="${n}" step="1" value="${escapeHtml(rangeTo)}" aria-label="Last page" />
+          ${pagesField("px-pages", pagesText)}
           <span class="pdfx-of">of ${n}</span>
         </div>
       </div>
@@ -625,18 +640,16 @@ export function openPdfExportDialog(ctx: PdfEditorCtx, opts?: PdfExportDialogOpt
     const imageRows = `
       <div class="export-row">
         <label>Pages</label>
-        <div class="export-seg" id="px-img-pages">
+        <div class="export-seg" id="px-img-mode">
           <button class="btn ${imgPages === "one" ? "btn--on" : ""}" data-pages="one">This page</button>
           <button class="btn ${imgPages === "all" ? "btn--on" : ""}" data-pages="all">All pages</button>
-          <button class="btn ${imgPages === "range" ? "btn--on" : ""}" data-pages="range">Page range</button>
+          <button class="btn ${imgPages === "custom" ? "btn--on" : ""}" data-pages="custom">Custom</button>
         </div>
       </div>
-      <div class="export-row ${imgPages === "range" ? "" : "export-row--hidden"}" id="px-img-range-row">
-        <label for="px-img-from">From</label>
+      <div class="export-row ${imgPages === "custom" ? "" : "export-row--hidden"}" id="px-img-range-row">
+        <label for="px-img-pages">Page numbers</label>
         <div class="export-row__control">
-          <input class="input export-num" id="px-img-from" type="number" min="1" max="${n}" step="1" value="${escapeHtml(imgFrom)}" aria-label="First page" />
-          <span class="export-dim-x">to</span>
-          <input class="input export-num" id="px-img-to" type="number" min="1" max="${n}" step="1" value="${escapeHtml(imgTo)}" aria-label="Last page" />
+          ${pagesField("px-img-pages", imgPagesText)}
           <span class="pdfx-of">of ${n}</span>
         </div>
       </div>
@@ -715,13 +728,14 @@ export function openPdfExportDialog(ctx: PdfEditorCtx, opts?: PdfExportDialogOpt
   function refresh(keepWarning = false): void {
     let ok = true;
     if (tab === "pdf") {
-      const r = rangeCheck();
+      const r = pdfPages();
+      const err = r === null || r.ok ? null : r.error;
       const note = q<HTMLElement>("#px-note-range");
       if (note) {
-        note.hidden = r.ok;
-        note.textContent = r.ok ? "" : r.error;
+        note.hidden = err === null;
+        note.textContent = err ?? "";
       }
-      ok = r.ok;
+      ok = err === null;
     } else if (multi()) {
       const l = imageList();
       const noteRange = q<HTMLElement>("#px-note-img-range");
@@ -810,20 +824,17 @@ export function openPdfExportDialog(ctx: PdfEditorCtx, opts?: PdfExportDialogOpt
     });
     if (tab === "pdf") {
       segClick("#px-range-mode", "data-range", (v) => {
-        rangeMode = v === "range" ? "range" : "all";
-        q<HTMLElement>("#px-range-row")?.classList.toggle("export-row--hidden", rangeMode !== "range");
+        rangeMode = v === "custom" ? "custom" : "all";
+        q<HTMLElement>("#px-range-row")?.classList.toggle("export-row--hidden", rangeMode !== "custom");
         refresh();
       });
-      const from = q<HTMLInputElement>("#px-from")!;
-      const to = q<HTMLInputElement>("#px-to")!;
-      from.addEventListener("input", () => {
-        rangeFrom = from.value;
-        refresh();
-      });
-      to.addEventListener("input", () => {
-        rangeTo = to.value;
-        refresh();
-      });
+      wirePagesField(
+        "px-pages",
+        (v) => {
+          pagesText = v;
+        },
+        () => {},
+      );
       const fm = q<HTMLInputElement>("#px-flat-marks")!;
       fm.addEventListener("change", () => {
         flattenMarks = fm.checked;
@@ -833,24 +844,19 @@ export function openPdfExportDialog(ctx: PdfEditorCtx, opts?: PdfExportDialogOpt
         flattenForms = ff.checked;
       });
     } else {
-      segClick("#px-img-pages", "data-pages", (v) => {
-        const next: ImagePagesMode = v === "all" ? "all" : v === "range" ? "range" : "one";
+      segClick("#px-img-mode", "data-pages", (v) => {
+        const next: ImagePagesMode = v === "all" ? "all" : v === "custom" ? "custom" : "one";
         if (next === imgPages) return;
         imgPages = next;
         renderForm();
       });
-      const imgFromEl = q<HTMLInputElement>("#px-img-from")!;
-      const imgToEl = q<HTMLInputElement>("#px-img-to")!;
-      imgFromEl.addEventListener("input", () => {
-        imgFrom = imgFromEl.value;
-        refresh();
-        void scanBoxes();
-      });
-      imgToEl.addEventListener("input", () => {
-        imgTo = imgToEl.value;
-        refresh();
-        void scanBoxes();
-      });
+      wirePagesField(
+        "px-img-pages",
+        (v) => {
+          imgPagesText = v;
+        },
+        () => void scanBoxes(),
+      );
       const page = q<HTMLInputElement>("#px-page")!;
       page.addEventListener("input", () => {
         pageText = page.value;
@@ -1033,8 +1039,8 @@ export function openPdfExportDialog(ctx: PdfEditorCtx, opts?: PdfExportDialogOpt
     if (exporting) return;
     if (multi()) return onExportPagesClick();
     if (tab === "pdf") {
-      const r = rangeCheck();
-      if (!r.ok) {
+      const r = pdfPages();
+      if (r !== null && !r.ok) {
         toast.refuse(r.error);
         return;
       }
@@ -1137,8 +1143,9 @@ export function openPdfExportDialog(ctx: PdfEditorCtx, opts?: PdfExportDialogOpt
     if (exporting || closed) return Promise.resolve();
     rememberChoices();
     const which = tab;
-    const r = rangeCheck();
-    const range = r.ok ? r.range : undefined;
+    // A list that names every page is the whole document, as before.
+    const r = pdfPages();
+    const list = r !== null && r.ok && r.pages.length < pages() ? r.pages : undefined;
     const flags = { flattenMarks, flattenForms: ctx.hasForms.get() ? flattenForms : false };
     const page = imagePage();
     const size = imageSize();
@@ -1155,7 +1162,7 @@ export function openPdfExportDialog(ctx: PdfEditorCtx, opts?: PdfExportDialogOpt
           progress(0, "Preparing pages");
           const { exportPdf } = await import("../export/export");
           // Cancel stops the build (opts.signal) and the write (the save IPC).
-          const done = await exportPdf(project, { ...flags, range, signal: ac.signal }, target, undefined, abortableSaveIpc(ac.signal), (x) =>
+          const done = await exportPdf(project, { ...flags, pages: list, signal: ac.signal }, target, undefined, abortableSaveIpc(ac.signal), (x) =>
             progress(x, "Saving"),
           );
           path = done.path;

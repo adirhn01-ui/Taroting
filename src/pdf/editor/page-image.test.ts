@@ -3,11 +3,11 @@ import type { ProjectFile } from "../../core/types";
 
 // page-image's two renderers against recorders for the PDF build, pdf.js and
 // the shared worker: the one-page path builds a one-page PDF per call; the
-// several-pages path builds ONE PDF for the chosen span, opens it once and
-// frees it exactly once whatever happens.
+// several-pages path builds ONE PDF of exactly the chosen pages, opens it once
+// and frees it exactly once whatever happens.
 
 const h = vi.hoisted(() => ({
-  builds: [] as { range: unknown; signal: unknown }[],
+  builds: [] as { range: unknown; pages: unknown; signal: unknown }[],
   buildImpl: null as null | ((signal?: AbortSignal) => Promise<Uint8Array>),
   opens: 0,
   openImpl: null as null | (() => Promise<unknown>),
@@ -23,8 +23,8 @@ const h = vi.hoisted(() => ({
 vi.mock("../../core/ipc", () => ({ ipc: {} }));
 vi.mock("../export/deps", () => ({ appDeps: () => Promise.resolve({}) }));
 vi.mock("../export/export", () => ({
-  buildPdf: (_p: unknown, opts: { range: unknown; signal?: AbortSignal }) => {
-    h.builds.push({ range: opts.range, signal: opts.signal });
+  buildPdf: (_p: unknown, opts: { range: unknown; pages?: unknown; signal?: AbortSignal }) => {
+    h.builds.push({ range: opts.range, pages: opts.pages, signal: opts.signal });
     return h.buildImpl ? h.buildImpl(opts.signal) : Promise.resolve(new Uint8Array([1]));
   },
 }));
@@ -103,21 +103,22 @@ describe("renderPageImage (This page)", () => {
       [2, 2],
       [3, 3],
     ]);
+    expect(h.builds.map((b) => b.pages)).toEqual([undefined, undefined]);
     expect(h.getPages).toEqual([1, 1]);
     expect([h.destroys, h.releases]).toEqual([2, 2]);
   });
 });
 
 describe("openPageImages (several pages)", () => {
-  it("builds and opens ONE PDF for the chosen span and renders every page from it", async () => {
+  it("builds and opens ONE PDF of the chosen pages and renders every page from it", async () => {
     const ac = new AbortController();
     const images = await openPageImages(project, [4, 5, 6, 7], ac.signal);
     const blobs = [];
     for (const n of [4, 5, 6, 7]) blobs.push(await images.render(req(n)));
     await images.close();
-    expect(h.builds).toEqual([{ range: [4, 7], signal: ac.signal }]);
+    expect(h.builds).toEqual([{ range: undefined, pages: [4, 5, 6, 7], signal: ac.signal }]);
     expect(h.opens).toBe(1);
-    // output page k of the span is document page first + k - 1
+    // output page k of the built PDF is the k-th chosen page
     expect(h.getPages).toEqual([1, 2, 3, 4]);
     expect(blobs).toEqual([1, 2, 3, 4].map(() => ({ size: 1, w: 50, h: 100 })));
     // every page let go, every canvas emptied
@@ -146,10 +147,26 @@ describe("openPageImages (several pages)", () => {
     expect([h.releases, h.destroys]).toEqual([1, 1]);
   });
 
-  it("refuses a page outside the prepared span", async () => {
+  it("refuses a page that was not chosen", async () => {
     const images = await openPageImages(project, [2, 3]);
     await expect(images.render(req(1))).rejects.toThrow(RangeError);
     await expect(images.render(req(4))).rejects.toThrow(RangeError);
+    await expect(images.render(req(2.5))).rejects.toThrow(RangeError);
+    await images.close();
+  });
+
+  it("builds only the chosen pages, in document order, not the span between them", async () => {
+    const images = await openPageImages(project, [7, 2, 7]);
+    expect(h.builds).toHaveLength(1);
+    expect(h.builds[0]!.pages).toEqual([2, 7]);
+    expect(h.builds[0]!.range).toBeUndefined();
+    // page 7 is the second page of the built PDF
+    await images.render(req(7));
+    await images.render(req(2));
+    expect(h.getPages).toEqual([2, 1]);
+    // page 4 lies between the chosen ones but was never built
+    await expect(images.render(req(4))).rejects.toThrow(RangeError);
+    expect(h.getPages).toEqual([2, 1]);
     await images.close();
   });
 

@@ -89,11 +89,12 @@ export interface PageImages {
 }
 
 /**
- * The several-pages export's renderer: ONE PDF is built for the span of the
- * chosen pages (`buildPdf`'s own `range`: first..last chosen page, marks and
- * form fields flattened exactly like renderPageImage), opened once in pdf.js,
- * and then painted page by page on demand. renderPageImage per page would
- * re-read and re-parse the whole source PDF for every page.
+ * The several-pages export's renderer: ONE PDF is built for the chosen pages
+ * and only those (`buildPdf`'s own `pages`, in document order, marks and form
+ * fields flattened exactly like renderPageImage), opened once in pdf.js, and
+ * then painted page by page on demand. renderPageImage per page would re-read
+ * and re-parse the whole source PDF for every page; building the span
+ * first..last would build 500 pages for "1, 500".
  *
  * `signal` cancels the preparation (the build and the open) only; a render
  * that has started finishes. On any failure while preparing, everything taken
@@ -102,12 +103,9 @@ export interface PageImages {
 export async function openPageImages(project: ProjectFile, pages: readonly number[], signal?: AbortSignal): Promise<PageImages> {
   if (signal?.aborted) throw abortError();
   if (pages.length === 0) throw new RangeError("No pages to render.");
-  let first = pages[0]!;
-  let last = pages[0]!;
-  for (const p of pages) {
-    if (p < first) first = p;
-    if (p > last) last = p;
-  }
+  // document order, no repeats: the built PDF's page k is list[k - 1]
+  const list = [...new Set(pages)].sort((a, b) => a - b);
+  const slot = new Map(list.map((n, i) => [n, i + 1] as const));
   const [{ buildPdf }, { appDeps }, pdfjsMod] = await Promise.all([
     import("../export/export"),
     import("../export/deps"),
@@ -115,7 +113,7 @@ export async function openPageImages(project: ProjectFile, pages: readonly numbe
   ]);
   const deps = await appDeps();
   if (signal?.aborted) throw abortError();
-  const bytes = await buildPdf(project, { flattenMarks: true, flattenForms: true, range: [first, last], signal }, deps);
+  const bytes = await buildPdf(project, { flattenMarks: true, flattenForms: true, pages: list, signal }, deps);
   if (signal?.aborted) throw abortError();
 
   const pdfjs = await pdfjsMod.loadPdfjs();
@@ -140,10 +138,9 @@ export async function openPageImages(project: ProjectFile, pages: readonly numbe
   return {
     async render(req: PageImageRequest): Promise<Blob> {
       if (freed) throw new Error("The pages were already closed.");
-      if (!Number.isInteger(req.page) || req.page < first || req.page > last) {
-        throw new RangeError(`Page ${req.page} was not prepared.`);
-      }
-      const page = (await doc.getPage(req.page - first + 1)) as unknown as PageLike;
+      const at = slot.get(req.page);
+      if (at === undefined) throw new RangeError(`Page ${req.page} was not prepared.`);
+      const page = (await doc.getPage(at)) as unknown as PageLike;
       const canvas = document.createElement("canvas");
       try {
         const vp1 = page.getViewport({ scale: 1 });

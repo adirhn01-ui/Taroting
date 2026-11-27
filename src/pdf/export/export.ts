@@ -57,7 +57,7 @@ function blankSize(w: number | undefined, h: number | undefined): [number, numbe
 export async function buildPdf(project: ProjectFile, opts: PdfExportOptions, deps: ExportDeps): Promise<Uint8Array> {
   const pdf = project.pdf;
   if (!pdf) throw new PdfExportError("empty", "This project has no PDF pages.");
-  const plan = planExtract(pdf.pages, opts.range);
+  const plan = planExtract(pdf.pages, opts.range, opts.pages);
 
   // Every source the output reads: present, and the same file it was.
   const bytes = new Map<string, Uint8Array>();
@@ -213,6 +213,6 @@ export async function exportPdf(
   const d = deps ?? (await appDeps());
   const out = await buildPdf(project, opts, d);
   const path = await writePdf(io ?? ipc, target, projectSources(project), out, onProgress);
-  const pages = planExtract(project.pdf!.pages, opts.range).pages.length;
+  const pages = planExtract(project.pdf!.pages, opts.range, opts.pages).pages.length;
   return { path, pages, bytes: out.length };
 }

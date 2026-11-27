@@ -26,7 +26,7 @@ export interface PlannedEntry {
 }
 
 export interface ExtractPlan {
-  /** the output pages after `range`, in order */
+  /** the output pages after `range` / `pick`, in order */
   pages: PdfPage[];
   /** PdfSource.id of the primary document (the first source used), or null
    *  when every output page is blank */
@@ -47,9 +47,32 @@ export function checkRange(range: [number, number] | undefined, count: number): 
   return [from, to];
 }
 
-export function planExtract(all: readonly PdfPage[], range?: [number, number]): ExtractPlan {
-  const [from, to] = checkRange(range, all.length);
-  const pages = all.slice(from - 1, to);
+/** 1-based output pages → their 0-based indices, ascending, repeats dropped
+ *  (the export is always in document order: the rail is where pages are
+ *  reordered). Refused: an empty list, a non-integer, a page outside 1..count. */
+export function checkPages(pages: readonly number[], count: number): number[] {
+  if (count === 0) throw new PdfExportError("empty", "The document has no pages to export.");
+  if (pages.length === 0) throw new PdfExportError("empty", "No pages were chosen to export.");
+  // bounded by the document, so a crafted list cannot allocate more than it
+  const seen = new Uint8Array(count);
+  for (const n of pages) {
+    if (!Number.isInteger(n) || n < 1 || n > count) throw new PdfExportError("range", `Choose pages between 1 and ${count}.`);
+    seen[n - 1] = 1;
+  }
+  const out: number[] = [];
+  for (let i = 0; i < count; i++) if (seen[i]) out.push(i);
+  return out;
+}
+
+/** The output pages (`pick`, 1-based, wins over `range` when both are given;
+ *  neither = every page) and how pdf.js extracts them. */
+export function planExtract(all: readonly PdfPage[], range?: [number, number], pick?: readonly number[]): ExtractPlan {
+  let pages: PdfPage[];
+  if (pick) pages = checkPages(pick, all.length).map((i) => all[i]!);
+  else {
+    const [from, to] = checkRange(range, all.length);
+    pages = all.slice(from - 1, to);
+  }
   const slotOf: number[] = [];
   let primary: string | null = null;
   // per source: per use-level: page → slot
