@@ -13,7 +13,9 @@
 //   - signature: pen outlines of its normalised strokes scaled into its box,
 //     width SIGNATURE_WIDTH_FRACTION of the box's smaller side;
 //   - text: one div per laid-out line (export's breaks and line height), in a
-//     foreignObject clipped to the box.
+//     foreignObject clipped to the box;
+//   - cut fill: a filled box (nothing for None); cut-out: an empty
+//     foreignObject over its frame, filled by the lazy cut-out renderer.
 //
 // Every colour reaching an attribute goes through the hex normaliser (a .trt
 // is untrusted); nothing here reads the DOM back.
@@ -530,13 +532,36 @@ export function markNode(
     case "text":
       node = textNode(a);
       break;
+    case "cutfill":
+      // (0.9.6) the spot a cut-out left; no colour = None: the page shows
+      if (!a.c) return null;
+      node = svg("rect", { x: n2(a.x), y: n2(a.y), width: n2(a.w), height: n2(a.h), fill: col(a.c, "#ffffff") });
+      break;
+    case "cutout":
+      node = cutoutNode(a);
+      break;
   }
   if (node) node.setAttribute("data-id", a.id);
   return node;
 }
 
-/** A picture whose file is missing: its box, tinted, dashed and crossed. */
-function missingNode(a: { x: number; y: number; w: number; h: number }): SVGElement {
+/** (0.9.6) A cut-out's node: a foreignObject over its upright frame, turned
+ *  into its box like a picture, holding the box the cut-out renderer
+ *  (cut-render.ts) puts the piece's canvas in. Empty until then. */
+export function cutoutNode(a: Extract<PdfAnnot, { t: "cutout" }>): SVGElement {
+  const [fx, fy, fw, fh] = frameRect(a);
+  const fo = svg("foreignObject", { x: n2(fx), y: n2(fy), width: n2(Math.max(fw, 0)), height: n2(Math.max(fh, 0)), class: "pdfmk-cutout" });
+  turn(fo, a);
+  const box = document.createElement("div");
+  box.className = "pdfmk-cutout__box";
+  fo.appendChild(box);
+  fo.setAttribute("data-id", a.id);
+  return fo;
+}
+
+/** A picture whose file is missing (and, 0.9.6, a cut-out whose PDF can't be
+ *  drawn): its box, tinted, dashed and crossed. */
+export function missingNode(a: { x: number; y: number; w: number; h: number }): SVGElement {
   const g = svg("g", { class: "pdfmk-missing" });
   g.appendChild(svg("rect", { x: n2(a.x), y: n2(a.y), width: n2(a.w), height: n2(a.h), class: "pdfmk-mark--missing" }));
   const x0 = n2(a.x);

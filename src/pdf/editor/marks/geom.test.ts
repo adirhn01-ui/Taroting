@@ -149,6 +149,32 @@ describe("hit testing", () => {
   });
 });
 
+describe("cut-outs and their fills (0.9.6)", () => {
+  const piece = (id: string, x: number, y: number, w: number, h: number): PdfAnnot => ({ id, t: "cutout", x, y, w, h, src: "src", page: 0, cut: [x, y, w, h] });
+  const fill = (id: string, of: string, x: number, y: number, w: number, h: number): PdfAnnot => ({ id, t: "cutfill", x, y, w, h, of, c: "#ffffff" });
+
+  it("a click takes a mark drawn BEFORE a cut-out over it: pieces draw under every mark", () => {
+    // list order: the ink first, then the cut (addCutout appends fill + piece)
+    const list = [ink("ink", [0, 50, 1, 200, 50, 1], 4), fill("f", "c", 20, 20, 100, 60), piece("c", 20, 20, 100, 60)];
+    expect(topmostAt(list, 60, 50, 0)?.id).toBe("ink");
+    // off the ink, the piece is hit (never the fill under it)
+    expect(topmostAt(list, 60, 30, 0)?.id).toBe("c");
+  });
+
+  it("a cut fill is never hit, swept or marqueed", () => {
+    const f = fill("f", "c", 10, 10, 50, 50);
+    expect(sweepHit(f, 30, 30, 30, 30, 0)).toBe(false);
+    expect(sweepHit(f, 0, 0, 100, 100, 10)).toBe(false);
+    expect(topmostAt([f], 30, 30, 0)).toBeNull();
+    const list = [f, piece("c", 100, 100, 20, 20), white("w", 10, 10, 5, 5)];
+    expect(marqueeHits(list, [0, 0, 200, 200]).map((a) => a.id)).toEqual(["c", "w"]);
+    // the eraser takes the piece and the whiteout, never the fill
+    const hits = new Set<string>();
+    eraserHits(list, 0, 0, 120, 120, 2, hits);
+    expect([...hits].sort()).toEqual(["c", "w"]);
+  });
+});
+
 describe("resize handles", () => {
   const from: [number, number, number, number] = [100, 100, 200, 100];
   it("finds a handle within its reach", () => {

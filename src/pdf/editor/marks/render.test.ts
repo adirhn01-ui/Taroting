@@ -182,6 +182,31 @@ describe("marks placed on a turned page (r)", () => {
   });
 });
 
+describe("cut-outs and their fills (0.9.6)", () => {
+  it("a fill with a colour is a filled rect (normalised); without one it draws nothing", () => {
+    const n = node({ id: "f", t: "cutfill", x: 10, y: 20, w: 30, h: 40, of: "c", c: "#AbCdEf" });
+    expect(n.tagName).toBe("RECT");
+    expect([n.getAttribute("x"), n.getAttribute("y"), n.getAttribute("width"), n.getAttribute("height")]).toEqual(["10", "20", "30", "40"]);
+    expect(n.getAttribute("fill")).toBe("#abcdef");
+    expect(n.getAttribute("data-id")).toBe("f");
+    expect(markNode({ id: "f", t: "cutfill", x: 10, y: 20, w: 30, h: 40, of: "c" }, [], (p) => p)).toBeNull();
+  });
+
+  it("a cut-out is a foreignObject over its upright frame, turned like a picture, holding the canvas box", () => {
+    const fo = node({ id: "c", t: "cutout", x: 100, y: 100, w: 40, h: 200, src: "s", page: 0, cut: [0, 0, 200, 40], r: 90 });
+    expect(fo.tagName).toBe("FOREIGNOBJECT");
+    expect([fo.getAttribute("x"), fo.getAttribute("y"), fo.getAttribute("width"), fo.getAttribute("height")]).toEqual(["20", "180", "200", "40"]);
+    expect(fo.getAttribute("transform")).toBe("rotate(-90 120 200)");
+    expect(fo.getAttribute("data-id")).toBe("c");
+    expect(fo.classList.contains("pdfmk-cutout")).toBe(true);
+    expect(fo.children).toHaveLength(1);
+    expect(fo.children[0]!.classList.contains("pdfmk-cutout__box")).toBe(true);
+    const flat = node({ id: "c", t: "cutout", x: 1, y: 2, w: 3, h: 4, src: "s", page: 0, cut: [0, 0, 3, 4] });
+    expect([flat.getAttribute("x"), flat.getAttribute("width")]).toEqual(["1", "3"]);
+    expect(flat.getAttribute("transform")).toBeNull();
+  });
+});
+
 describe("text box look", () => {
   const base: Extract<PdfAnnot, { t: "text" }> = { id: "t", t: "text", x: 10, y: 20, w: 100, h: 30, text: "hi", font: "Arial", size: 10, c: "#000000", bold: false, italic: false, align: "left" };
 

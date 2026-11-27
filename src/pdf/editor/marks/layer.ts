@@ -5,7 +5,8 @@
 // its CSS size changes.
 //
 // Inside the turned group, bottom to top:
-//   marks  — the saved marks (render.ts; page pictures first, drawOrder),
+//   marks  — the saved marks (render.ts; in drawOrder: page pictures, cut
+//            fills and cut-outs under every other mark),
 //            repainted for a page only when that
 //            page's mark list (`pdf.annots[pageId]`, an immutable array)
 //            changes reference; a repaint builds nodes only for the mark
@@ -17,14 +18,20 @@
 // page) or a blank page's own w/h. A frame lives exactly between the view's
 // `pagevisible` and `pagehidden` for its page; pages already visible when the
 // layer mounts are picked up at once. Nothing runs at rest.
+//
+// Cut-outs (0.9.6) are drawn by a renderer of their own (cut-render.ts),
+// imported on the first cut-out painted: a project without one never loads
+// it. Their nodes are handed to it as they are built and taken back as they
+// leave a page.
 
-import type { MediaRef, PdfAnnot, PdfPage, PdfRotation, ProjectFile } from "../../../core/types";
+import type { MediaRef, PdfAnnot, PdfCutout, PdfPage, PdfRotation, ProjectFile } from "../../../core/types";
 import { mediaUrl } from "../../../core/ipc";
 import { onFontsChanged } from "../../../fonts";
 import { drawOrder, mediaFileKey, pageAnnots } from "../../model";
 import type { PdfEditorCtx } from "../../types";
+import type { CutRenderer } from "./cut-render";
 import { boxPoints, pageTransform } from "./geom";
-import { SVG_NS, fontStateOf, markNode, needsFontRuntime } from "./render";
+import { SVG_NS, cutoutNode, fontStateOf, markNode, missingNode, needsFontRuntime } from "./render";
 
 export interface PageInfo {
   /** unrotated page size, points */
@@ -56,6 +63,8 @@ export interface MarkLayer {
   infoAsync(key: string): Promise<PageInfo | null>;
   /** called when a page's frame appears (or is rebuilt) and when it goes */
   onFrame(fn: (key: string, frame: PageFrame | null) => void): () => void;
+  /** (0.9.6) the cut-out renderer, loaded on first use */
+  cutRenderer(): Promise<CutRenderer>;
   dispose(): void;
 }
 
@@ -89,6 +98,73 @@ export function createMarkLayer(ctx: PdfEditorCtx): MarkLayer {
     const set = ctx.missingPictures?.get();
     return !!set && set.size > 0 && set.has(mediaFileKey(ref));
   };
+
+  /* ---- cut-outs (0.9.6) ---- */
+  /** each frame's cut-out nodes (pieces and placeholders) handed to the renderer */
+  const cutNodes = new Map<string, Set<SVGElement>>();
+  let cuts: CutRenderer | null = null;
+  let cutsLoad: Promise<CutRenderer> | null = null;
+  /** nodes built before the renderer arrived, replayed while still on a page */
+  const cutWait: { node: SVGElement; a: PdfCutout; key: string }[] = [];
+
+  function cutRenderer(): Promise<CutRenderer> {
+    cutsLoad ??= import("./cut-render").then((m) => {
+      const r = m.createCutRenderer(ctx, refreshCut);
+      cuts = r;
+      if (disposed) r.dispose();
+      const wait = cutWait.splice(0);
+      for (const w of wait) if (w.node.isConnected) r.attach(w.node, w.a, w.key);
+      return r;
+    });
+    return cutsLoad;
+  }
+
+  /** Can a cut-out draw now? Its source open and its page inside it (and,
+   *  once the renderer knows, not a page that failed to draw). */
+  function cutDrawable(a: PdfCutout): boolean {
+    if (cuts) return cuts.drawable(a);
+    const doc = ctx.docs.get(a.src);
+    return !!doc && a.page < doc.numPages;
+  }
+
+  function cutNode(a: PdfCutout, key: string): SVGElement {
+    let node: SVGElement;
+    if (cutDrawable(a)) node = cutoutNode(a);
+    else {
+      // its PDF can't be drawn: the missing picture's crossed box
+      node = missingNode(a);
+      node.setAttribute("data-id", a.id);
+    }
+    let set = cutNodes.get(key);
+    if (!set) cutNodes.set(key, (set = new Set()));
+    set.add(node);
+    if (cuts) cuts.attach(node, a, key);
+    else {
+      cutWait.push({ node, a, key });
+      void cutRenderer().catch(() => {});
+    }
+    return node;
+  }
+
+  function releaseCut(node: SVGElement): void {
+    if (cuts) {
+      cuts.detach(node);
+      return;
+    }
+    const i = cutWait.findIndex((w) => w.node === node);
+    if (i >= 0) cutWait.splice(i, 1);
+  }
+
+  /** The renderer's call: build a cut-out's node again (its source opened, or
+   *  it turned out it can't be drawn). */
+  function refreshCut(key: string, a: PdfCutout): void {
+    if (disposed) return;
+    const f = frames.get(key);
+    const cache = nodeCache.get(key);
+    if (!f || !cache || !cache.has(a)) return;
+    cache.delete(a);
+    paintMarks(f, session.project);
+  }
 
   const emit = (key: string, f: PageFrame | null): void => {
     for (const fn of [...listeners]) fn(key, f);
@@ -177,10 +253,12 @@ export function createMarkLayer(ctx: PdfEditorCtx): MarkLayer {
     const prev = nodeCache.get(f.key) ?? new Map<PdfAnnot, SVGElement | null>();
     const next = new Map<PdfAnnot, SVGElement | null>();
     const want: SVGElement[] = [];
-    // page pictures first, under every other mark (model.ts drawOrder)
+    // page pictures, cut fills and cut-outs first, under every other mark
+    // (model.ts drawOrder)
     for (const a of drawOrder(annots)) {
       let node: SVGElement | null;
       if (prev.has(a) && !(mediaChanged && a.t === "image")) node = prev.get(a)!;
+      else if (a.t === "cutout") node = cutNode(a, f.key);
       else {
         node = markNode(a, p.media, mediaUrl, isMissing);
         if (hasFontId(a)) fontStates.set(a, fontStateOf(a));
@@ -190,8 +268,19 @@ export function createMarkLayer(ctx: PdfEditorCtx): MarkLayer {
     }
     nodeCache.set(f.key, next);
     if (!unFonts && annots.some(hasFontId)) unFonts = onFontsChanged(relayFonts);
-    // drop the nodes no longer wanted, then order the rest (moves, no builds)
     const keep = new Set<Node>(want);
+    // cut-out nodes no longer wanted go back to the renderer, AFTER the new
+    // ones were handed over (a moved piece's canvas has moved on by now)
+    const cs = cutNodes.get(f.key);
+    if (cs) {
+      for (const n of [...cs]) {
+        if (keep.has(n)) continue;
+        cs.delete(n);
+        releaseCut(n);
+      }
+      if (cs.size === 0) cutNodes.delete(f.key);
+    }
+    // drop the nodes no longer wanted, then order the rest (moves, no builds)
     for (const n of Array.from(f.marks.childNodes)) if (!keep.has(n)) f.marks.removeChild(n);
     const kids = f.marks.childNodes; // live
     for (let i = 0; i < want.length; i++) {
@@ -225,6 +314,11 @@ export function createMarkLayer(ctx: PdfEditorCtx): MarkLayer {
     frames.delete(key);
     painted.delete(key);
     nodeCache.delete(key);
+    const cs = cutNodes.get(key);
+    if (cs) {
+      cutNodes.delete(key);
+      for (const n of cs) releaseCut(n);
+    }
     f.svg.remove();
     if (tell) emit(key, null);
   }
@@ -316,6 +410,7 @@ export function createMarkLayer(ctx: PdfEditorCtx): MarkLayer {
       listeners.add(fn);
       return () => listeners.delete(fn);
     },
+    cutRenderer,
     dispose() {
       if (disposed) return;
       disposed = true;
@@ -326,6 +421,8 @@ export function createMarkLayer(ctx: PdfEditorCtx): MarkLayer {
       unFonts?.();
       unFonts = null;
       for (const k of [...frames.keys()]) drop(k, false);
+      cutWait.length = 0;
+      cuts?.dispose();
       listeners.clear();
     },
   };

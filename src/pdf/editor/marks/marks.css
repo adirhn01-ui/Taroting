@@ -57,6 +57,11 @@
   vector-effect: non-scaling-stroke;
 }
 
+/* a cut-out's sharp render: the canvas fills the piece's upright frame, so
+   moving, resizing and zooming only stretch it until it is drawn again */
+.pdfmk-cutout__box { width: 100%; height: 100%; overflow: hidden; }
+.pdfmk-cutout__canvas { display: block; width: 100%; height: 100%; }
+
 /* text boxes: the export's layout — line height 1.25 × size (set inline), no
    padding, one absolutely placed line per laid-out row */
 .pdfmk-text {

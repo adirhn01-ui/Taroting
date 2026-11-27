@@ -1,0 +1,528 @@
+// The cut-out renderer (0.9.6). A cut-out shows the cut part of its source
+// page SHARP: pdf.js draws that part (content only: no widgets, links or the
+// source's own annotations, as in the export) into a canvas sized to what the
+// piece shows at the current zoom, and the canvas fills the piece's upright
+// frame (marks.css). It also samples a page's own colour around a new cut for
+// its fill. A lazy chunk of its own: the mark layer imports it on the first
+// cut-out it paints, so a project without one never loads it.
+//
+// Timing: one render in flight (the strip already keeps two on the shared
+// worker). Every frame of a move or resize makes a new mark object and so a
+// new node; the piece's canvas is handed to it (a DOM move, no render). A
+// resize, squish or zoom only stretches the canvas until CUT_SETTLE_MS after
+// the last change, then draws it once at the new size. The layout listener
+// exists only while there is a piece (or a placeholder) to look after, the
+// settle timer only for that short wait: nothing runs at rest.
+
+import type { PdfCutout } from "../../../core/types";
+import type { Box } from "../../model";
+import type { PdfDoc, PdfEditorCtx } from "../../types";
+import { backingSize } from "../../view/math";
+import { loadPdfjs, type PDFDocumentProxy } from "../../view/pdfjs";
+import { frameOf } from "./geom";
+
+/** Quiet time after a resize or zoom before a piece is drawn again (the strip's SETTLE_MS). */
+export const CUT_SETTLE_MS = 150;
+/** Backing pixels of every piece canvas together (~128 MB of RGBA). */
+export const PIECE_PIXEL_BUDGET = 32_000_000;
+/** The fill sample's longer side, px. */
+export const SAMPLE_MAX_PX = 160;
+
+export interface PageLike {
+  userUnit?: number;
+  getViewport(o: { scale: number; rotation: number }): { width: number; height: number };
+  render(o: Record<string, unknown>): { promise: Promise<void>; cancel(): void };
+  cleanup(): unknown;
+}
+
+/** What the renderer needs from pdf.js and the DOM (tests hand in fakes). */
+export interface CutIo {
+  page(doc: PdfDoc, index: number): Promise<PageLike>;
+  /** pdfjs.AnnotationMode.DISABLE */
+  disabled(): Promise<number>;
+  dpr(): number;
+  canvas(): HTMLCanvasElement;
+}
+
+const domIo: CutIo = {
+  page: (doc, index) => (doc.doc as PDFDocumentProxy).getPage(index + 1) as unknown as Promise<PageLike>,
+  disabled: async () => (await loadPdfjs()).AnnotationMode.DISABLE,
+  dpr: () => (typeof window !== "undefined" && window.devicePixelRatio) || 1,
+  canvas: () => document.createElement("canvas"),
+};
+let testIo: CutIo | null = null;
+/** Tests hand in their own pdf.js and canvas (node has neither). */
+export function setCutIo(io: CutIo | null): void {
+  testIo = io;
+}
+const ioNow = (): CutIo => testIo ?? domIo;
+
+export interface CutRenderer {
+  /** a piece node was built: fill it (adopting the canvas of the same mark id
+   *  if one is shown or primed; else render it). Placeholders are tracked
+   *  so a source that opens later gets them rebuilt. */
+  attach(node: SVGElement, a: PdfCutout, key: string): void;
+  /** a node left the page: free its canvas unless a newer node took it */
+  detach(node: SVGElement): void;
+  /** render `a` now at the current zoom and hold it for its first attach */
+  prime(a: PdfCutout): Promise<void>;
+  forget(id: string): void;
+  /** the page's own colour around `region` of page `index` (hex), or null */
+  sampleFill(doc: PdfDoc, index: number, region: Box): Promise<string | null>;
+  /** can `a` be drawn now: its source open, its page inside the document,
+   *  and that page not known to fail with this very document (a failure is
+   *  not retried until the source is opened again, e.g. after Locate). The
+   *  mark layer builds a placeholder for a cut-out that can't. */
+  drawable(a: PdfCutout): boolean;
+  dispose(): void;
+}
+
+/* ------------------------------------------------------------------ */
+/* Pure helpers                                                        */
+/* ------------------------------------------------------------------ */
+
+/** The render transform that puts the cut part of the page (page space,
+ *  viewport at scale 1) onto a bw × bh canvas, stretched to fill it. */
+export function pieceRenderTransform(cut: Box, bw: number, bh: number): [number, number, number, number, number, number] {
+  const kx = bw / cut[2];
+  const ky = bh / cut[3];
+  // `0 -` so a cut at the page's edge gives 0, not -0
+  return [kx, 0, 0, ky, 0 - cut[0] * kx, 0 - cut[1] * ky];
+}
+
+/** A piece canvas's backing size: the strip's per-canvas caps (8192 side,
+ *  16.7 MP) for its frame at this zoom and device ratio, then scaled down
+ *  uniformly so it fits what is left of PIECE_PIXEL_BUDGET. Never under 1×1. */
+export function pieceBacking(frameW: number, frameH: number, zoom: number, dpr: number, budgetLeft: number): { bw: number; bh: number } {
+  const { bw, bh } = backingSize(frameW * zoom, frameH * zoom, dpr);
+  const room = budgetLeft >= 1 ? Math.floor(budgetLeft) : 1;
+  if (bw * bh <= room) return { bw, bh };
+  const k = Math.sqrt(room / (bw * bh));
+  return { bw: Math.max(1, Math.floor(bw * k)), bh: Math.max(1, Math.floor(bh * k)) };
+}
+
+/** Where a new cut's fill colour is sampled (page space): `rect` = the region
+ *  grown by a margin (8 % of its shorter side, 3..12 pt) and clamped to the
+ *  page; `inner` = what is left out of the count — the region itself, or,
+ *  for a region that is the whole page, the region shrunk by the margin (the
+ *  band just inside the page's edge is then what counts). */
+export function fillSampleRect(region: Box, pageW: number, pageH: number): { rect: Box; inner: Box } {
+  const [x, y, w, h] = region;
+  const m = Math.min(Math.max(Math.round(Math.min(w, h) * 0.08), 3), 12);
+  const x0 = Math.max(0, x - m);
+  const y0 = Math.max(0, y - m);
+  const x1 = Math.min(pageW, x + w + m);
+  const y1 = Math.min(pageH, y + h + m);
+  const rect: Box = [x0, y0, x1 - x0, y1 - y0];
+  if (x0 >= x && y0 >= y && x1 <= x + w && y1 <= y + h) {
+    const iw = Math.max(0, w - 2 * m);
+    const ih = Math.max(0, h - 2 * m);
+    return { rect, inner: [x + (w - iw) / 2, y + (h - ih) / 2, iw, ih] };
+  }
+  return { rect, inner: region };
+}
+
+/** The most common colour of RGBA `data` (w × h px) outside `exclude` (a px
+ *  rect, grown outward by 1 px so its antialiased edge does not count):
+ *  pixels binned by 4 bits per channel, the fullest bin wins (the lowest bin
+ *  on a tie), its mean is the answer as lowercase #rrggbb. The MODE, not the
+ *  mean: text on paper is paper. null when no pixel counts. */
+export function modeColor(data: Uint8ClampedArray, w: number, h: number, exclude: Box): string | null {
+  const has = exclude[2] > 0 && exclude[3] > 0;
+  const ex0 = Math.floor(exclude[0]) - 1;
+  const ey0 = Math.floor(exclude[1]) - 1;
+  const ex1 = Math.ceil(exclude[0] + exclude[2]) + 1;
+  const ey1 = Math.ceil(exclude[1] + exclude[3]) + 1;
+  const count = new Uint32Array(4096);
+  const sum = new Float64Array(4096 * 3);
+  for (let y = 0; y < h; y++) {
+    const rowOut = !has || y < ey0 || y >= ey1;
+    for (let x = 0; x < w; x++) {
+      if (!rowOut && x >= ex0 && x < ex1) continue;
+      const i = (y * w + x) * 4;
+      const r = data[i]!;
+      const g = data[i + 1]!;
+      const b = data[i + 2]!;
+      const bin = ((r >> 4) << 8) | ((g >> 4) << 4) | (b >> 4);
+      count[bin]!++;
+      sum[bin * 3] = sum[bin * 3]! + r;
+      sum[bin * 3 + 1] = sum[bin * 3 + 1]! + g;
+      sum[bin * 3 + 2] = sum[bin * 3 + 2]! + b;
+    }
+  }
+  let best = -1;
+  let most = 0;
+  for (let k = 0; k < 4096; k++) {
+    if (count[k]! > most) {
+      most = count[k]!;
+      best = k;
+    }
+  }
+  if (best < 0) return null;
+  const hex = (v: number): string => Math.min(255, Math.max(0, Math.round(v / most))).toString(16).padStart(2, "0");
+  return `#${hex(sum[best * 3]!)}${hex(sum[best * 3 + 1]!)}${hex(sum[best * 3 + 2]!)}`;
+}
+
+/* ------------------------------------------------------------------ */
+/* The renderer                                                        */
+/* ------------------------------------------------------------------ */
+
+interface Entry {
+  a: PdfCutout;
+  key: string;
+  node: SVGElement;
+  canvas: HTMLCanvasElement | null;
+  /** the canvas's backing size */
+  bw: number;
+  bh: number;
+  /** bumped by every new render and by detach: a late result is dropped */
+  gen: number;
+  task: { cancel(): void } | null;
+  queued: boolean;
+}
+
+function freeCanvas(c: HTMLCanvasElement | null): void {
+  if (!c) return;
+  c.width = 0;
+  c.height = 0;
+  c.remove();
+}
+
+const boxIn = (node: SVGElement): Element | null => node.querySelector(".pdfmk-cutout__box");
+
+export function createCutRenderer(ctx: PdfEditorCtx, refresh: (key: string, a: PdfCutout) => void): CutRenderer {
+  let disposed = false;
+  /** shown pieces, by mark id */
+  const entries = new Map<string, Entry>();
+  /** placeholder nodes waiting for their source */
+  const holds = new Map<SVGElement, { a: PdfCutout; key: string }>();
+  /** canvases rendered ahead of their first attach (a new cut), by mark id */
+  const primed = new Map<string, { a: PdfCutout; canvas: HTMLCanvasElement; bw: number; bh: number }>();
+  /** pages that failed to draw, per opened document */
+  const failed = new WeakMap<PdfDoc, Set<number>>();
+  /** the page proxies pieces drew from, by "src|page" (cleaned when the last goes) */
+  const pages = new Map<string, PageLike>();
+  const queue: Entry[] = [];
+  let busy = false;
+  let settle: ReturnType<typeof setTimeout> | null = null;
+  let unLayout: (() => void) | null = null;
+
+  const zoom = (): number => ctx.view.state.get().zoom;
+
+  function drawable(a: PdfCutout): boolean {
+    const doc = ctx.docs.get(a.src);
+    return !!doc && Number.isInteger(a.page) && a.page >= 0 && a.page < doc.numPages && !failed.get(doc)?.has(a.page);
+  }
+
+  function pixelsBut(e: Entry | null): number {
+    let n = 0;
+    for (const x of entries.values()) if (x !== e && x.canvas) n += x.bw * x.bh;
+    for (const p of primed.values()) n += p.bw * p.bh;
+    return n;
+  }
+
+  function wanted(a: PdfCutout, e: Entry | null): { bw: number; bh: number } {
+    const { W, H } = frameOf(a);
+    return pieceBacking(W, H, zoom(), ioNow().dpr(), PIECE_PIXEL_BUDGET - pixelsBut(e));
+  }
+
+  function sizeChanged(e: Entry): boolean {
+    const w = wanted(e.a, e);
+    return w.bw !== e.bw || w.bh !== e.bh;
+  }
+
+  function listen(): void {
+    if (!unLayout && !disposed && (entries.size > 0 || holds.size > 0)) unLayout = ctx.view.on("layout", onLayout);
+  }
+
+  function maybeQuiet(): void {
+    if (entries.size > 0 || holds.size > 0) return;
+    unLayout?.();
+    unLayout = null;
+    if (settle !== null) clearTimeout(settle);
+    settle = null;
+  }
+
+  function arm(): void {
+    if (disposed) return;
+    if (settle !== null) clearTimeout(settle);
+    settle = setTimeout(onSettle, CUT_SETTLE_MS);
+  }
+
+  function onSettle(): void {
+    settle = null;
+    if (disposed) return;
+    for (const e of entries.values()) {
+      if (e.task || e.queued) continue;
+      if (!e.canvas || sizeChanged(e)) enqueue(e);
+    }
+  }
+
+  function onLayout(): void {
+    if (disposed) return;
+    // a source opened since (Locate): its placeholders become pieces
+    for (const [, h] of [...holds]) if (drawable(h.a)) refresh(h.key, h.a);
+    if (entries.size > 0) arm();
+  }
+
+  function enqueue(e: Entry): void {
+    if (!e.queued) {
+      e.queued = true;
+      queue.push(e);
+    }
+    void pump();
+  }
+
+  async function pump(): Promise<void> {
+    if (busy || disposed) return;
+    const e = queue.shift();
+    if (!e) return;
+    e.queued = false;
+    if (entries.get(e.a.id) === e) {
+      busy = true;
+      try {
+        await draw(e);
+      } finally {
+        busy = false;
+      }
+    }
+    void pump();
+  }
+
+  /** The entry's page as `src|page`: drop its proxy's operator lists when no
+   *  piece uses it any more and the strip does not show that page itself. */
+  function release(a: PdfCutout): void {
+    const k = `${a.src}|${a.page}`;
+    const page = pages.get(k);
+    if (!page) return;
+    for (const e of entries.values()) if (e.a.src === a.src && e.a.page === a.page) return;
+    for (const p of primed.values()) if (p.a.src === a.src && p.a.page === a.page) return;
+    pages.delete(k);
+    const shown = ctx.session.project.pdf?.pages.some((pg) => pg.src === a.src && pg.page === a.page && ctx.view.overlay(pg.id) !== null);
+    if (shown) return;
+    try {
+      page.cleanup();
+    } catch {
+      // a document destroyed meanwhile (Locate): nothing left to free
+    }
+  }
+
+  function removeEntry(e: Entry): void {
+    if (entries.get(e.a.id) !== e) return;
+    entries.delete(e.a.id);
+    e.gen++;
+    e.task?.cancel();
+    e.task = null;
+    freeCanvas(e.canvas);
+    e.canvas = null;
+    release(e.a);
+  }
+
+  /** The piece can't be drawn after all: the layer draws its placeholder. */
+  function toPlaceholder(e: Entry): void {
+    removeEntry(e);
+    refresh(e.key, e.a);
+    maybeQuiet();
+  }
+
+  async function renderInto(page: PageLike, a: PdfCutout, bw: number, bh: number, mode: number, onTask: (t: { cancel(): void }) => void): Promise<HTMLCanvasElement> {
+    const canvas = ioNow().canvas();
+    canvas.className = "pdfmk-cutout__canvas";
+    canvas.width = bw;
+    canvas.height = bh;
+    // pdf.js makes its own context OPAQUE (alpha: false) when the canvas has
+    // none yet, and an opaque canvas starts black: the transparent background
+    // would then leave the piece black wherever its page has no ink. Made
+    // here first, the context keeps its alpha and pdf.js reuses it.
+    canvas.getContext("2d", { alpha: true });
+    try {
+      const task = page.render({
+        canvas,
+        viewport: page.getViewport({ scale: 1 / (page.userUnit || 1), rotation: 0 }),
+        transform: pieceRenderTransform(a.cut, bw, bh),
+        annotationMode: mode,
+        background: "rgba(0,0,0,0)",
+      });
+      onTask(task);
+      await task.promise;
+      return canvas;
+    } catch (err) {
+      freeCanvas(canvas);
+      throw err;
+    }
+  }
+
+  async function draw(e: Entry): Promise<void> {
+    const a = e.a;
+    const doc = ctx.docs.get(a.src);
+    if (!doc || !drawable(a)) {
+      toPlaceholder(e);
+      return;
+    }
+    const gen = ++e.gen;
+    const stale = (): boolean => disposed || e.gen !== gen || entries.get(a.id) !== e;
+    const io = ioNow();
+    try {
+      const page = await io.page(doc, a.page);
+      pages.set(`${a.src}|${a.page}`, page);
+      const mode = await io.disabled();
+      if (stale()) return;
+      // the newest mark object: it may have been resized while pdf.js answered
+      const { bw, bh } = wanted(e.a, e);
+      const canvas = await renderInto(page, e.a, bw, bh, mode, (t) => (e.task = t));
+      e.task = null;
+      if (stale()) {
+        freeCanvas(canvas);
+        return;
+      }
+      freeCanvas(e.canvas);
+      e.canvas = canvas;
+      e.bw = bw;
+      e.bh = bh;
+      boxIn(e.node)?.appendChild(canvas);
+      // resized again while it drew: once more after the settle
+      if (sizeChanged(e)) arm();
+    } catch {
+      if (e.gen === gen) e.task = null;
+      if (stale()) return;
+      // a page pdf.js can't give or draw: placeholder, never retried with this document
+      let set = failed.get(doc);
+      if (!set) failed.set(doc, (set = new Set()));
+      set.add(a.page);
+      toPlaceholder(e);
+    }
+  }
+
+  return {
+    drawable,
+
+    attach(node, a, key) {
+      if (disposed) return;
+      if (node.classList.contains("pdfmk-missing")) {
+        holds.set(node, { a, key });
+        listen();
+        return;
+      }
+      const box = boxIn(node);
+      if (!box) return;
+      const have = entries.get(a.id);
+      if (have) {
+        have.node = node;
+        have.a = a;
+        have.key = key;
+        if (have.canvas) {
+          box.appendChild(have.canvas);
+          if (sizeChanged(have)) arm();
+        } else if (!have.task && !have.queued) enqueue(have);
+        return;
+      }
+      const e: Entry = { a, key, node, canvas: null, bw: 0, bh: 0, gen: 0, task: null, queued: false };
+      entries.set(a.id, e);
+      listen();
+      const p = primed.get(a.id);
+      if (p) {
+        primed.delete(a.id);
+        e.canvas = p.canvas;
+        e.bw = p.bw;
+        e.bh = p.bh;
+        box.appendChild(p.canvas);
+        if (sizeChanged(e)) arm();
+        return;
+      }
+      enqueue(e);
+    },
+
+    detach(node) {
+      if (holds.delete(node)) {
+        maybeQuiet();
+        return;
+      }
+      const id = node.getAttribute("data-id");
+      const e = id === null ? undefined : entries.get(id);
+      if (!e || e.node !== node) return;
+      removeEntry(e);
+      maybeQuiet();
+    },
+
+    async prime(a) {
+      if (disposed || !drawable(a)) return;
+      const doc = ctx.docs.get(a.src)!;
+      try {
+        const io = ioNow();
+        const page = await io.page(doc, a.page);
+        const mode = await io.disabled();
+        if (disposed) return;
+        const { bw, bh } = wanted(a, null);
+        const canvas = await renderInto(page, a, bw, bh, mode, () => {});
+        if (disposed || entries.has(a.id)) {
+          freeCanvas(canvas);
+          return;
+        }
+        pages.set(`${a.src}|${a.page}`, page);
+        freeCanvas(primed.get(a.id)?.canvas ?? null);
+        primed.set(a.id, { a, canvas, bw, bh });
+      } catch {
+        // the piece renders when its node attaches
+      }
+    },
+
+    forget(id) {
+      const p = primed.get(id);
+      if (!p) return;
+      primed.delete(id);
+      freeCanvas(p.canvas);
+    },
+
+    async sampleFill(doc, index, region) {
+      if (disposed || !(Number.isInteger(index) && index >= 0 && index < doc.numPages)) return null;
+      let canvas: HTMLCanvasElement | null = null;
+      try {
+        const io = ioNow();
+        const page = await io.page(doc, index);
+        const mode = await io.disabled();
+        if (disposed) return null;
+        const vp = page.getViewport({ scale: 1 / (page.userUnit || 1), rotation: 0 });
+        const { rect, inner } = fillSampleRect(region, vp.width, vp.height);
+        if (!(rect[2] > 0 && rect[3] > 0)) return null;
+        const s = Math.min(2, SAMPLE_MAX_PX / Math.max(rect[2], rect[3]));
+        const cw = Math.max(1, Math.round(rect[2] * s));
+        const ch = Math.max(1, Math.round(rect[3] * s));
+        canvas = io.canvas();
+        canvas.width = cw;
+        canvas.height = ch;
+        await page.render({ canvas, viewport: vp, transform: [s, 0, 0, s, 0 - rect[0] * s, 0 - rect[1] * s], annotationMode: mode, background: "#ffffff" }).promise;
+        if (disposed) return null;
+        const g = canvas.getContext("2d", { willReadFrequently: true }) as CanvasRenderingContext2D | null;
+        if (!g) return null;
+        const data = g.getImageData(0, 0, cw, ch).data;
+        return modeColor(data, cw, ch, [(inner[0] - rect[0]) * s, (inner[1] - rect[1]) * s, inner[2] * s, inner[3] * s]);
+      } catch {
+        return null;
+      } finally {
+        freeCanvas(canvas);
+      }
+    },
+
+    dispose() {
+      if (disposed) return;
+      disposed = true;
+      if (settle !== null) clearTimeout(settle);
+      settle = null;
+      unLayout?.();
+      unLayout = null;
+      for (const e of entries.values()) {
+        e.gen++;
+        e.task?.cancel();
+        e.task = null;
+        freeCanvas(e.canvas);
+        e.canvas = null;
+      }
+      entries.clear();
+      queue.length = 0;
+      holds.clear();
+      for (const p of primed.values()) freeCanvas(p.canvas);
+      primed.clear();
+      pages.clear();
+    },
+  };
+}
