@@ -13,6 +13,7 @@
 // does not arrive.
 
 import "./settings.css";
+import { versionLabel } from "../core/build-info";
 import { escapeHtml, formatBytes } from "../core/format";
 import { appVersion, describeError, errorDetail, ipc } from "../core/ipc";
 import { navigate } from "../core/nav";
@@ -905,7 +906,7 @@ export function mountSettings(root: HTMLElement): { dispose(): void } {
             <div class="settings__row-label">Version</div>
             <div class="settings__hint">Free and open source. Taroting works entirely offline and makes no network calls.</div>
           </div>
-          <div class="settings__version">${appVer ? escapeHtml(`Taroting ${appVer}`) : "Taroting"}</div>
+          <div class="settings__version">${appVer ? escapeHtml(versionLabel(appVer)) : "Taroting"}</div>
         </div>
       </section>`;
   }

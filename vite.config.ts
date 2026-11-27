@@ -51,6 +51,10 @@ function pdfjsAssets(): Plugin {
 export default defineConfig({
   clearScreen: false,
   plugins: [pdfjsAssets()],
+  // A review build is made with TAROTING_DEMO=<number>; Settings then shows
+  // "demo <number>" after the version (src/core/build-info.ts). Unset in
+  // every ordinary build.
+  define: { __TAROTING_DEMO__: JSON.stringify(process.env.TAROTING_DEMO ?? "") },
   server: {
     port: 1420,
     strictPort: true,
