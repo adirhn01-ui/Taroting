@@ -71,6 +71,11 @@ const MAX_STROKE_WIDTH: f64 = 65_535.0;
 /// app write a shape that vanishes on the next open.
 const MAX_SHAPE_COORD: f64 = 1e7;
 
+/// Largest rounded-rect corner, as a fraction of the shorter side — the SAME
+/// number as `ROUND_MAX` in src/core/shape-look.ts, whose cleaner drops a
+/// radius beyond it. Change them together.
+const MAX_CORNER_FRACTION: f64 = 0.5;
+
 /// Base64 characters per point: one point is three little-endian Float32s,
 /// 12 bytes, which is exactly 16 characters with no padding.
 const POINT_CHARS: usize = 16;
@@ -327,6 +332,24 @@ fn check_stroke(raw: &Value, max_points: u64) -> std::result::Result<u64, String
     }
     if matches!(class, Class::Ink | Class::Shape) && !is_hex_colour(s.c) {
         return Err("color is not #rrggbb".into());
+    }
+    // 0.9.6 shape look, checked only when present. TS cleans these on read and
+    // never writes a default (no `d: false`), so a value it would drop is
+    // refused here rather than saved and lost on the next open. Checked for
+    // any kind: TS never puts them on ink, so a crafted one is refused, which
+    // is safe.
+    if let Some(f) = s.f {
+        if !is_hex_colour(Some(f)) {
+            return Err("fill is not #rrggbb".into());
+        }
+    }
+    if s.d == Some(false) {
+        return Err("dash must be true when present".into());
+    }
+    if let Some(r) = s.r {
+        if !(r.is_finite() && r > 0.0 && r <= MAX_CORNER_FRACTION) {
+            return Err(format!("corner radius must be above 0 and at most {MAX_CORNER_FRACTION}"));
+        }
     }
     match class {
         Class::Ink | Class::Erase => {
@@ -743,7 +766,7 @@ mod tests {
             p["media"][1]["generator"]["chunks"][ci][si][field] = v;
             refusal(&p)
         };
-        let cases: [(usize, usize, &str, Value, &str); 13] = [
+        let cases: [(usize, usize, &str, Value, &str); 17] = [
             (0, 0, "p", json!("@@@@@@@@@@@@@@@@"), "stroke 1 of layer 'Drawing 1': points are not base64"),
             // The URL-safe alphabet is a different encoder's output (`btoa`
             // writes `+` and `/`, which the valid fixture's first stroke uses).
@@ -762,6 +785,11 @@ mod tests {
             // A field the per-kind rules never read still has to have its type:
             // the lenient loader would skip this pen stroke for it.
             (0, 0, "a", json!("x"), "stroke 1 of layer 'Drawing 1': malformed"),
+            // 0.9.6 shape look: values the TS cleaner would drop on the next open.
+            (1, 0, "f", json!("#12345g"), "stroke 4 of layer 'Drawing 1': fill is not #rrggbb"),
+            (1, 0, "d", json!(false), "stroke 4 of layer 'Drawing 1': dash must be true"),
+            (1, 0, "r", json!(0.7), "stroke 4 of layer 'Drawing 1': corner radius"),
+            (1, 0, "d", json!("yes"), "stroke 4 of layer 'Drawing 1': malformed"),
         ];
         for (ci, si, field, v, want) in cases {
             let got = with(ci, si, field, v.clone());
@@ -781,6 +809,39 @@ mod tests {
         let mut p = image_project();
         p["media"][1]["generator"]["chunks"][1][0]["a"] = json!([-10_000_000.0, 10_000_000.0]);
         check(&p).expect("±1e7 is inside the shape bound");
+    }
+
+    /// A 0.9.6 shape with every look field set saves; each bound is
+    /// inclusive where the TS cleaner keeps the value, and the fixture's ink
+    /// strokes (no look fields) save as before.
+    #[test]
+    fn check_stroke_accepts_a_full_shape_look() {
+        let rect = json!({ "t": "rect", "c": "#e5484d", "w": 3.0, "a": [10.0, 20.0], "b": [300.0, -5.0],
+                           "o": 0.5, "f": "#ff0000", "d": true, "r": 0.15 });
+        let mut p = image_project();
+        p["media"][1]["generator"]["chunks"][1][0] = rect.clone();
+        check(&p).expect("a filled, dashed, rounded, faded rect saves");
+        for (field, v) in [("r", json!(0.5)), ("r", json!(1e-9)), ("f", json!("#ABCDEF")), ("o", json!(0.0))] {
+            let mut p = image_project();
+            p["media"][1]["generator"]["chunks"][1][0] = rect.clone();
+            p["media"][1]["generator"]["chunks"][1][0][field] = v.clone();
+            check(&p).unwrap_or_else(|e| panic!("{field}={v} is kept by the loader, so it saves: {e}"));
+        }
+        for (field, v, want) in [
+            ("r", json!(0.0), "corner radius"),
+            ("r", json!(-0.1), "corner radius"),
+            ("r", json!(0.500001), "corner radius"),
+            ("f", json!("#aaaa\u{c0}a"), "fill is not"),
+            ("f", json!(7), "malformed"),
+        ] {
+            let mut p = image_project();
+            p["media"][1]["generator"]["chunks"][1][0] = rect.clone();
+            p["media"][1]["generator"]["chunks"][1][0][field] = v.clone();
+            let got = refusal(&p);
+            assert!(got.starts_with("stroke 4 of layer 'Drawing 1': ") && got.contains(want), "{field}={v}: {got}");
+        }
+        // The ink strokes of the fixture carry none of the new fields.
+        check(&image_project()).expect("the plain fixture still saves");
     }
 
     /// What the lenient loader reads as "no strokes" is refused on save: the

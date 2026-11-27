@@ -346,6 +346,14 @@ pub struct Stroke<'a> {
     pub a: Option<[f64; 2]>,
     #[serde(default)]
     pub b: Option<[f64; 2]>,
+    /// 0.9.6 shape options (TS `ShapeLook`): fill, dashed, corner fraction.
+    /// Each is absent at its default; `o` above is the shape's opacity.
+    #[serde(default, borrow)]
+    pub f: Option<&'a str>,
+    #[serde(default)]
+    pub d: Option<bool>,
+    #[serde(default)]
+    pub r: Option<f64>,
 }
 
 /// An image project's colour/tone adjustments of one PHOTO layer (TS
@@ -581,8 +589,11 @@ pub struct ProjectFile {
     /// Opaque to Rust like `image`: the PDF editor sanitizes it on read, and
     /// `save_project` only checks that a PDF project carries one, as an
     /// object (`image_rules::validate_image_project`). Mirrors every TS field
-    /// by being opaque — the 0.9.5 page picture's `bg: true` on an image mark
-    /// included: present only when set, carried as written.
+    /// by being opaque — the 0.9.5 page picture's `bg: true` on an image mark,
+    /// the 0.9.6 mark opacity `o` and shape look (`f`, `d`, `r`), and the
+    /// 0.9.6 cut-out (`t: "cutout"`, `src`, `page`, `cut`) and its fill
+    /// (`t: "cutfill"`, `of`, optional `c`) included: present only when set,
+    /// carried as written.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pdf: Option<Value>,
     /// A TEMPORARY project (tmp-projects) the user has edited. Set by the
@@ -1350,5 +1361,81 @@ mod tests {
         assert_eq!(back, plain);
         assert!(back["pdf"]["annots"]["pg1"][0].get("bg").is_none(), "no bg key appears on an ordinary picture");
         assert!(!serde_json::to_string(&typed).unwrap().contains("\"bg\""));
+    }
+
+    /// A PDF project holding `marks` on page pg1 (a 612 × 792 blank page and
+    /// a source page, so a cut-out has something to name).
+    fn pdf_with_marks(marks: Value) -> Value {
+        serde_json::json!({
+            "schema": 4, "kind": "pdf", "app": "taroting", "id": "p", "name": "Marked",
+            "createdAt": "2026-11-25T00:00:00Z", "modifiedAt": "2026-11-25T00:00:00Z",
+            "media": [],
+            "timeline": {"fps": {"num": 30, "den": 1}, "width": 1920, "height": 1080, "tracks": []},
+            "export": {},
+            "pdf": {
+                "sources": [{"id": "s1", "path": "C:\\Docs\\a.pdf", "size": 1234, "mtimeMs": 1700000000123u64, "pages": 3}],
+                "pages": [{"id": "pg1", "src": "s1", "page": 0, "rotate": 0}],
+                "annots": {"pg1": marks},
+                "forms": {}
+            }
+        })
+    }
+
+    /// The 0.9.6 mark opacity `o` (and a shape's fill / dash / corner) travel
+    /// through the backend untouched, and a mark without them gains no key.
+    /// A regression net, not a fail-first test: it passes before and after
+    /// the TS change because `pdf` is opaque to Rust; it fails the day Rust
+    /// starts typing `pdf` and drops or defaults a field.
+    #[test]
+    fn a_mark_opacity_round_trips_and_absent_stays_absent() {
+        let faded = pdf_with_marks(serde_json::json!([
+            {"id": "a1", "t": "rect", "c": "#000000", "w": 2, "a": [0, 0], "b": [10, 10], "o": 0.5},
+            {"id": "a2", "t": "rect", "c": "#112233", "w": 3, "a": [5, 5], "b": [40, 30], "o": 0.25, "f": "#ff0000", "d": true, "r": 0.15},
+            {"id": "a3", "t": "text", "x": 10, "y": 20, "w": 100, "h": 30, "text": "Hi", "size": 14, "c": "#000000", "font": "Segoe UI", "o": 0.75}
+        ]));
+        let typed: ProjectFile = serde_json::from_value(faded.clone()).unwrap();
+        let back = serde_json::to_value(&typed).unwrap();
+        assert_eq!(back, faded, "the faded marks come back exactly");
+        assert_eq!(back["pdf"]["annots"]["pg1"][0]["o"], serde_json::json!(0.5));
+        assert_eq!(back["pdf"]["annots"]["pg1"][1]["r"], serde_json::json!(0.15));
+
+        let plain = pdf_with_marks(serde_json::json!([
+            {"id": "a1", "t": "rect", "c": "#000000", "w": 2, "a": [0, 0], "b": [10, 10]}
+        ]));
+        let typed: ProjectFile = serde_json::from_value(plain.clone()).unwrap();
+        let back = serde_json::to_value(&typed).unwrap();
+        assert_eq!(back, plain);
+        let mark = back["pdf"]["annots"]["pg1"][0].as_object().unwrap();
+        for key in ["o", "f", "d", "r"] {
+            assert!(!mark.contains_key(key), "no {key} key appears on an opaque plain rect");
+        }
+    }
+
+    /// The 0.9.6 cut-out and the fill it left behind travel through the
+    /// backend untouched, and a fill without `c` gains no `c` key. Like the
+    /// page-picture pin, it passes by design (`pdf` is opaque); it guards
+    /// that this stays so.
+    #[test]
+    fn a_cut_out_and_its_fill_round_trip() {
+        let cut = pdf_with_marks(serde_json::json!([
+            {"id": "f1", "t": "cutfill", "x": 72, "y": 100, "w": 200, "h": 120, "of": "c1", "c": "#ffffff"},
+            {"id": "c1", "t": "cutout", "x": 300, "y": 400, "w": 200, "h": 120, "src": "s1", "page": 2,
+             "cut": [72.5, 100, 200, 120], "r": 90}
+        ]));
+        let typed: ProjectFile = serde_json::from_value(cut.clone()).unwrap();
+        let back = serde_json::to_value(&typed).unwrap();
+        assert_eq!(back, cut, "the cut-out and its fill come back exactly");
+        assert_eq!(back["pdf"]["annots"]["pg1"][1]["cut"], serde_json::json!([72.5, 100, 200, 120]));
+
+        let open = pdf_with_marks(serde_json::json!([
+            {"id": "f1", "t": "cutfill", "x": 72, "y": 100, "w": 200, "h": 120, "of": "c1"},
+            {"id": "c1", "t": "cutout", "x": 300, "y": 400, "w": 200, "h": 120, "src": "s1", "page": 2,
+             "cut": [72, 100, 200, 120]}
+        ]));
+        let typed: ProjectFile = serde_json::from_value(open.clone()).unwrap();
+        let back = serde_json::to_value(&typed).unwrap();
+        assert_eq!(back, open);
+        assert!(back["pdf"]["annots"]["pg1"][0].get("c").is_none(), "no c key appears on a fill without one");
+        assert!(back["pdf"]["annots"]["pg1"][1].get("r").is_none(), "no r key appears on an unturned cut-out");
     }
 }
