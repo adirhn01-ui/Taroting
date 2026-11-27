@@ -12,8 +12,26 @@ import type { Clip, FontFamily, FontId, Generator, MediaRef, ProjectFile } from 
 import { mountFontPicker } from "../../fonts";
 import { applySpellCheck } from "../../core/spell-check";
 import { inkPresets, mountColorButton, type ColorButton } from "../../ui/color-button";
+import { toast } from "../../ui/toast";
+import { hasStrongRtl, type TextGen } from "../../core/gen-text-runs";
+import type { PdfResolvedStyle, PdfRunPatch } from "../../core/pdf-runs";
 import { measureTextWhenReady, styleAvailability, withFont } from "../media/generators";
 import type { InspectorCtx } from "./inspector";
+import {
+  excerptOf,
+  heldFor,
+  partNote,
+  partSummary,
+  RTL_RANGE_TITLE,
+  stylePart,
+  styleWhole,
+  textEdited,
+  TOO_MANY_STYLES,
+  WHOLE_TEXT,
+  WHOLE_TEXT_TITLE,
+  type HeldRange,
+  type WholePatch,
+} from "./text-parts";
 
 /** The newest font-awaiting commit per media id: an older one that finishes
  *  its font load later must not overwrite a newer edit. Module-level because a
@@ -22,6 +40,14 @@ import type { InspectorCtx } from "./inspector";
  *  runtime's load bound). */
 const pendingCommit = new Map<string, number>();
 let commitSeq = 0;
+
+/** The part of a video text the controls style, held while focus moves to a
+ *  control (a commit rebuilds the section, and this outlives it). One for
+ *  the whole editor: there is one text field on screen at a time. */
+let held: HeldRange | null = null;
+/** The media whose text field takes the keyboard back on its next build: a
+ *  part styled with Ctrl+B / Ctrl+I rebuilds the section under the caret. */
+let refocusFor: string | null = null;
 
 const MIN_SIZE = 8;
 const MAX_SIZE = 512;
@@ -146,7 +172,13 @@ export function buildGeneratedSection(
   if (gen.type === "solid") {
     opts.onCleanup(buildSolid(s, gen, target.media, commitMedia, ctx, opts.holdRebuild));
   } else {
-    opts.onCleanup(buildText(s, gen, mediaId, commitMedia, opts.closed, opts.holdRebuild));
+    // the generator in the project NOW: a held part is styled on what is
+    // stored, not on the build's copy
+    const current = (): TextGen | null => {
+      const g = ctx.session.project.media.find((m) => m.id === mediaId)?.generator;
+      return g?.type === "text" ? g : null;
+    };
+    opts.onCleanup(buildText(s, gen, mediaId, commitMedia, opts.closed, opts.holdRebuild, current));
   }
 
   if (opts.sharedNote !== false) {
@@ -239,6 +271,7 @@ function buildText(
   commitMedia: (patch: Partial<MediaRef>) => void,
   closed: () => boolean,
   holdRebuild: HoldRebuild | undefined,
+  current: () => TextGen | null,
 ): () => void {
   // Commit the generator the user asked for, alongside its natural box. The
   // dims are always a true measurement of the generator stored beside them —
@@ -275,6 +308,18 @@ function buildText(
   textarea.value = gen.text;
   applySpellCheck(textarea);
 
+  // A held part (see `held`): the controls show and style it. A right-to-left
+  // text cannot style a part yet (the image editor's rule): its controls are
+  // disabled and say so.
+  const cur = (): TextGen => current() ?? gen;
+  const hasRuns = (g: TextGen): boolean => Array.isArray(g.runs) && g.runs.length > 0;
+  const range = (): { s: number; e: number } | null => heldFor(held, mediaKey, textarea.value);
+  /** The held part's style, or null (no part, or a right-to-left text). */
+  const partStyle = (): PdfResolvedStyle | null => {
+    const r = range();
+    return r && !hasStrongRtl(textarea.value) ? partSummary(cur(), textarea.value, r) : null;
+  };
+
   // Font: the shared picker, holding the fields a pick stores (a legacy font
   // has no fontId at all).
   let font: { legacy: FontFamily; fontId?: FontId } =
@@ -287,6 +332,9 @@ function buildText(
   sizeInput.max = String(MAX_SIZE);
   sizeInput.step = "1";
   sizeInput.value = String(gen.sizePx);
+  // What the whole-text controls held when a part took them over, written
+  // back when the part is let go (the plain commit reads every control).
+  let baseSize = sizeInput.value;
 
   // The colour: no live preview into the project. A text re-measures on every
   // write, so it commits once per finished pick, through the same commit as
@@ -298,16 +346,23 @@ function buildText(
   /** The colour control's change: the whole text's commit. */
   const onColor = (hex: string): void => {
     colorNow = hex;
-    commit();
+    styleBy(
+      () => ({ color: hex }),
+      () => ({ c: hex }),
+    );
   };
   let release: (() => void) | null = null;
+  /** The last colour this open of the picker gave a held part. */
+  let partPick: string | null = null;
   const color: ColorButton = mountColorButton({
     label: "Text color",
-    read: () => colorNow,
+    // a held part shows its own colour
+    read: () => partStyle()?.c ?? colorNow,
     defaultValue: "#ffffff", // the Add text dialog's default
     presets: () => inkPresets(settingsStore.get().inkColors),
     recent: true,
     onOpen: () => {
+      partPick = null;
       release = holdRebuild?.(color) ?? null;
     },
     // the button's face shows the preview
@@ -315,6 +370,15 @@ function buildText(
     // the picker's closing re-commit of the same colour must not land an
     // empty step (commitMedia always makes a new project)
     onCommit: (hex) => {
+      if (range()) {
+        // once per colour: the picker's closing re-commit of the same pick
+        // (landed, still waiting for a font, or refused at the cap) adds
+        // nothing and says nothing twice
+        if (hex === partPick || hex === partStyle()?.c) return;
+        partPick = hex;
+        styleBy(() => ({}), () => ({ c: hex }));
+        return;
+      }
       if (hex !== colorNow) onColor(hex);
     },
     onClose: () => {
@@ -332,14 +396,30 @@ function buildText(
   italicSwitch.checked = gen.italic;
 
   // The Impact rule, generalized: a switch for a face the font does not have
-  // is off and disabled (the six keep exactly the old rule).
+  // is off and disabled (the six keep exactly the old rule). A held part
+  // shows its own faces, checked only when all of it has one.
   const syncImpact = (): void => {
+    const st = partStyle();
+    if (st) {
+      const can = styleAvailability(st.font, st.fontId);
+      boldSwitch.checked = st.bold && can.bold;
+      italicSwitch.checked = st.italic && can.italic;
+      boldSwitch.disabled = !can.bold;
+      italicSwitch.disabled = !can.italic;
+      return;
+    }
     const can = styleAvailability(font.legacy, font.fontId);
     if (!can.bold) boldSwitch.checked = false;
     if (!can.italic) italicSwitch.checked = false;
-    boldSwitch.disabled = !can.bold;
-    italicSwitch.disabled = !can.italic;
+    // a part of a right-to-left text is held: nothing to style it with yet
+    const off = range() !== null;
+    boldSwitch.disabled = !can.bold || off;
+    italicSwitch.disabled = !can.italic || off;
   };
+  // the whole text's faces as the switches would show them with no part held
+  const can0 = styleAvailability(font.legacy, font.fontId);
+  let baseBold = gen.bold && can0.bold;
+  let baseItalic = gen.italic && can0.italic;
   syncImpact();
 
   const readGen = (): Extract<Generator, { type: "text" }> =>
@@ -358,20 +438,210 @@ function buildText(
 
   const commit = (): void => commitGen(readGen());
 
-  textarea.addEventListener("change", commit);
-  sizeInput.addEventListener("change", commit);
-  boldSwitch.addEventListener("change", commit);
-  italicSwitch.addEventListener("change", commit);
+  /**
+   * A control's change, through one table:
+   * - a held part (not right-to-left): `part` styles it alone;
+   * - no part, and the text has no styled parts: today's commit of every
+   *   control (`readGen`), unchanged;
+   * - no part, and the text has styled parts: `whole` on the base fields,
+   *   and the changed field leaves every part (styleWhole).
+   */
+  const styleBy = (whole: () => WholePatch, part: (st: PdfResolvedStyle) => PdfRunPatch): void => {
+    const g = cur();
+    const value = textarea.value;
+    const r = range();
+    if (r) {
+      if (hasStrongRtl(value)) return;
+      const out = stylePart(g, value, r, part(partSummary(g, value, r)));
+      if (out.refused) {
+        toast.notice(TOO_MANY_STYLES);
+        return;
+      }
+      if (out.gen !== g) commitGen(out.gen);
+      return;
+    }
+    if (!hasRuns(g)) {
+      commit();
+      return;
+    }
+    const next = styleWhole(g, value, whole());
+    if (next !== g) commitGen(next);
+  };
+
+  textarea.addEventListener("change", () => {
+    const g = cur();
+    if (!hasRuns(g)) {
+      commit();
+      return;
+    }
+    // the styled parts follow the edit
+    const next = textEdited(g, textarea.value);
+    if (next !== g) commitGen(next);
+  });
+  const sizeOf = (fallback: number): number => clamp(Math.round(numberOr(sizeInput, fallback)), MIN_SIZE, MAX_SIZE);
+  sizeInput.addEventListener("change", () => {
+    if (!range()) baseSize = sizeInput.value;
+    styleBy(
+      () => ({ sizePx: sizeOf(cur().sizePx) }),
+      (st) => ({ size: sizeOf(st.size) }),
+    );
+  });
+  boldSwitch.addEventListener("change", () => {
+    if (!range()) baseBold = boldSwitch.checked;
+    styleBy(
+      () => ({ bold: boldSwitch.checked }),
+      () => ({ bold: boldSwitch.checked }),
+    );
+  });
+  italicSwitch.addEventListener("change", () => {
+    if (!range()) baseItalic = italicSwitch.checked;
+    styleBy(
+      () => ({ italic: italicSwitch.checked }),
+      () => ({ italic: italicSwitch.checked }),
+    );
+  });
   const picker = mountFontPicker(fontHost, {
-    value: () => font,
+    // a held part shows its own font
+    value: () => {
+      const st = partStyle();
+      if (!st) return font;
+      return st.fontId === undefined ? { legacy: st.font } : { legacy: st.font, fontId: st.fontId };
+    },
     onPick: (v) => {
+      if (range()) {
+        // a part's font: the whole text's font stays as it is
+        styleBy(
+          () => ({}),
+          () => (v.fontId === undefined ? { font: v.legacy } : { font: v.legacy, fontId: v.fontId }),
+        );
+        return;
+      }
       font = v;
       syncImpact();
-      commit();
+      styleBy(
+        () => ({ font: v }),
+        () => ({}),
+      );
     },
   });
 
+  // The note while a part is held, with the way back to the whole text.
+  // Shown through style.display: `.insp-row` is display: flex, which a
+  // `hidden` attribute does not beat.
+  const partRow = el("div", "insp-row gen-part");
+  partRow.style.display = "none";
+  const partNoteEl = el("div", "insp-note gen-part__note");
+  const wholeBtn = el("button", "btn btn--sm btn--ghost", WHOLE_TEXT);
+  wholeBtn.type = "button";
+  wholeBtn.title = WHOLE_TEXT_TITLE;
+  partRow.appendChild(partNoteEl);
+  partRow.appendChild(wholeBtn);
+
+  /** Paint the note and every control for the held part (or the whole text). */
+  const paintPart = (r: { s: number; e: number } | null, off: boolean): void => {
+    partRow.style.display = r ? "" : "none";
+    partNoteEl.textContent = r ? (off ? RTL_RANGE_TITLE : partNote(excerptOf(textarea.value, r.s, r.e))) : "";
+    const why = off ? RTL_RANGE_TITLE : "";
+    sizeInput.disabled = off;
+    sizeInput.title = why;
+    fontHost.title = why;
+    boldSwitch.title = why;
+    italicSwitch.title = why;
+    // the picker's own button: a disabled one opens no list
+    for (const c of Array.from(fontHost.children)) if (c.tagName === "BUTTON") (c as HTMLButtonElement).disabled = off;
+    color.setDisabled(off, why);
+    const st = partStyle();
+    // the whole text's values go back BEFORE any later change reads them
+    sizeInput.value = st ? String(st.size) : baseSize;
+    if (!st) {
+      boldSwitch.checked = baseBold;
+      italicSwitch.checked = baseItalic;
+    }
+    syncImpact();
+    picker.refresh();
+    color.refresh();
+  };
+  /** The part the controls last showed: "" = none. */
+  let shownKey = "";
+  /** Repaint only when the held part changed (a keyup while typing, with no
+   *  part, touches nothing). */
+  const syncPart = (): void => {
+    const r = range();
+    const off = r !== null && hasStrongRtl(textarea.value);
+    const key = r ? `${r.s},${r.e},${off ? 1 : 0}` : "";
+    if (key === shownKey) return;
+    shownKey = key;
+    paintPart(r, off);
+  };
+  /** Take the field's selection as the held part (a collapsed caret in the
+   *  focused field lets it go). */
+  const capture = (): void => {
+    const s0 = textarea.selectionStart;
+    const e0 = textarea.selectionEnd;
+    if (typeof s0 !== "number" || typeof e0 !== "number") return;
+    if (e0 > s0) held = { mediaKey, text: textarea.value, s: s0, e: e0 };
+    else if (document.activeElement === textarea) held = null;
+    syncPart();
+  };
+  textarea.addEventListener("select", capture);
+  textarea.addEventListener("keyup", capture);
+  textarea.addEventListener("pointerup", capture);
+  // typed text: the held offsets name the old value
+  textarea.addEventListener("input", () => {
+    held = null;
+    syncPart();
+  });
+  wholeBtn.addEventListener("click", () => {
+    held = null;
+    syncPart();
+  });
+  // Ctrl+B / Ctrl+I style the held part; with none (or a right-to-left text,
+  // or a font without that face) nothing happens, as before.
+  textarea.addEventListener("keydown", (ev: KeyboardEvent) => {
+    if (!ev.ctrlKey || ev.shiftKey || ev.altKey || ev.metaKey) return;
+    const key = typeof ev.key === "string" ? ev.key.toLowerCase() : "";
+    const face = ev.code === "KeyB" || key === "b" ? "bold" : ev.code === "KeyI" || key === "i" ? "italic" : null;
+    if (!face) return;
+    capture();
+    const r = range();
+    const value = textarea.value;
+    if (!r || hasStrongRtl(value)) return;
+    const g = cur();
+    const st = partSummary(g, value, r);
+    if (!styleAvailability(st.font, st.fontId)[face]) return;
+    ev.preventDefault();
+    const out = stylePart(g, value, r, face === "bold" ? { bold: !st.bold } : { italic: !st.italic });
+    if (out.refused) {
+      toast.notice(TOO_MANY_STYLES);
+      return;
+    }
+    if (out.gen === g) return;
+    refocusFor = mediaKey;
+    commitGen(out.gen);
+  });
+
+  // A part held from the build before (a control was pressed): the field
+  // shows it again and the controls describe it. A part of another text is
+  // let go.
+  if (held && held.mediaKey !== mediaKey) held = null;
+  const kept = range();
+  const takeKeys = refocusFor === mediaKey;
+  refocusFor = null;
+  if (kept) {
+    textarea.setSelectionRange(kept.s, kept.e);
+    syncPart();
+    if (takeKeys) {
+      // after the inspector has put the section on screen
+      queueMicrotask(() => {
+        if (!textarea.isConnected) return;
+        textarea.focus({ preventScroll: true });
+        textarea.setSelectionRange(kept.s, kept.e);
+      });
+    }
+  }
+
   s.appendChild(field("Text", textarea));
+  s.appendChild(partRow);
   s.appendChild(field("Font", fontHost));
   const row = el("div", "insp-row");
   row.appendChild(field("Size (px)", sizeInput));

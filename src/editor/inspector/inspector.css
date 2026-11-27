@@ -227,3 +227,16 @@
   resize: vertical;
   font-family: inherit;
 }
+/* the note while a part of the text is held, beside its Whole text button:
+   the note takes the room (a long excerpt wraps), the button keeps its own */
+.gen-part {
+  align-items: center;
+}
+.gen-part > .gen-part__note {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.gen-part > .btn {
+  flex: 0 0 auto;
+}

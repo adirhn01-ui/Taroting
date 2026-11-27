@@ -107,6 +107,25 @@ describe("the inspector's text section", () => {
     expect("fontId" in t.commits[0]!.generator!).toBe(false);
   });
 
+  it("a library font picked for a selected part loads before the styled box is measured", async () => {
+    fontsState.late = true;
+    const t = mount(gen());
+    t.textarea.selectionStart = 3;
+    t.textarea.selectionEnd = 8;
+    t.textarea.fire("select");
+    t.picker.opts.onPick({ legacy: "Segoe UI", fontId: "lib:Inter" });
+    expect(t.commits).toHaveLength(0);
+    expect(fontsState.ensureCalls.flat().map((r) => r.id)).toContain("lib:Inter");
+    fontsState.release();
+    await flush();
+    expect(t.commits).toHaveLength(1);
+    const g = t.commits[0]!.generator as TextGen;
+    // the text keeps its own font; only "there" is in Inter
+    expect(g.fontFamily).toBe("Arial");
+    expect("fontId" in g).toBe(false);
+    expect(g.runs).toEqual([{ s: 3, e: 8, font: "Segoe UI", fontId: "lib:Inter" }]);
+  });
+
   it("disables Bold for a family without a bold face", () => {
     fontsState.faces.set("Consolas", [face(false, false), face(false, true)]);
     const t = mount(gen({ fontFamily: "Segoe UI", fontId: "Consolas" }));
