@@ -33,6 +33,7 @@ import type { ActionId, ProjectFile } from "../core/types";
 import { openRelinkDialog, isStillInfo } from "../editor/media/relink";
 import { icon } from "../ui/icons";
 import { closeMenu } from "../ui/menu";
+import { bindPanelHandle, paintPanelHandle, panelEdgeHtml } from "../ui/panel-handle";
 import { createTempExits, createTempLeaveGate } from "../ui/temp-project";
 import { toast } from "../ui/toast";
 import type { ImageEditorCtx, TextEditHandle } from "./context";
@@ -357,12 +358,11 @@ function mount(
       </div>
       <div class="editor__body">
         <aside class="media-panel imged-layers" id="imged-layers"></aside>
+        ${panelEdgeHtml({ side: "left", id: "imged-layers-toggle", controls: "imged-layers" })}
         <div class="editor__main">
           <div class="editor__preview imged-stage" id="imged-stage"><canvas class="imged-canvas" id="imged-canvas"></canvas></div>
           <div class="transport imged-toolrow no-select">
             <div class="imged-toolstart">
-              <button class="btn btn--ghost btn--icon btn--sm" id="imged-layers-toggle" title="Hide layers" aria-label="Hide layers" aria-pressed="true">${icon("panelLeft", 14)}</button>
-              <span class="imged-sep" aria-hidden="true"></span>
               <div class="imged-tools" id="imged-tools"></div>
             </div>
             <div class="imged-viewctl" id="imged-viewctl">
@@ -374,11 +374,10 @@ function mount(
               <button class="btn btn--ghost btn--icon btn--sm" id="imged-zoom-in" title="${titled("Zoom in", "imgZoomIn")}" aria-label="Zoom in">${icon("zoomIn", 14)}</button>
               <span class="imged-sep" aria-hidden="true"></span>
               ${canvasMenuButton()}
-              <span class="imged-sep" aria-hidden="true"></span>
-              <button class="btn btn--ghost btn--icon btn--sm" id="imged-insp-toggle" title="Hide properties" aria-label="Hide properties" aria-pressed="true">${icon("panelRight", 14)}</button>
             </div>
           </div>
         </div>
+        ${panelEdgeHtml({ side: "right", id: "imged-insp-toggle", controls: "imged-inspector" })}
         <aside class="inspector-panel" id="imged-inspector"></aside>
       </div>
       <div class="drop-overlay" id="ed-drop">
@@ -831,7 +830,9 @@ function mount(
   /* ---------------- the two side panels ---------------- */
 
   // The PDF editor's toggles, decision for decision (pdf/editor/shell.ts):
-  // two independent toggles, remembered per app session (layersOpen,
+  // two independent handles on the panels' inner edges (ui/panel-handle), one
+  // per panel, each staying at the window edge while its panel is closed so
+  // it can bring it back. Remembered per app session (layersOpen,
   // inspectorOpen). A collapsed panel stays mounted and synced, so opening it
   // again shows the current layers / selection at once; neither ever opens
   // by itself. The stage takes the freed width through the view's own
@@ -844,14 +845,8 @@ function mount(
   const inspectorHost = $("#imged-inspector");
   const layersBtn = $<HTMLButtonElement>("#imged-layers-toggle");
   const inspBtn = $<HTMLButtonElement>("#imged-insp-toggle");
-  const paintToggle = (btn: HTMLButtonElement, open: boolean, what: string, action: ActionId): void => {
-    const label = `${open ? "Hide" : "Show"} ${what}`;
-    const chord = normalizeChord(shortcutsNow[action] ?? "");
-    btn.setAttribute("aria-pressed", open ? "true" : "false");
-    btn.setAttribute("aria-label", label);
-    // A DOM property, not markup: no escaping (titled() escapes for innerHTML).
-    btn.title = chord ? `${label} (${chord})` : label;
-  };
+  const paintToggle = (btn: HTMLButtonElement, open: boolean, what: string, action: ActionId): void =>
+    paintPanelHandle(btn, open, what, normalizeChord(shortcutsNow[action] ?? ""));
   /** A panel going away takes keyboard focus out of it first: focus left in a
    *  display:none subtree falls to <body>, and the next shortcut or Tab would
    *  start from nowhere. Its toggle is the one control that brings it back.
@@ -893,18 +888,11 @@ function mount(
     }
     paintInspector();
   };
-  // The toggles never take focus from a press: a field being typed into
-  // keeps its focus and caret, and an ink or select gesture's keyboard state
-  // is left alone. A pointer click blurs (a focused button would take the
-  // next Space, hold to pan, as a click); a keyboard press keeps focus.
-  const keepFocus = (e: Event): void => e.preventDefault();
-  for (const [btn, fn] of [[layersBtn, toggleLayers], [inspBtn, toggleInspector]] as const) {
-    btn.addEventListener("mousedown", keepFocus);
-    btn.addEventListener("click", (e) => {
-      if ((e as MouseEvent).detail > 0) btn.blur();
-      fn();
-    });
-  }
+  // A press never takes focus (a field being typed into keeps its caret, an
+  // ink or select gesture's keyboard state is left alone); a pointer click
+  // blurs, a keyboard press keeps focus. See bindPanelHandle.
+  bindPanelHandle(layersBtn, toggleLayers);
+  bindPanelHandle(inspBtn, toggleInspector);
   paintLayers();
   paintInspector();
 

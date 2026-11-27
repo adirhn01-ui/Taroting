@@ -703,7 +703,7 @@ describe("the page panel", () => {
     expect(h.docs.every((d) => d.destroyed === 1)).toBe(true);
   });
 
-  it("the rail can be collapsed from the tool row", async () => {
+  it("the rail can be collapsed from its handle", async () => {
     const m = await mount();
     const panel = m.$("#pdfed-pages");
     const btn = m.$("#pdfed-rail-toggle");
@@ -711,14 +711,17 @@ describe("the page panel", () => {
     expect(btn.getAttribute("aria-pressed")).toBe("true");
     expect(btn.getAttribute("aria-label")).toBe("Hide pages");
     expect(btn.title).toBe("Hide pages (F4)");
+    expect(btn.classList.contains("panel-handle--closed")).toBe(false);
     btn.click();
     expect(panel.classList.contains("pdfed-pages--collapsed")).toBe(true);
     expect(btn.getAttribute("aria-pressed")).toBe("false");
     expect(btn.getAttribute("aria-label")).toBe("Show pages");
     expect(btn.title).toBe("Show pages (F4)");
+    expect(btn.classList.contains("panel-handle--closed")).toBe(true);
     btn.click();
     expect(panel.classList.contains("pdfed-pages--collapsed")).toBe(false);
     expect(btn.getAttribute("aria-label")).toBe("Hide pages");
+    expect(btn.classList.contains("panel-handle--closed")).toBe(false);
     await m.handle.dispose();
   });
 
@@ -750,25 +753,93 @@ describe("the two panel toggles", () => {
     insp: m.$("#pdfed-inspector").classList.contains("pdfed-inspector--collapsed"),
   });
 
-  it("the inspector toggle sits at the right end of the tool row and collapses and expands the panel", async () => {
+  it("the two handles sit in slots on the panels' inner edges, not in the tool row", async () => {
+    const m = await mount();
+    const body = m.$(".editor__body");
+    const kids = body.children;
+    expect(kids).toHaveLength(5);
+    const [pages, slotL, main, slotR, insp] = kids;
+    expect(pages).toBe(m.$("#pdfed-pages"));
+    expect(slotL!.className).toBe("panel-edge panel-edge--left");
+    expect(main!.classList.contains("editor__main")).toBe(true);
+    expect(slotR!.className).toBe("panel-edge panel-edge--right");
+    expect(insp).toBe(m.$("#pdfed-inspector"));
+    const railBtn = m.$("#pdfed-rail-toggle");
+    const inspBtn = m.$("#pdfed-insp-toggle");
+    // each slot holds its handle and nothing else
+    expect(slotL!.childNodes).toEqual([railBtn]);
+    expect(slotR!.childNodes).toEqual([inspBtn]);
+    expect(railBtn.parentNode).toBe(slotL);
+    expect(inspBtn.parentNode).toBe(slotR);
+    expect(railBtn.className).toBe("panel-handle panel-handle--left");
+    expect(inspBtn.className).toBe("panel-handle panel-handle--right");
+    expect(railBtn.type).toBe("button");
+    expect(railBtn.getAttribute("aria-controls")).toBe("pdfed-pages");
+    expect(inspBtn.getAttribute("aria-controls")).toBe("pdfed-inspector");
+    // the tool row starts with the tools and ends with Find
+    const row = m.$(".pdfed-toolrow");
+    expect(row.children[0]).toBe(m.$("#pdfed-tools"));
+    const viewctl = m.$("#pdfed-viewctl");
+    expect(viewctl.childNodes[viewctl.childNodes.length - 1]).toBe(m.$("#pdfed-find-btn"));
+    expect(row.querySelector("#pdfed-rail-toggle")).toBeNull();
+    expect(row.querySelector("#pdfed-insp-toggle")).toBeNull();
+    await m.handle.dispose();
+  });
+
+  it("the inspector handle collapses and expands the panel", async () => {
     const m = await mount();
     const btn = m.$("#pdfed-insp-toggle");
-    const viewctl = m.$("#pdfed-viewctl");
-    expect(viewctl.childNodes[viewctl.childNodes.length - 1]).toBe(btn);
     expect(collapsed(m)).toEqual({ rail: false, insp: false });
     expect(btn.getAttribute("aria-pressed")).toBe("true");
     expect(btn.getAttribute("aria-label")).toBe("Hide properties");
     expect(btn.title).toBe("Hide properties (Shift+F4)");
+    expect(btn.classList.contains("panel-handle--closed")).toBe(false);
     btn.click();
     expect(collapsed(m)).toEqual({ rail: false, insp: true });
     expect(btn.getAttribute("aria-pressed")).toBe("false");
     expect(btn.getAttribute("aria-label")).toBe("Show properties");
     expect(btn.title).toBe("Show properties (Shift+F4)");
+    expect(btn.classList.contains("panel-handle--closed")).toBe(true);
     // the part stays mounted: nothing was disposed
     expect(h.log).not.toContain("inspector.dispose");
     btn.click();
     expect(collapsed(m)).toEqual({ rail: false, insp: false });
     expect(btn.getAttribute("aria-label")).toBe("Hide properties");
+    expect(btn.classList.contains("panel-handle--closed")).toBe(false);
+    await m.handle.dispose();
+  });
+
+  it("a pointer click on a handle leaves it unfocused; a keyboard press keeps focus on it", async () => {
+    const m = await mount();
+    const btn = m.$("#pdfed-rail-toggle");
+    try {
+      btn.focus();
+      btn.click(1);
+      expect(collapsed(m).rail).toBe(true);
+      expect(doc.activeElement).toBe(doc.body);
+      btn.focus();
+      btn.click(0);
+      expect(collapsed(m).rail).toBe(false);
+      expect(doc.activeElement).toBe(btn);
+    } finally {
+      if (collapsed(m).rail) btn.click();
+    }
+    await m.handle.dispose();
+  });
+
+  it("focus inside a closing panel moves to its handle", async () => {
+    const m = await mount();
+    const host = m.$("#pdfed-inspector");
+    const inner = document.createElement("button") as unknown as FakeElement;
+    host.appendChild(inner);
+    try {
+      inner.focus();
+      key(win, "F4", { shiftKey: true });
+      expect(collapsed(m).insp).toBe(true);
+      expect(doc.activeElement).toBe(m.$("#pdfed-insp-toggle"));
+    } finally {
+      if (collapsed(m).insp) m.$("#pdfed-insp-toggle").click();
+    }
     await m.handle.dispose();
   });
 

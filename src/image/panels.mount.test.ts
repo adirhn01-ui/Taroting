@@ -129,6 +129,7 @@ vi.mock("../core/session", async (importOriginal) => {
 });
 
 const { mountImageEditor } = await import("./image-editor");
+const { panelEdgeHtml } = await import("../ui/panel-handle");
 const { currentSession, settingsStore } = await import("../core/session");
 
 /* ---------------- fake DOM ---------------- */
@@ -314,6 +315,49 @@ const face = (b: El): { pressed: string | null; label: string | null; title: str
   label: b.getAttribute("aria-label"),
   title: b.title,
 });
+const closedLook = (m: Mounted): { layers: boolean; inspector: boolean } => ({
+  layers: m.$("#imged-layers-toggle").classes.has("panel-handle--closed"),
+  inspector: m.$("#imged-insp-toggle").classes.has("panel-handle--closed"),
+});
+
+describe("the image editor's panel handles", () => {
+  it("sit on the panels' inner edges in the frame, not in the tool row", async () => {
+    const m = await mount();
+    const html = m.root.innerHTML;
+    const slotL = panelEdgeHtml({ side: "left", id: "imged-layers-toggle", controls: "imged-layers" });
+    const slotR = panelEdgeHtml({ side: "right", id: "imged-insp-toggle", controls: "imged-inspector" });
+    const count = (s: string): number => html.split(s).length - 1;
+    expect(count(slotL)).toBe(1);
+    expect(count(slotR)).toBe(1);
+    // Order, not adjacency (the template has whitespace between the tags):
+    // layers panel, left slot, main column ... its closing tag, right slot,
+    // inspector.
+    const layers = html.indexOf('id="imged-layers"');
+    const main = html.indexOf('class="editor__main"');
+    const inspector = html.indexOf('id="imged-inspector"');
+    expect(layers).toBeGreaterThan(-1);
+    expect(layers).toBeLessThan(html.indexOf(slotL));
+    expect(html.indexOf(slotL)).toBeLessThan(main);
+    expect(html.indexOf(slotR)).toBeGreaterThan(main);
+    expect(html.indexOf(slotR)).toBeLessThan(inspector);
+    // The right slot is a sibling of the main column and the inspector: only
+    // closing tags before it, nothing but the inspector after it.
+    expect(html.slice(0, html.indexOf(slotR)).trimEnd()).toMatch(/<\/div>\s*<\/div>\s*<\/div>$/);
+    expect(html.slice(html.indexOf(slotR) + slotR.length, inspector).trim()).toBe('<aside class="inspector-panel"');
+    expect(html.slice(html.indexOf(slotL) + slotL.length, main).trim()).toBe("<div");
+    // Each id is in the markup exactly once: the old tool-row buttons are gone.
+    expect(count('id="imged-layers-toggle"')).toBe(1);
+    expect(count('id="imged-insp-toggle"')).toBe(1);
+    const row = html.slice(html.indexOf("imged-toolrow"), html.indexOf(slotR));
+    expect(row).not.toContain("imged-layers-toggle");
+    expect(row).not.toContain("imged-insp-toggle");
+    // The row's view controls end with the canvas menu, no separator after it.
+    expect(row).not.toMatch(/imged-sep[^>]*><\/span>\s*<\/div>/);
+    expect(row.indexOf('class="imged-tools"')).toBeGreaterThan(-1);
+    expect(html).not.toMatch(/style=/);
+    await m.handle.dispose();
+  });
+});
 
 describe("the image editor's panel toggles", () => {
   it("open on a fresh start, and flip class, aria-pressed, aria-label and title with the chord", async () => {
@@ -323,17 +367,22 @@ describe("the image editor's panel toggles", () => {
     expect(collapsed(m)).toEqual({ layers: false, inspector: false });
     expect(face(lb)).toEqual({ pressed: "true", label: "Hide layers", title: "Hide layers (F4)" });
     expect(face(ib)).toEqual({ pressed: "true", label: "Hide properties", title: "Hide properties (Shift+F4)" });
+    // The handle's own closed look follows its panel exactly.
+    expect(closedLook(m)).toEqual({ layers: false, inspector: false });
 
     lb.press();
     expect(collapsed(m)).toEqual({ layers: true, inspector: false });
+    expect(closedLook(m)).toEqual({ layers: true, inspector: false });
     expect(face(lb)).toEqual({ pressed: "false", label: "Show layers", title: "Show layers (F4)" });
     ib.press();
     expect(collapsed(m)).toEqual({ layers: true, inspector: true });
+    expect(closedLook(m)).toEqual({ layers: true, inspector: true });
     expect(face(ib)).toEqual({ pressed: "false", label: "Show properties", title: "Show properties (Shift+F4)" });
 
     lb.press();
     ib.press();
     expect(collapsed(m)).toEqual({ layers: false, inspector: false });
+    expect(closedLook(m)).toEqual({ layers: false, inspector: false });
     expect(face(lb).label).toBe("Hide layers");
     expect(face(ib).label).toBe("Hide properties");
     await m.handle.dispose();
@@ -402,6 +451,8 @@ describe("the image editor's panel toggles", () => {
     const c = await mount();
     expect(collapsed(c)).toEqual({ layers: true, inspector: false });
     expect(face(c.$("#imged-layers-toggle"))).toEqual({ pressed: "false", label: "Show layers", title: "Show layers (F4)" });
+    // A remount paints the closed look from the remembered state too.
+    expect(closedLook(c)).toEqual({ layers: true, inspector: false });
     await c.handle.dispose();
   });
 

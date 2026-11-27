@@ -51,6 +51,7 @@ import {
 } from "../../image/ink/brush";
 import { icon } from "../../ui/icons";
 import { closeMenu, showMenu } from "../../ui/menu";
+import { bindPanelHandle, paintPanelHandle, panelEdge } from "../../ui/panel-handle";
 import { createTempExits, createTempLeaveGate } from "../../ui/temp-project";
 import { toast } from "../../ui/toast";
 import { deletePages, formValue, isPagePicture, mediaFileKey, missingPicturesOn, pageAnnots, setFormValue } from "../model";
@@ -407,9 +408,12 @@ function mount(
   const stage = el("div", { id: "pdfed-stage", className: "editor__preview pdfed-stage" });
   const toolsHost = el("div", { id: "pdfed-tools", className: "pdfed-tools" });
   const sep = (): HTMLElement => el("span", { className: "pdfed-sep", attrs: { "aria-hidden": "true" } });
-  // Both panel toggles are painted by paintRail / paintInspector below.
-  const railBtn = button("btn--ghost btn--icon btn--sm", { id: "pdfed-rail-toggle", title: "Hide pages", label: "Hide pages", icon: icon("panelLeft", 14) });
-  const inspBtn = button("btn--ghost btn--icon btn--sm", { id: "pdfed-insp-toggle", title: "Hide properties", label: "Hide properties", icon: icon("panelRight", 14) });
+  // The two panels' handles sit in zero-width slots on the panels' inner
+  // edges (src/ui/panel-handle.ts), painted by paintRail / paintInspector below.
+  const railEdge = panelEdge({ side: "left", id: "pdfed-rail-toggle", controls: "pdfed-pages" });
+  const inspEdge = panelEdge({ side: "right", id: "pdfed-insp-toggle", controls: "pdfed-inspector" });
+  const railBtn = railEdge.handle;
+  const inspBtn = inspEdge.handle;
   const undoBtn = button("btn--ghost btn--icon btn--sm", { id: "pdfed-undo", title: titled("Undo", "undo"), label: "Undo", icon: imgIcon("undo", 14) });
   const redoBtn = button("btn--ghost btn--icon btn--sm", { id: "pdfed-redo", title: titled("Redo", "redo"), label: "Redo", icon: imgIcon("redo", 14) });
   const zoomOutBtn = button("btn--ghost btn--icon btn--sm", { id: "pdfed-zoom-out", title: titled("Zoom out", "imgZoomOut"), label: "Zoom out", icon: icon("zoomOut", 14) });
@@ -428,11 +432,10 @@ function mount(
     el("div", { className: "editor__topbar" }, [homeBtn, nameEl, saveEl, el("div", { className: "grow" }), topHost, settingsBtn, exportBtn]),
     el("div", { className: "editor__body" }, [
       pagesEl,
+      railEdge.slot,
       el("div", { className: "editor__main" }, [
         stage,
         el("div", { className: "transport pdfed-toolrow no-select" }, [
-          railBtn,
-          sep(),
           toolsHost,
           el("div", { id: "pdfed-viewctl", className: "pdfed-viewctl" }, [
             undoBtn,
@@ -445,11 +448,10 @@ function mount(
             el("div", { className: "pdfed-pageind" }, [pageInput, pageCount]),
             sep(),
             findBtn,
-            sep(),
-            inspBtn,
           ]),
         ]),
       ]),
+      inspEdge.slot,
       inspectorHost,
     ]),
   ]);
@@ -841,12 +843,8 @@ function mount(
   // again shows the current pages / selection at once; the strip keeps its
   // page through the width change (its ResizeObserver re-lays out on an
   // anchor). Neither panel ever opens by itself.
-  const paintToggle = (btn: HTMLButtonElement, open: boolean, what: string, action: ActionId): void => {
-    const label = `${open ? "Hide" : "Show"} ${what}`;
-    btn.setAttribute("aria-pressed", open ? "true" : "false");
-    btn.setAttribute("aria-label", label);
-    btn.title = titled(label, action);
-  };
+  const paintToggle = (btn: HTMLButtonElement, open: boolean, what: string, action: ActionId): void =>
+    paintPanelHandle(btn, open, what, normalizeChord(shortcutsNow[action] ?? ""));
   /** A panel going away takes keyboard focus out of it first: focus left in a
    *  display:none subtree falls to <body>, and the next shortcut or Tab would
    *  start from nowhere. Its toggle is the one control that brings it back. */
@@ -885,14 +883,11 @@ function mount(
     }
     paintInspector();
   };
-  // The toggles never take focus from a press: a text box being typed into
+  // The handles never take focus from a press: a text box being typed into
   // keeps its focus and caret (its focusout would commit it), as the
   // inspector's own buttons do while a box is open.
-  const keepFocus = (e: Event): void => e.preventDefault();
-  railBtn.addEventListener("mousedown", keepFocus);
-  inspBtn.addEventListener("mousedown", keepFocus);
-  onClick(railBtn, toggleRail);
-  onClick(inspBtn, toggleInspector);
+  bindPanelHandle(railBtn, toggleRail);
+  bindPanelHandle(inspBtn, toggleInspector);
   paintRail();
   paintInspector();
 

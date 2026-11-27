@@ -42,6 +42,12 @@
 .pdfed .pdfed-inspector--collapsed {
   display: none;
 }
+/* The page strip's always-reserved scrollbar (base.css ::-webkit-scrollbar
+ * width) runs along this edge, open or closed; the handle sits beside it,
+ * never on it. panel-gutter.test.ts keeps the two numbers equal. */
+.pdfed .panel-edge--right {
+  --panel-handle-gutter: 10px;
+}
 .pdfed-rail {
   flex: 1;
   min-height: 0;
