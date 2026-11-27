@@ -4,7 +4,8 @@
 //      source pages in order (assemble.ts, plan.ts).
 //   2. pdf-lib inserts blank pages, turns pages, optionally flattens the form
 //      (flatten.ts), adds the marks as annotations or page content
-//      (marks.ts), and saves — always with updateFieldAppearances:false:
+//      (marks.ts) and the cut-outs as page content (cutouts.ts), and saves —
+//      always with updateFieldAppearances:false:
 //      pdf-lib's own regeneration is Helvetica/WinAnsi and throws on any
 //      non-Latin value; pdf.js already wrote the appearances.
 //   3. the backend's chunked save writes the file (write.ts).
@@ -15,9 +16,10 @@
 import fontkit from "@pdf-lib/fontkit";
 import { PDFDict, PDFDocument, PDFName, degrees } from "pdf-lib";
 import { ipc } from "../../core/ipc";
-import type { PdfAnnot, PdfExportPreset, ProjectFile } from "../../core/types";
+import type { PdfAnnot, PdfCutFill, PdfCutout, PdfExportPreset, ProjectFile } from "../../core/types";
 import { assemble, drawFieldAppearances, type Assembled } from "./assemble";
 import { checkpoints, throwIfAborted } from "./cancel";
+import { cutReferences, cutSourcesUsed, embedCutSources, placeCutLayer, referencePages, type CutForm } from "./cutouts";
 import { appDeps, type ExportDeps } from "./deps";
 import { PdfExportError, baseName, own } from "./errors";
 import { clearNeedAppearances, drawMissingFieldAppearances } from "./fields";
@@ -58,10 +60,14 @@ export async function buildPdf(project: ProjectFile, opts: PdfExportOptions, dep
   const pdf = project.pdf;
   if (!pdf) throw new PdfExportError("empty", "This project has no PDF pages.");
   const plan = planExtract(pdf.pages, opts.range, opts.pages);
+  // the source pages the output's cut-outs read, and those of them no output
+  // page shows (cutouts.ts): both empty for a project without cut-outs
+  const used = cutSourcesUsed(pdf, plan);
+  const refs = cutReferences(used, plan);
 
   // Every source the output reads: present, and the same file it was.
   const bytes = new Map<string, Uint8Array>();
-  for (const id of new Set(plan.entries.map((e) => e.src))) {
+  for (const id of new Set([...plan.entries.map((e) => e.src), ...refs.map((r) => r.src)])) {
     const src = pdf.sources.find((s) => s.id === id);
     if (!src) throw new PdfExportError("source-missing", "A page comes from a PDF that is no longer in the project.");
     const st = await deps.fileStat(src.path).catch(() => null);
@@ -85,6 +91,11 @@ export async function buildPdf(project: ProjectFile, opts: PdfExportOptions, dep
   const signal = opts.signal;
   const tick = checkpoints(signal);
   const assembled = await assemble(pdf, plan, async (id) => bytes.get(id)!, deps, opts.passwords, signal);
+  // the cut-outs' reference pages: a second extraction of only them, without
+  // form values (a piece carries content only), never touching the main one
+  const refAssembled = refs.length
+    ? await assemble({ ...pdf, forms: Object.create(null) }, planExtract(referencePages(refs)), async (id) => bytes.get(id)!, deps, opts.passwords, signal)
+    : null;
   bytes.clear();
   throwIfAborted(signal);
 
@@ -131,6 +142,17 @@ export async function buildPdf(project: ProjectFile, opts: PdfExportOptions, dep
     page.setRotation(degrees((own + turn) % 360));
   });
 
+  // The cut-outs' source pages become forms NOW: after the turns (which the
+  // forms ignore) and before anything is added to a page, so a form holds
+  // the page's own content only, never a flattened field or mark.
+  let cutForms: Map<string, CutForm> | null = null;
+  if (used.length) {
+    const refDoc = refAssembled ? await loadAssembled(refAssembled) : null;
+    const pathOf = (id: string): string => pdf.sources.find((s) => s.id === id)?.path ?? id;
+    cutForms = await embedCutSources(doc, pages, plan, used, refs, refDoc, pathOf);
+    await tick();
+  }
+
   // Forms first: in a flattened export the marks paint over the fields, as
   // they sit on top of them in the editor.
   if (opts.flattenForms) flattenForms(doc);
@@ -146,13 +168,28 @@ export async function buildPdf(project: ProjectFile, opts: PdfExportOptions, dep
     // page pictures (bg, model.ts isPagePicture) are the page: always
     // content, first, under all
     const under: { id: string; app: Appearance }[] = [];
+    // cut fills and cut-outs are the page too: always content, over the
+    // page's own and under every mark
+    const fills: PdfCutFill[] = [];
+    const pieces: PdfCutout[] = [];
     for (const a of marks as PdfAnnot[]) {
+      if (a.t === "cutfill") {
+        fills.push(a);
+        continue;
+      }
+      if (a.t === "cutout") {
+        pieces.push(a);
+        continue;
+      }
       await tick();
       const app = await buildAppearance(a, geom, cx);
       if (app && app.ops) (a.t === "image" && a.bg === true ? under : items).push({ id: a.id, app });
     }
     await tick();
     placeUnderlay(doc, page, under);
+    // a fill draws even when no exported page holds a cut-out (its piece may
+    // sit on a page outside the range): then there are no forms
+    if (fills.length || pieces.length) placeCutLayer(doc, page, geom, fills, pieces, cutForms ?? new Map());
     placeAppearances(doc, page, items, opts.flattenMarks, now);
   }
 
