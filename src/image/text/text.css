@@ -47,6 +47,13 @@
 .imged-textedit span {
   color: transparent;
 }
+/* A spelling underline takes the text's colour unless told otherwise, and the
+   text here is transparent: name the colour, so a misspelled word is still
+   marked while it is typed. Drawn here only; the canvas never paints it. */
+.imged-textedit::spelling-error,
+.imged-textedit span::spelling-error {
+  text-decoration: underline wavy var(--danger);
+}
 .imged-textedit::selection,
 .imged-textedit span::selection {
   background: color-mix(in srgb, var(--accent) 35%, transparent);

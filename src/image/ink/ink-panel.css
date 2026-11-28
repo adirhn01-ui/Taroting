@@ -62,6 +62,15 @@
   font-variant-numeric: tabular-nums;
 }
 
+/* The number box beside a slider: room for three digits wherever the panel
+   sits. In the image editor's pop-up nothing else sizes it, and "100" was cut
+   to "10". (The two inspectors give their own boxes this same width.) */
+.ink-panel .insp-slider .insp-num--twin {
+  width: 60px;
+  padding: 0 var(--sp-2);
+  font-variant-numeric: tabular-nums;
+}
+
 /* The unit after a slider's number box (as the PDF inspector's). */
 .ink-unit {
   flex: none;
