@@ -13,6 +13,7 @@
 import "./inspector.css";
 import { formatDuration, escapeHtml } from "../../core/format";
 import { ipc } from "../../core/ipc";
+import { registerBeforeClose } from "../../core/app-close";
 import { EPS_KF, evalKfs } from "../../core/anim";
 import {
   MAX_CANVAS,
@@ -1433,11 +1434,17 @@ export function mountInspector(
       // hold the rebuilds as a slider drag does. (A selection change still
       // rebuilds: clearBuild disposes the button, which closes the picker
       // and commits before the new build reads the project.)
-      holdRebuild: () => {
+      // The window close never reaches dispose(), and its save writes the
+      // live project: a solid's colour being previewed would be saved as
+      // though it had been picked. So while a picker is open, a close first
+      // drops the preview (the picker closes on the last finished pick).
+      holdRebuild: (picker) => {
         const token = {};
         dragging = true;
         holder = token;
+        const unregClose = registerBeforeClose(() => picker.dropPreview());
         return () => {
+          unregClose();
           release(token);
           // the panel was built before the picked colour: describe the
           // result, one frame later and never under a press

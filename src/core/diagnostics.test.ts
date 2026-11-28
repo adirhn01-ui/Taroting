@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   MAX_REPORT_CHARS,
   buildReport,
@@ -401,6 +401,26 @@ describe("buildReport", () => {
     expect(text).toContain("Platform        Win32");
     expect(text).toContain("Operation       Export");
     expect(text).toContain("Redaction notice");
+  });
+
+  it("adds the demo number to the app version in a review build, and only there", async () => {
+    vi.resetModules();
+    vi.doMock("./build-info", () => ({ DEMO_LABEL: "3" }));
+    try {
+      const demo = await import("./diagnostics");
+      expect(demo.buildReport(baseCtx())).toContain("App version     0.7.3 demo 3\n");
+    } finally {
+      vi.doUnmock("./build-info");
+      vi.resetModules();
+    }
+    vi.doMock("./build-info", () => ({ DEMO_LABEL: "" }));
+    try {
+      const plain = await import("./diagnostics");
+      expect(plain.buildReport(baseCtx())).toContain("App version     0.7.3\n");
+    } finally {
+      vi.doUnmock("./build-info");
+      vi.resetModules();
+    }
   });
 
   it("labels a report with no failing operation as a system report", () => {

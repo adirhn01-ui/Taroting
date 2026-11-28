@@ -713,4 +713,11 @@ describe("cut-outs (0.9.6)", () => {
     expect(title()).toBe("Cut out");
     expect(host().querySelectorAll(".insp-note").map((n) => n.textContent)).toEqual([CUT_TIP, CUT_NOTE]);
   });
+
+  it("the export note names the command the way the pages menu and the export dialog do (Export pages as images)", () => {
+    expect(CUT_NOTE).toBe(
+      "An exported PDF still holds the whole page a cut-out came from, hidden, and what is under its fill. To share only what shows, export the pages as images.",
+    );
+    expect(CUT_NOTE).not.toMatch(/pictures/);
+  });
 });

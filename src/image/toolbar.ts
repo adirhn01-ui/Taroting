@@ -76,7 +76,8 @@ const PRESET_ACTION: Readonly<Record<InkKind, ActionId>> = { pen: "imgPen", penc
 
 const COLOR_LABELS: Record<ColorKey, string> = { pen: "Pen", pencil: "Pencil", marker: "Marker", shape: "Line", text: "Text" };
 export const FILL_LABEL = "Fill color";
-export const NO_FILL_LABEL = "No fill";
+/** The no-fill choice, named as the PDF editor names it beside Fill. */
+export const FILL_NONE_LABEL = "None";
 /** What the fill picker opens on while there is no fill. */
 const FILL_DEFAULT = "#ffffff";
 
@@ -248,11 +249,11 @@ export function mountToolbar(host: HTMLElement, ctx: ImageEditorCtx): { dispose(
   swatchBtn.appendChild(swatch);
   row.appendChild(swatchBtn);
 
-  // The next shape's fill: "No fill", then the fill colour (rect and ellipse).
+  // The next shape's fill: "None", then the fill colour (rect and ellipse).
   const fillNone = el("button", "btn btn--ghost btn--icon btn--sm imged-fill-none");
   fillNone.type = "button";
-  fillNone.title = NO_FILL_LABEL;
-  fillNone.setAttribute("aria-label", NO_FILL_LABEL);
+  fillNone.title = FILL_NONE_LABEL;
+  fillNone.setAttribute("aria-label", FILL_NONE_LABEL);
   fillNone.appendChild(el("span", "imged-swatch imged-swatch--none"));
   const fillBtn = el("button", "btn btn--ghost btn--icon btn--sm imged-swatch-btn imged-fill-btn");
   fillBtn.type = "button";
@@ -292,8 +293,8 @@ export function mountToolbar(host: HTMLElement, ctx: ImageEditorCtx): { dispose(
     if (pickerLoading) return;
     const s0 = ctx.tools.get();
     const opened = key === "fill" ? (s0.shapeFill ?? FILL_DEFAULT) : s0.colors[key];
-    // With No fill on, the picker opens on white but nothing is filled yet:
-    // closing it without a pick must leave No fill on.
+    // With None on, the picker opens on white but nothing is filled yet:
+    // closing it without a pick must leave None on.
     const openedNone = key === "fill" && s0.shapeFill === null;
     let lastPreview: string | null = null;
     pickerLoading = true;
@@ -315,8 +316,8 @@ export function mountToolbar(host: HTMLElement, ctx: ImageEditorCtx): { dispose(
           },
           onCommit: (hex) => {
             // The picker reports a cancel (Escape, a click outside, the button
-            // again) as the colour it opened on. Opened from No fill, that is
-            // white with no white preview before it: go back to No fill.
+            // again) as the colour it opened on. Opened from None, that is
+            // white with no white preview before it: go back to None.
             if (openedNone && normalizeHexColor(hex, "") === FILL_DEFAULT && lastPreview !== FILL_DEFAULT) {
               ctx.tools.update((s) => (s.shapeFill === null ? s : { ...s, shapeFill: null }));
               return;

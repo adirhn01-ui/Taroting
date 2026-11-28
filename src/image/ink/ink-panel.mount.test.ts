@@ -114,7 +114,7 @@ describe("the Brush panel", () => {
     const [pen, pencil, marker] = qa(p.el, "[role=radio]");
     expect(pen!.title).toBe("Pen (P): a solid line, thinner where you press lightly");
     expect(pencil!.title).toBe("Pencil: a soft line, lighter where you press lightly");
-    expect(marker!.title).toBe("Marker (H): a wide see-through line you draw by hand.");
+    expect(marker!.title).toBe("Marker (H): a wide see-through line you draw by hand");
     expect(presetTitle("marker", "H", true)).toBe(
       "Marker (H): a wide see-through line you draw by hand. To mark printed text, use Highlight text.",
     );

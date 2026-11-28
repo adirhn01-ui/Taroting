@@ -132,7 +132,7 @@
   display: none;
 }
 
-/* "No fill" and an empty fill face: the swatch crossed out, the usual mark
+/* The "None" fill and an empty fill face: the swatch crossed out, the usual mark
    for "no colour". */
 .imged-swatch--none {
   background: linear-gradient(

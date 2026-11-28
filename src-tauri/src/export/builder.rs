@@ -6051,9 +6051,8 @@ mod tests {
         (b.args.clone(), b.filter_complex.clone(), b.text_payloads.clone(), b.font_copies.clone(), b.sources.clone())
     }
 
-    /// With no picture for a text, the build is the one before 0.9.6: an empty
-    /// table, and a table naming only media that are not text (a solid, a
-    /// video, an id nothing has), change nothing at all.
+    /// A table naming only media that are not text (a solid, a video, an id
+    /// nothing has) builds exactly what the same project builds with no table.
     #[test]
     fn a_raster_table_without_a_text_picture_builds_byte_identically() {
         let mut fixtures = vec![
@@ -6087,13 +6086,136 @@ mod tests {
             r"C:\o.mp4",
         ));
         for s in &fixtures {
-            let before = snapshot(&build_with(s, &enc(), &FontTable::new()).unwrap());
-            let empty = snapshot(&build_full(s, &enc(), &FontTable::new(), &RasterTable::default()).unwrap());
-            assert!(before == empty, "an empty table changed the build");
+            let none = snapshot(&build_full(s, &enc(), &FontTable::new(), &RasterTable::default()).unwrap());
             let others = rasters(&[("s1", RASTER), ("v1", RASTER), ("nope", RASTER)]);
             let other = snapshot(&build_full(s, &enc(), &FontTable::new(), &others).unwrap());
-            assert!(before == other, "a picture for a non-text media changed the build");
+            assert!(none == other, "a picture for a non-text media changed the build");
         }
+    }
+
+    /// One plain (unstyled) text over a video. Every value differs from its
+    /// neighbours: text box, canvas and video sizes, clip start, trim, offset,
+    /// scale and opacity.
+    fn plain_text_spec() -> ExportSpec {
+        let g = gen_media("t1", Generator::Text {
+            text: "Hello there".into(),
+            font_family: "Georgia".into(),
+            font_id: None,
+            size_px: 52.0,
+            color: "#ffcc00".into(),
+            bold: true,
+            italic: false,
+        }, 318, 74);
+        let mut c = clip("c1", "t1", 0.5, 0.25, 2.75);
+        c.transform = Some(ClipTransform {
+            crop: None, rotate: 0, flip_h: false, flip_v: false, scale: 0.8, x: 120.0, y: -60.0, opacity: 0.9,
+        });
+        spec(
+            vec![g, media("v1", r"C:\clips\under.mp4", 1918, 1078, true)],
+            timeline(
+                1280,
+                720,
+                Rational { num: 30000, den: 1001 },
+                vec![
+                    vtrack_id("top", vec![c]),
+                    vtrack_id("bot", vec![clip("cv", "v1", 0.0, 1.5, 4.5)]),
+                ],
+            ),
+            preset("mp4", "h264"),
+            r"C:\out\plain.mp4",
+        )
+    }
+
+    /// The graph with the machine's fonts folder written as `<fonts>`, so the
+    /// literals below do not depend on where Windows lives.
+    fn graph_with_fonts_token(fc: &str) -> String {
+        let dir = fonts_dir().to_string_lossy().replace('\\', "/").replace(':', "\\:");
+        fc.replace(&dir, "<fonts>")
+    }
+
+    /// The plain text's own source chain: from its drawtext canvas up to the
+    /// label that ends it (the label itself is left out: it is numbered by
+    /// the clip's place among the others).
+    fn plain_chain(fc: &str) -> &str {
+        let s = fc.find("color=black@0.0:s=318x74:").unwrap_or_else(|| panic!("no plain text source: {fc}"));
+        let e = s + fc[s..].find('[').expect("its label");
+        &fc[s..e]
+    }
+
+    /// The whole build of a plain text, pinned as a literal. The build before
+    /// 0.9.6 produced exactly this: the styled-text pictures only add a branch
+    /// that a text without a picture never takes.
+    #[test]
+    fn a_plain_text_export_is_pinned_argument_for_argument() {
+        let b = build(&plain_text_spec(), &enc()).unwrap();
+        let input = ["-ss", "1.500000", "-to", "4.500000", "-protocol_whitelist", "file", "-i", r"C:\clips\under.mp4"];
+        let mut want: Vec<&str> = vec!["-y", "-hide_banner", "-nostats", "-loglevel", "error", "-progress", "pipe:1"];
+        want.extend(input);
+        want.extend(input);
+        want.extend([
+            "-filter_complex", FILTER_PLACEHOLDER,
+            "-map", "[vout]", "-map", "[aout]",
+            "-c:v", "libx264", "-preset", "medium", "-crf", "20", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "192k", "-ar", "48000",
+            "-movflags", "+faststart", "-f", "mp4", r"C:\out\plain.mp4",
+        ]);
+        assert_eq!(argstr(&b), want);
+        let want_fc = concat!(
+            "[0:v]setpts=(PTS-STARTPTS)/1.000000,fps=30000/1001,scale=1280:718,setsar=1,fps=30000/1001[v0];",
+            "[v0]tpad=stop_mode=clone:stop_duration=3.003000[p0];",
+            "color=black:s=1280x720:r=30000/1001:d=2.986317[b0];",
+            "[b0][p0]overlay=0:1:shortest=1[s0];",
+            "[s0]concat=n=1:v=1:a=0[cc1];",
+            "color=black@0.0:s=318x74:r=30000/1001:d=2.500000,format=rgba,",
+            "drawtext=fontfile='<fonts>/georgiab.ttf':textfile='\u{0}TAROTING_TEXT_0\u{0}':fontsize=52:",
+            "fontcolor=0xffcc00:x=0:y=0:boxw=318:boxh=74:text_align=L+M:line_spacing=6:expansion=none,",
+            "trim=0:2.500000,setpts=(PTS-STARTPTS)/1.000000,scale=1024:238,setsar=1,fps=30000/1001,",
+            "format=rgba,colorchannelmixer=aa=0.9000,setpts=PTS+0.500000/TB[ov2];",
+            "[cc1][ov2]overlay=248:181:enable='gte(t,0.500000)*lt(t,3.000000)'[vout];",
+            "[1:a]asetpts=PTS-STARTPTS,volume=1.0000,adelay=delays=0:all=1[a0];",
+            "anullsrc=r=48000:cl=stereo,atrim=0:3.000000[ab];",
+            "[ab][a0]amix=inputs=2:duration=first:normalize=0[aout]",
+        );
+        assert_eq!(graph_with_fonts_token(&b.filter_complex), want_fc);
+        assert_eq!(b.text_payloads, vec![(text_placeholder(0), "Hello there".to_string())]);
+        assert!(b.font_copies.is_empty(), "{:?}", b.font_copies);
+        assert_eq!(b.sources, vec![OsString::from(r"C:\clips\under.mp4"), OsString::from(r"C:\clips\under.mp4")]);
+        assert!((b.duration_sec - 3.0).abs() < 1e-9, "{}", b.duration_sec);
+        assert_eq!(b.encoder.as_deref(), Some("libx264"));
+        assert!(b.palette_pass.is_none());
+        // and the app's own entry, with an empty picture table, is this build
+        let full = build_full(&plain_text_spec(), &enc(), &FontTable::new(), &RasterTable::default()).unwrap();
+        assert!(snapshot(&full) == snapshot(&b), "build_full with no pictures differs from the pinned build");
+    }
+
+    /// A styled text's picture beside the plain one leaves the plain text's
+    /// part of the graph exactly as pinned above: same source chain, same
+    /// textfile, same overlay position and window.
+    #[test]
+    fn a_picture_for_another_text_leaves_the_plain_text_alone() {
+        let mut s = plain_text_spec();
+        s.media.push(gen_media("t2", text_gen("Arial", None, 40.0, true, false), 401, 93));
+        s.timeline.tracks.insert(0, vtrack_id("above", vec![clip("c2", "t2", 1.0, 0.0, 1.5)]));
+        let before = build(&s, &enc()).unwrap();
+        let after = build_full(&s, &enc(), &FontTable::new(), &rasters(&[("t2", RASTER)])).unwrap();
+        // premise: the picture really went in, and the other text left drawtext
+        assert!(argstr(&after).contains(&RASTER.to_string()), "{:?}", argstr(&after));
+        assert_eq!(before.filter_complex.matches("drawtext=").count(), 2, "{}", before.filter_complex);
+        assert_eq!(after.filter_complex.matches("drawtext=").count(), 1, "{}", after.filter_complex);
+        let pinned = concat!(
+            "color=black@0.0:s=318x74:r=30000/1001:d=2.500000,format=rgba,",
+            "drawtext=fontfile='<fonts>/georgiab.ttf':textfile='\u{0}TAROTING_TEXT_0\u{0}':fontsize=52:",
+            "fontcolor=0xffcc00:x=0:y=0:boxw=318:boxh=74:text_align=L+M:line_spacing=6:expansion=none,",
+            "trim=0:2.500000,setpts=(PTS-STARTPTS)/1.000000,scale=1024:238,setsar=1,fps=30000/1001,",
+            "format=rgba,colorchannelmixer=aa=0.9000,setpts=PTS+0.500000/TB",
+        );
+        for (what, b) in [("without the picture", &before), ("with the picture", &after)] {
+            let fc = graph_with_fonts_token(&b.filter_complex);
+            assert_eq!(plain_chain(&fc), pinned, "{what}: {fc}");
+            assert!(fc.contains("overlay=248:181:enable='gte(t,0.500000)*lt(t,3.000000)'"), "{what}: {fc}");
+            assert_eq!(b.text_payloads[0], (text_placeholder(0), "Hello there".to_string()), "{what}");
+        }
+        assert_eq!(after.text_payloads.len(), 1, "{:?}", after.text_payloads);
     }
 
     /// The `-i` index of the input that opens `path`, and the `n` argv entries

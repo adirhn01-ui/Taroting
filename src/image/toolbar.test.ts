@@ -503,7 +503,7 @@ describe("the Brush button (0.9.6)", () => {
     t.handle.dispose();
   });
 
-  it("Shapes: the Fill pair shows for rectangles and ellipses only; No fill clears the fill", async () => {
+  it("Shapes: the Fill pair shows for rectangles and ellipses only; None clears the fill", async () => {
     pickers.length = 0;
     const t = mount();
     t.tools.set({ ...t.tools.get(), tool: "shape", shape: "arrow", shapeFill: "#ff0000" });
@@ -512,6 +512,9 @@ describe("the Brush button (0.9.6)", () => {
     const fill = t.byClass("imged-fill-btn");
     expect(none.hidden).toBe(true);
     expect(fill.hidden).toBe(true);
+    // the same word the PDF editor uses for this choice
+    expect(none.title).toBe("None");
+    expect(none.getAttribute("aria-label")).toBe("None");
     expect(t.byClass("imged-swatch-btn").title).toBe("Line color");
     for (const [shape, shown] of [
       ["rect", true],
@@ -546,9 +549,9 @@ describe("the Brush button (0.9.6)", () => {
     t.handle.dispose();
   });
 
-  it("Shapes: closing the Fill color without a pick leaves No fill on", async () => {
+  it("Shapes: closing the Fill color without a pick leaves None on", async () => {
     // The picker reports Escape, a click outside and the button again as a
-    // commit of the colour it opened on, which is white from No fill.
+    // commit of the colour it opened on, which is white from None.
     const cases: { previews: string[]; commit: string; fill: string | null; recent: string[] }[] = [
       { previews: [], commit: "#ffffff", fill: null, recent: [] },
       { previews: ["#00aa00"], commit: "#ffffff", fill: null, recent: [] },

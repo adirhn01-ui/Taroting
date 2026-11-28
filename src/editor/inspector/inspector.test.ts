@@ -112,6 +112,17 @@ vi.mock("../../core/session", async (orig) => {
   };
 });
 
+// The window close's before-save tasks: kept here, run by the test as the
+// close flow would.
+const beforeClose = vi.hoisted(() => ({ tasks: new Set<() => void>() }));
+vi.mock("../../core/app-close", () => ({
+  registerBeforeClose(task: () => void) {
+    const entry = (): void => task();
+    beforeClose.tasks.add(entry);
+    return () => void beforeClose.tasks.delete(entry);
+  },
+}));
+
 const { mountInspector, VOLUME_SCALE } = await import("./inspector");
 
 type Handler = (e: unknown) => void;
@@ -1059,6 +1070,7 @@ describe("0.9.6: the generated section's colour picker holds the panel's rebuild
 
   beforeEach(() => {
     pickers.list = [];
+    beforeClose.tasks.clear();
   });
 
   it("a solid's live colours do not rebuild the panel under the picker; one rebuild a frame after it closes", async () => {
@@ -1132,6 +1144,50 @@ describe("0.9.6: the generated section's colour picker holds the panel's rebuild
     t.handle.dispose();
     expect(p.open).toBe(false);
     expect(frames.size).toBe(0);
+    expect(beforeClose.tasks.size).toBe(0);
+  });
+
+  it("a window close while a solid's colour is previewed drops the preview before the save", async () => {
+    const t = mount(withSolid([clip("a", "m-solid")]), "a");
+    expect(beforeClose.tasks.size).toBe(0);
+    const p = await openPicker(t);
+    expect(beforeClose.tasks.size).toBe(1);
+    p.preview("#00ff00");
+    p.commit("#00ff00");
+    p.preview("#abcdef");
+    await flush();
+    expect(genOf(t, "m-solid")).toEqual({ type: "solid", color: "#abcdef" });
+    for (const task of [...beforeClose.tasks]) task();
+    // the last finished pick, not the preview; the picker is closed
+    expect(p.open).toBe(false);
+    expect(genOf(t, "m-solid")).toEqual({ type: "solid", color: "#00ff00" });
+    expect(t.history.length).toBe(1);
+    expect(beforeClose.tasks.size).toBe(0);
+  });
+
+  it("a window close with only previews puts the opened colour back with no step", async () => {
+    const t = mount(withSolid([clip("a", "m-solid")]), "a");
+    const p = await openPicker(t);
+    p.preview("#00ff00");
+    await flush();
+    for (const task of [...beforeClose.tasks]) task();
+    expect(genOf(t, "m-solid")).toEqual({ type: "solid", color: "#123456" });
+    expect(t.history.length).toBe(0);
+  });
+
+  it("the close task exists only while a picker is open", async () => {
+    const t = mount(withSolid([clip("a", "m-solid")]), "a");
+    const p = await openPicker(t);
+    expect(beforeClose.tasks.size).toBe(1);
+    p.done();
+    expect(beforeClose.tasks.size).toBe(0);
+    frame();
+    const q = await openPicker(t);
+    expect(beforeClose.tasks.size).toBe(1);
+    t.selection.set(null);
+    await flush();
+    expect(q.open).toBe(false);
+    expect(beforeClose.tasks.size).toBe(0);
   });
 });
 

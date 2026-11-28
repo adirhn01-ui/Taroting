@@ -97,9 +97,26 @@ describe("dashed", () => {
     // a = (200, 150) on the page is (200, 642) in user space
     expect(out!.ops).toMatch(/\] 0 d 200 642 m /);
   });
-  it("a dashed ellipse", async () => {
+  it("a dashed ellipse runs as the screen's does: from the right-most point, down the page first", async () => {
+    // the screen's SVG <ellipse> starts at (cx + rx, cy) and runs toward +y on
+    // the page (down); user space flips y, so the first curve ends at the
+    // bottom point, user (150, 642), not the top one
     const out = await appear(shape({ t: "ellipse", d: true }));
-    expect(out!.ops).toBe(`${STROKE}[4 6] 0 d ${ELLIPSE} S`);
+    expect(out!.ops).toBe(
+      `${STROKE}[4 6] 0 d 200 667 m 200 653.193 177.614 642 150 642 c 122.386 642 100 653.193 100 667 c ` +
+        `100 680.807 122.386 692 150 692 c 177.614 692 200 680.807 200 667 c h S`,
+    );
+    // the same points as the solid one, only the order differs
+    expect(out!.ops).not.toContain(ELLIPSE);
+  });
+  it("a dashed, filled ellipse keeps the screen's order too", async () => {
+    const out = await appear(shape({ t: "ellipse", d: true, f: "#ff0000" }));
+    expect(out!.ops.startsWith(`${STROKE}[4 6] 0 d 1 0 0 rg 200 667 m 200 653.193 177.614 642 150 642 c `)).toBe(true);
+    expect(out!.ops.endsWith(" h B")).toBe(true);
+  });
+  it("only `true` turns an ellipse: anything else is the solid order", async () => {
+    const out = await appear(shape({ t: "ellipse", d: "yes" } as never));
+    expect(out!.ops).toBe(`${STROKE}${ELLIPSE} S`);
   });
   it("only `true` dashes", async () => {
     const out = await appear(shape({ t: "line", d: "yes" } as never));

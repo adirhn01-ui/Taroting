@@ -22,6 +22,7 @@
 //   * there is no machine id, install id or session id, here or anywhere else
 //   * nothing is sent anywhere; the report exists only where the user puts it
 
+import { DEMO_LABEL } from "./build-info";
 import { timelineDuration } from "./time";
 import type {
   ExportPreset,
@@ -630,7 +631,9 @@ export function buildReport(ctx: ReportContext): string {
   const title = "Taroting diagnostic report";
   out.push(title, "=".repeat(title.length));
   out.push(row("Generated", ctx.at));
-  out.push(row("App version", ctx.appVersion));
+  // A review build carries its demo number too: several review builds share
+  // one version number, and this report is what comes back with a bug.
+  out.push(row("App version", DEMO_LABEL ? `${ctx.appVersion} demo ${DEMO_LABEL}` : ctx.appVersion));
   out.push(row("FFmpeg", ctx.ffmpeg?.ffmpegVersion || "unknown"));
   out.push(row("Platform", ctx.platform || "unknown"));
   out.push(row("Webview", clip(redactor.text(ctx.userAgent || "unknown"))));

@@ -566,10 +566,28 @@ describe("Reset one shortcut", () => {
     expect(settingsStore.get().shortcuts.toggleSnap).toBe("S");
     expect(q('[data-action="split"]').classes).toContain("settings__shortcut--conflict");
     expect(q('[data-action="toggleSnap"]').classes).toContain("settings__shortcut--conflict");
-    expect(q(".settings__conflict-warn").textContent).toContain("S (editor)");
+    expect(q(".settings__conflict-warn").textContent).toContain("S (video)");
     // Toggle snapping still differs, so its ↺ and "Reset to defaults" stay.
     expect(q('[data-reset-action="toggleSnap"]').getAttribute("title")).toBe("Reset to N");
     expect(q("#settings-reset-shortcuts").disabled).toBe(false);
+  });
+
+  it("names a screen the same way in a row and in the duplicate warning", async () => {
+    // Split moved onto F4, which Show or hide media holds in the same screen;
+    // Text box moved onto F4, which Show or hide pages holds in the PDF editor.
+    settingsStore.set({ ...settingsStore.get(), shortcuts: { ...DEFAULT_SHORTCUTS, split: "F4", pdfText: "F4" } });
+    mount();
+    await flush();
+    const label = (action: string): string =>
+      q(`[data-action="${action}"]`).querySelector(".settings__shortcut-label")!.textContent;
+    expect(q('[data-action="editorMedia"]').classes).toContain("settings__shortcut--conflict");
+    const warn = q(".settings__conflict-warn").textContent;
+    expect(warn).toContain("F4 (video)");
+    expect(warn).toContain("F4 (PDF)");
+    expect(warn).not.toMatch(/\((editor|pdf)\)/);
+    expect(label("editorMedia")).toBe("Show or hide media (video)");
+    expect(label("editorProperties")).toBe("Show or hide properties (video)");
+    expect(label("pdfPages")).toBe("Show or hide pages (PDF)");
   });
 });
 

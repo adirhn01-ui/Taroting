@@ -204,7 +204,7 @@ export async function runBlocks(ctx: Wave1Ctx): Promise<void> {
     $<HTMLElement>(".modal-backdrop [data-cancel]")?.click();
   };
 
-  await test("pdf-export-page-list", async () => {
+  await test("pdf-export-dialog-page-list", async () => {
     const t0 = performance.now();
     let readBack: PdfDoc | null = null;
     try {

@@ -3,7 +3,7 @@
 // and pdf.js are lazy chunks, reached with `await import(...)` in the block).
 //
 // One block, no editor mount and no project on disk:
-//   pdf-export-page-list — a PDF project of plain_3p.pdf whose page 2 is a
+//   pdf-export-pages-in-document-order — a PDF project of plain_3p.pdf whose page 2 is a
 //   400 x 300 pt blank, exported through the app's own `exportPdf` with
 //   `pages: [3, 1]` into the autotest scratch folder; the FILE read back with
 //   pdf.js holds exactly two pages, page 1 first and page 3 second (document
@@ -49,7 +49,7 @@ export async function runBlocks(ctx: Wave1Ctx): Promise<void> {
   const { test, assert, fixturesDir } = ctx;
   const SRC = `${fixturesDir}\\pdf\\plain_3p.pdf`;
 
-  await test("pdf-export-page-list", async () => {
+  await test("pdf-export-pages-in-document-order", async () => {
     const t0 = performance.now();
     let out = "";
     let written = "";

@@ -154,7 +154,7 @@ export const PART_ERASE_NOTE = "Part rubs out pen, pencil and marker lines. Othe
 export const CUT_TIP = "Drag a box around part of a page to lift it out. Move it, resize it, squish it, or copy it to another page.";
 /** What an exported cut-out carries (the tool's panel and a piece's). */
 export const CUT_NOTE =
-  "An exported PDF still holds the whole page this came from, hidden, and what is under the fill. To share only what shows, export the pages as pictures.";
+  "An exported PDF still holds the whole page a cut-out came from, hidden, and what is under its fill. To share only what shows, export the pages as images.";
 
 /** `p` with the fill colour of every selected cut-out set (`c`) or taken off
  *  (`null` = None: the original shows again); other marks are left alone. */

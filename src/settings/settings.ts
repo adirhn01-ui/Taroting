@@ -102,6 +102,14 @@ export const ACTION_LABELS: Record<ActionId, string> = {
   editorProperties: "Show or hide properties (video)",
 };
 
+/** The screen a mode belongs to, in the words the labels above use. */
+const MODE_LABEL: Readonly<Record<ShortcutMode, string>> = {
+  editor: "video",
+  viewer: "viewer",
+  image: "image",
+  pdf: "PDF",
+};
+
 /** The screens that have a ShortcutManager. The conflict warning names a mode,
  *  so a mode joins this list only together with the screen that binds it —
  *  "Ctrl+Z (image)" must never point at a screen the user cannot open. The
@@ -853,7 +861,7 @@ export function mountSettings(root: HTMLElement): { dispose(): void } {
     // bites, since the same chord may be fine on the other screen.
     const warning =
       conflicts.length > 0
-        ? `<div class="settings__conflict-warn">${icon("warning", 14)}<span>Duplicate shortcuts: ${escapeHtml(conflicts.map((c) => `${c.chord} (${c.mode})`).join(", "))}</span></div>`
+        ? `<div class="settings__conflict-warn">${icon("warning", 14)}<span>Duplicate shortcuts: ${escapeHtml(conflicts.map((c) => `${c.chord} (${MODE_LABEL[c.mode]})`).join(", "))}</span></div>`
         : "";
 
     return `

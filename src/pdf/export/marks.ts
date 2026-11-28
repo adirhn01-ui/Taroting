@@ -255,7 +255,14 @@ export interface MarkCtx {
 
 const KAPPA = 0.5522847498;
 
-function ellipseOps(cx: number, cy: number, rx: number, ry: number): string {
+/** Four Béziers from the right-most point, first toward user +y (up on the
+ *  page). `down`: first toward user -y instead, the way the screen's SVG
+ *  `<ellipse>` runs (from the right-most point down the page), so a dash
+ *  pattern starts and runs the same way in both. Only a dashed ellipse asks
+ *  for it: a solid outline or a fill looks the same either way, and keeping
+ *  them on the older order writes those ellipses exactly as before. */
+function ellipseOps(cx: number, cy: number, rx: number, ry0: number, down = false): string {
+  const ry = down ? -ry0 : ry0;
   const ox = rx * KAPPA;
   const oy = ry * KAPPA;
   return (
@@ -472,7 +479,7 @@ async function ownAppearance(a: PdfAnnot, geom: PageGeom, cx: MarkCtx): Promise<
       const w = Math.abs(bx - ax);
       const h = Math.abs(by - ay);
       let path: string;
-      if (a.t === "ellipse") path = ellipseOps(x0 + w / 2, y0 + h / 2, w / 2, h / 2);
+      if (a.t === "ellipse") path = ellipseOps(x0 + w / 2, y0 + h / 2, w / 2, h / 2, look.d);
       else {
         // the user-space map is a translation and a y flip: a length in page
         // points is the same length here

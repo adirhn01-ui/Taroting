@@ -118,9 +118,9 @@ export const PART_TITLE = "Rub out only the part the eraser touches";
 const PRESET_TIP: Readonly<Record<InkKind, string>> = {
   pen: "a solid line, thinner where you press lightly",
   pencil: "a soft line, lighter where you press lightly",
-  marker: "a wide see-through line you draw by hand.",
+  marker: "a wide see-through line you draw by hand",
 };
-const MARKER_PDF_TIP = " To mark printed text, use Highlight text.";
+const MARKER_PDF_TIP = ". To mark printed text, use Highlight text.";
 
 /** A preset row's title: "Pen (P): a solid line, …", the chord left out when
  *  the shortcut is unbound. */
