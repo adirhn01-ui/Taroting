@@ -203,8 +203,8 @@ afterwards.
 
 | Measure | Launch (B only, by eye) | Editor without Home first? |
 |---|---|---|
-| M3 | 1080p H.264 `.mp4`, editor mode | |
-| M3 | `.trt` | |
+| M3 | 1080p H.264 `.mp4`, editor mode | Not recorded |
+| M3 | `.trt` | Not recorded |
 
 | Binary | First launch (incl. Defender scan) |
 |---|---|
@@ -216,8 +216,18 @@ afterwards.
 No rows were recorded for 0.9.1 through 0.9.4 when they shipped. All six
 builds from 0.9.0 to 0.9.5 were measured in one scripted session on the
 reference machine, four minutes after a restart: the 0.9.0 to 0.9.4 portable
-builds from their release folders and the 0.9.5 release exe, each with
-`ffmpeg.exe` and `ffprobe.exe` beside it. WebView2 runtime 157.0.4341.46.
+builds from their release folders and a 0.9.5 release exe built that day,
+each with `ffmpeg.exe` and `ffprobe.exe` beside it. WebView2 runtime
+157.0.4341.46.
+
+**Which 0.9.5 this is.** The 0.9.5 figures on this page come from a build
+made on 2026-11-12, while 0.9.5 was still being worked on. The 0.9.5 that
+shipped on 2026-11-13 has more in it: the image editor's Text tool and
+styling part of a text, PDF projects started from PDFs and pictures
+together, picture pages resized and relinked, Arabic PDF text exported as text, the editor's new
+dragging over heavy recordings, and FFmpeg's libraries carried once, as
+separate files beside `ffmpeg.exe` and `ffprobe.exe`. The shipped build has
+not been measured with this method yet; its row is added when it is.
 
 Method, where it differs from the sections above:
 
@@ -249,7 +259,7 @@ Method, where it differs from the sections above:
 | Viewer RAM, a 12 MP still (two runs) | 380.5 / 379.0 | 378.5 / 378.7 | 378.8 / 378.5 | 382.8 / 379.5 | 387.7 / 379.8 | 380.6 / 384.0 | parity |
 | Viewer RAM, the 1080p clip playing (two runs) | 424.7 / 427.1 | 425.5 / 422.0 | 424.3 / 425.7 | 424.3 / 426.5 | 431.5 / 419.7 | 418.2 / 421.6 | parity |
 
-The 0.9.5 column is the release exe as fixed (see the next section). Its home
+The 0.9.5 column is the 2026-11-12 build as fixed (see the next section). Its home
 RAM, viewer RAM and cold viewer launch were measured in a second pass twenty
 minutes later against 0.9.4 again, where 0.9.4 read 358.5 MB on Home,
 380.1 / 379.6 MB on the still, 421.7 / 421.9 MB on the clip, and 247.5 ms for
@@ -261,7 +271,8 @@ medians: 0.9.5 61 ms (the very first launch after boot), 0.9.4 46 ms, and
 108 to 110 ms for 0.9.0 to 0.9.3.
 
 Five releases that added the PDF viewer and editor, the font library and the
-viewer's scrubbing leave start-up and memory where 0.9.0 had them.
+viewer's scrubbing leave start-up and memory where 0.9.0 had them, up to the
+2026-11-12 build of 0.9.5.
 
 ## v0.9.5 — a start-up regression caught by this run, and its guard
 
@@ -287,7 +298,7 @@ The fix gives pdf-lib a chunk of its own (`vite.config.ts`). The guard is
 `scripts/check-boot.mjs`, run at the end of `npm run build`: it follows the
 static imports of the built entry chunk and of the viewer chunk and fails the
 build when either loads more than its budget (135 kB at start-up, measured
-106 kB; 60 kB more for the viewer, measured 40 kB) or any single chunk over
+106 kB on the fixed build; 60 kB more for the viewer, measured 40 kB) or any single chunk over
 150 kB. It fails on the first 0.9.5 build and passes on the fixed one. A
 source-level import test could not have seen this: the imports were right
 and the built files were not.
@@ -297,10 +308,10 @@ and the built files were not.
 New in 0.9.5: for a heavy clip the viewer makes a small all-keyframe copy in
 the background and shows it while the seek bar is dragged. A clip is heavy
 when its keyframes are two seconds or more apart and it runs at 20 Mbit/s or
-more; every other file, and every other screen, does none of this work. The
-only new work for a light clip is one read of the file's keyframe index
-(sample tables, no decoding, off the UI thread) once it has stayed on screen
-for a second.
+more; a copy is made only for an MP4 or MOV of 15 minutes or less. Every
+other file, and every other screen, does none of this work. The only new work
+for a light clip is one read of the file's keyframe index (sample tables, no
+decoding, off the UI thread) once it has stayed on screen for a second.
 
 Measured on the 65 s, 63 Mbit/s recording, playing in the viewer:
 
@@ -312,8 +323,10 @@ Measured on the 65 s, 63 Mbit/s recording, playing in the viewer:
 | RAM, peak over the first 30 s | 551 / 559 MB | 556 / 556 MB |
 | App + WebView CPU over those 30 s | 5.2 / 6.0 s | 4.8 / 4.8 s |
 
-The 0.9.5 figures are from the fixed build with the copy already made, so its
-second `<video>` is loaded from the start: it adds on the order of 10 MB
-early on and nothing measurable at the peak. The job itself is one `ffmpeg`
-process on its own queue, so it never delays a thumbnail, a remux or a
-repair.
+The 0.9.5 figures are from the fixed 2026-11-12 build with the copy already
+made, so its second `<video>` is loaded from the start: it adds on the order
+of 10 MB early on and nothing measurable at the peak. The job itself is one
+`ffmpeg` process on its own queue, so it never delays a thumbnail, a remux or
+a repair. The shipped 0.9.5 makes the copy with the same recipe; its shared
+FFmpeg build was checked to write the same files, but this table was not
+measured again on it.
