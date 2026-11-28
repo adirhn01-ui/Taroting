@@ -410,6 +410,17 @@ describe("the Eraser, Shapes and Highlight text panels", () => {
     expect(kit.ctx.tools.get().opacity.text).toBe(0.7);
     expect(kit.session.steps).toBe(0);
   });
+
+  it("the Text and Shapes Opacity stop at 1 %, as the Brush's: a next mark is never invisible", async () => {
+    await mount();
+    await setTool("text");
+    expect((byLabel("input", "Opacity") as unknown as { min: string }).min).toBe("1");
+    type(numBox("Opacity"), "0");
+    expect(kit.ctx.tools.get().opacity.text).toBe(0.01);
+    await setTool("shape");
+    type(numBox("Opacity"), "0");
+    expect(kit.ctx.tools.get().opacity.shape).toBe(0.01);
+  });
 });
 
 describe("selected marks: Size, Fill, More, the header", () => {
@@ -490,6 +501,17 @@ describe("opacity on every mark", () => {
     fire(range, "input");
     fire(range, "change");
     expect("o" in markOf("t")).toBe(false);
+  });
+
+  it("a selected mark's Opacity stops at 1 %: dragged fully left, the box keeps 0.01", async () => {
+    await mount([text]);
+    await select("t");
+    const range = byLabel("input", "Opacity");
+    expect((range as unknown as { min: string }).min).toBe("1");
+    range.value = "0";
+    fire(range, "input");
+    fire(range, "change");
+    expect((markOf("t") as { o?: number }).o).toBe(0.01);
   });
 
   it("whiteout alone shows no Opacity; ink + text at 30 both get 0.3", async () => {

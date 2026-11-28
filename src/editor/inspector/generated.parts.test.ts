@@ -64,7 +64,7 @@ vi.mock("../../core/session", async (orig) => {
   };
 });
 
-const { buildGeneratedSection } = await import("./generated");
+const { buildGeneratedSection, forgetHeldPart } = await import("./generated");
 const { RTL_RANGE_TITLE, TOO_MANY_STYLES } = await import("./text-parts");
 
 type TextGen = Extract<Generator, { type: "text" }>;
@@ -396,6 +396,20 @@ describe("a held part", () => {
     expect("runs" in b.genNow()).toBe(false);
     // and stays let go when the first text comes back
     expect(a.build().partRow.style.display).toBe("none");
+  });
+
+  it("forgetHeldPart lets the part go: the next build shows no note and a change styles the whole text", () => {
+    const t = mount(gen());
+    t.build().select(6, 11);
+    // a rebuild alone keeps it
+    expect(t.build().partRow.style.display).toBe("");
+    forgetHeldPart();
+    const ui = t.build();
+    expect(ui.partRow.style.display).toBe("none");
+    ui.size.value = "50";
+    ui.size.fire("change");
+    expect(t.genNow().sizePx).toBe(50);
+    expect("runs" in t.genNow()).toBe(false);
   });
 });
 

@@ -133,6 +133,12 @@ describe("defaultToolState", () => {
     expect(shell.defaultToolState({ opacity: { shape: 0.3 } }).opacity).toEqual({ pen: 1, pencil: 1, marker: 0.4, shape: 0.3, text: 1 });
     expect(s.brush).toBe("pen");
   });
+
+  it("a remembered 0 % for Shapes or Text comes back as 1 %, never invisible; junk is opaque", () => {
+    expect(shell.defaultToolState({ opacity: { shape: 0, text: -2 } }).opacity).toMatchObject({ shape: 0.01, text: 0.01 });
+    expect(shell.defaultToolState({ opacity: { shape: 7, text: Number.NaN } } as never).opacity).toMatchObject({ shape: 1, text: 1 });
+    expect(shell.defaultToolState({ opacity: { text: "0" } } as never).opacity.text).toBe(1);
+  });
 });
 
 describe("viewPagesOf", () => {

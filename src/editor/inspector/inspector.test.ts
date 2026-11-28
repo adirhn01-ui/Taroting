@@ -136,6 +136,13 @@ class El {
   selected = false;
   disabled = false;
   focusValue = "";
+  // a text field's selection (the text section holds a selected part)
+  selectionStart: number | undefined = undefined;
+  selectionEnd: number | undefined = undefined;
+  setSelectionRange(s: number, e: number): void {
+    this.selectionStart = s;
+    this.selectionEnd = e;
+  }
   // the colour button writes its face through the CSSOM
   style: Record<string, string> = {};
   private listeners = new Map<string, Set<Handler>>();
@@ -1125,5 +1132,72 @@ describe("0.9.6: the generated section's colour picker holds the panel's rebuild
     t.handle.dispose();
     expect(p.open).toBe(false);
     expect(frames.size).toBe(0);
+  });
+});
+
+describe("0.9.6: a held part of a text belongs to the clip it was chosen in", () => {
+  const textGen = (t: { store: Store<ProjectFile> }) =>
+    t.store.get().media.find((m) => m.id === "m-text")!.generator as { sizePx: number; runs?: unknown };
+  const partShown = (t: { host: El }): boolean => t.host.find((e) => e.cls.has("gen-part"))!.style.display !== "none";
+  /** Select "ell" of "Hello" in the text field, as a mouse drag ends. */
+  const holdPart = (t: { host: El }): void => {
+    const text = t.host.find((e) => e.tagName === "TEXTAREA")!;
+    text.selectionStart = 1;
+    text.selectionEnd = 4;
+    text.fire("select");
+  };
+  const setSize = (t: { fieldControl(l: string): El }, v: string): void => {
+    const size = t.fieldControl("Size (px)");
+    size.value = v;
+    size.fire("change");
+  };
+
+  it("is let go when another clip is selected and the text clip comes back", async () => {
+    const t = mount(project([clip("a", "m-text"), clip("b", "m-video", { timelineStart: 7 })]), "a");
+    holdPart(t);
+    expect(partShown(t)).toBe(true);
+    t.selection.set("b");
+    await flush();
+    t.selection.set("a");
+    await flush();
+    expect(partShown(t)).toBe(false);
+    setSize(t, "60");
+    expect(textGen(t).sizePx).toBe(60);
+    expect("runs" in textGen(t)).toBe(false);
+  });
+
+  it("is let go when another clip of the same text is selected", async () => {
+    const t = mount(project([clip("a", "m-text"), clip("c", "m-text", { timelineStart: 12 })]), "a");
+    holdPart(t);
+    t.selection.set("c");
+    await flush();
+    expect(partShown(t)).toBe(false);
+    setSize(t, "60");
+    expect(textGen(t).sizePx).toBe(60);
+    expect("runs" in textGen(t)).toBe(false);
+  });
+
+  it("is let go when nothing is selected and the clip comes back", async () => {
+    const t = mount(project([clip("a", "m-text")]), "a");
+    holdPart(t);
+    t.selection.set(null);
+    await flush();
+    t.selection.set("a");
+    await flush();
+    expect(partShown(t)).toBe(false);
+  });
+
+  it("stays through the same clip's rebuilds: a second change styles the part again", async () => {
+    const t = mount(project([clip("a", "m-text")]), "a");
+    holdPart(t);
+    setSize(t, "60");
+    await flush();
+    expect(textGen(t).sizePx).toBe(48);
+    expect(textGen(t).runs).toEqual([{ s: 1, e: 4, size: 60 }]);
+    expect(partShown(t)).toBe(true);
+    setSize(t, "70");
+    await flush();
+    expect(textGen(t).sizePx).toBe(48);
+    expect(textGen(t).runs).toEqual([{ s: 1, e: 4, size: 70 }]);
   });
 });

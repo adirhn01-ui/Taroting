@@ -9,10 +9,10 @@
 // Small and pdf.js-free: the sampling and drawing are the lazy renderer's
 // (cut-render.ts, reached through the mark layer).
 
-import type { PdfCutFill, PdfCutout } from "../../../core/types";
+import type { PdfCutFill, PdfCutout, ProjectFile } from "../../../core/types";
 import { toast } from "../../../ui/toast";
 import { addCutout, canAddAnnots, newId, type Box } from "../../model";
-import type { Env, Gesture } from "./env";
+import { sameEdit, type Env, type Gesture } from "./env";
 import { PAGE_FULL } from "./draw";
 import { boxFrom } from "./geom";
 import { SVG_NS, n2 } from "./render";
@@ -127,7 +127,11 @@ export function startCut(env: Env, e: PointerEvent, key: string, alive: () => bo
     return !!now && now.src === src && now.page === index;
   };
 
-  async function settle(region: Box): Promise<void> {
+  /** `released` is the project as the drag was let go: an undo, a redo or any
+   *  other edit made while the piece renders drops the cut, so it never lands
+   *  over that edit or clears the redo steps. An autosave's restamp does not
+   *  count (sameEdit). */
+  async function settle(region: Box, released: ProjectFile): Promise<void> {
     let fill: string | null = null;
     let r: Awaited<ReturnType<Env["layer"]["cutRenderer"]>> | null = null;
     const ids = { piece: newId(), fill: newId() };
@@ -145,7 +149,7 @@ export function startCut(env: Env, e: PointerEvent, key: string, alive: () => bo
       // the piece renders when its node attaches
     }
     drop();
-    if (!stillValid()) {
+    if (!stillValid() || !sameEdit(ctx.session.project, released)) {
       r?.forget(ids.piece);
       return;
     }
@@ -173,7 +177,7 @@ export function startCut(env: Env, e: PointerEvent, key: string, alive: () => bo
       // the box stays up, where it was let go, until the cut lands
       box = region;
       draw();
-      void settle(region);
+      void settle(region, ctx.session.project);
     },
     cancel() {
       ended = true;

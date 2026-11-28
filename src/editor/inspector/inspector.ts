@@ -47,7 +47,7 @@ import type {
 import type { PlaybackEngine } from "../playback/engine";
 import type { MediaManager } from "../media/media";
 import { toast } from "../../ui/toast";
-import { buildGeneratedSection } from "./generated";
+import { buildGeneratedSection, forgetHeldPart } from "./generated";
 
 export interface InspectorCtx {
   session: ProjectSession;
@@ -232,6 +232,8 @@ export function mountInspector(
   // shown; a later return to that same state has nothing to rebuild.)
   let builtTimeline: Timeline | null = null;
   let builtMedia: MediaRef[] | null = null;
+  /** The clip the panel was last built for (null: the project panel). */
+  let builtClipId: string | null = null;
   const invalidateBuilt = (): void => {
     builtTimeline = null;
     builtMedia = null;
@@ -1397,6 +1399,13 @@ export function mountInspector(
     builtMedia = project.media;
     const sel = ctx.selection.get();
     const t = resolve(project, sel);
+    // A part of a text held for one clip ends when the panel moves to another
+    // clip; rebuilds of the same clip (a control press, a commit) keep it.
+    const clipId = t ? t.clip.id : null;
+    if (clipId !== builtClipId) {
+      forgetHeldPart();
+      builtClipId = clipId;
+    }
     if (!t) {
       host.appendChild(buildProjectPanel());
       return;

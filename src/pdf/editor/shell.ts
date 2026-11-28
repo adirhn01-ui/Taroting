@@ -108,8 +108,9 @@ export function wheelFactor(deltaY: number, deltaMode: number): number {
   return Math.exp(-Math.max(-300, Math.min(300, px)) * 0.002);
 }
 
-/** A remembered opacity: finite → clamped into [0, 1]; anything else opaque. */
-const clamp01 = (v: unknown): number => (typeof v === "number" && Number.isFinite(v) ? Math.min(Math.max(v, 0), 1) : 1);
+/** A remembered opacity: a number → the Brush's range [1 %, 100 %] (a 0
+ *  would make every new mark invisible); anything else opaque. */
+const rememberedOpacity = (v: unknown): number => (typeof v === "number" ? clampBrushOpacity(v) : 1);
 
 /** The tool state a mount starts with. Colours and sizes match the image
  *  editor's defaults where the tool exists there; `style` (Settings →
@@ -145,8 +146,8 @@ export function defaultToolState(style: PdfToolStyle = {}): PdfToolState {
       pen: style.opacity?.pen !== undefined ? clampBrushOpacity(style.opacity.pen) : DEFAULT_INK_OPACITY.pen,
       pencil: style.opacity?.pencil !== undefined ? clampBrushOpacity(style.opacity.pencil) : DEFAULT_INK_OPACITY.pencil,
       marker: style.opacity?.marker !== undefined ? clampBrushOpacity(style.opacity.marker) : DEFAULT_INK_OPACITY.marker,
-      shape: clamp01(style.opacity?.shape),
-      text: clamp01(style.opacity?.text),
+      shape: rememberedOpacity(style.opacity?.shape),
+      text: rememberedOpacity(style.opacity?.text),
     },
     pressure: {
       pen: pressureFor("pen", isPressureMode(style.pressure?.pen) ? style.pressure.pen : DEFAULT_PRESSURE.pen),

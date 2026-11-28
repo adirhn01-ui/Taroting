@@ -49,6 +49,15 @@ let held: HeldRange | null = null;
  *  part styled with Ctrl+B / Ctrl+I rebuilds the section under the caret. */
 let refocusFor: string | null = null;
 
+/** Let go of the held part: the inspector calls this when it is built for
+ *  another clip (or for none), so coming back to a text never brings back a
+ *  part chosen before. Keyed on the clip, not the media: two clips can share
+ *  one text. */
+export function forgetHeldPart(): void {
+  held = null;
+  refocusFor = null;
+}
+
 const MIN_SIZE = 8;
 const MAX_SIZE = 512;
 const MIN_DIM = 16;

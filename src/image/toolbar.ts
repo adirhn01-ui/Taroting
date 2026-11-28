@@ -292,6 +292,10 @@ export function mountToolbar(host: HTMLElement, ctx: ImageEditorCtx): { dispose(
     if (pickerLoading) return;
     const s0 = ctx.tools.get();
     const opened = key === "fill" ? (s0.shapeFill ?? FILL_DEFAULT) : s0.colors[key];
+    // With No fill on, the picker opens on white but nothing is filled yet:
+    // closing it without a pick must leave No fill on.
+    const openedNone = key === "fill" && s0.shapeFill === null;
+    let lastPreview: string | null = null;
     pickerLoading = true;
     import("../ui/color-picker")
       .then(({ openColorPicker }) => {
@@ -305,8 +309,18 @@ export function mountToolbar(host: HTMLElement, ctx: ImageEditorCtx): { dispose(
           defaultValue: key === "fill" ? FILL_DEFAULT : DEFAULT_TOOL_STATE.colors[key],
           label: key === "fill" ? FILL_LABEL : `${COLOR_LABELS[key]} color`,
           presets: inkPresets(settingsStore.get().inkColors),
-          onPreview: (hex) => setPick(key, hex),
+          onPreview: (hex) => {
+            lastPreview = normalizeHexColor(hex, "");
+            setPick(key, hex);
+          },
           onCommit: (hex) => {
+            // The picker reports a cancel (Escape, a click outside, the button
+            // again) as the colour it opened on. Opened from No fill, that is
+            // white with no white preview before it: go back to No fill.
+            if (openedNone && normalizeHexColor(hex, "") === FILL_DEFAULT && lastPreview !== FILL_DEFAULT) {
+              ctx.tools.update((s) => (s.shapeFill === null ? s : { ...s, shapeFill: null }));
+              return;
+            }
             setPick(key, hex);
             // Escape commits the colour the picker opened on: not a new pick.
             if (normalizeHexColor(hex, "") !== normalizeHexColor(opened, "")) pushRecentColor(hex);

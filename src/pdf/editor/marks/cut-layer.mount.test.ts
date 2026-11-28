@@ -176,6 +176,31 @@ describe("a page with a cut-out", () => {
     layer.dispose();
   });
 
+  it("a move to a page drawn later keeps the same canvas and draws nothing", async () => {
+    // P1 is painted before P2 in one store change: the source page lets go of
+    // its node before the destination page asks for the piece
+    const layer = await mount();
+    const canvas = canvasIn(pieceNode("P1"))!;
+    const p = kit.session.project;
+    kit.session.replace({ ...p, pdf: { ...p.pdf!, annots: { ...p.pdf!.annots, P1: [fill], P2: [piece({ y: 300 })] } } });
+    await settle();
+    expect(pieceNode("P1") === null).toBe(true);
+    expect(canvasIn(pieceNode("P2")) === canvas).toBe(true);
+    expect(canvas.width).toBe(200);
+    vi.advanceTimersByTime(CUT_SETTLE_MS * 2);
+    await settle();
+    expect(io.renders).toHaveLength(1);
+    // and back up again (the destination painted first) adopts it too
+    const q = kit.session.project;
+    kit.session.replace({ ...q, pdf: { ...q.pdf!, annots: { ...q.pdf!.annots, P1: [fill, piece()], P2: [] } } });
+    await settle();
+    expect(canvasIn(pieceNode("P1")) === canvas).toBe(true);
+    vi.advanceTimersByTime(CUT_SETTLE_MS * 2);
+    await settle();
+    expect(io.renders).toHaveLength(1);
+    layer.dispose();
+  });
+
   it("a resize only stretches while it lasts, then draws once at the new size", async () => {
     const layer = await mount();
     for (const w of [220, 250, 280, 300]) {

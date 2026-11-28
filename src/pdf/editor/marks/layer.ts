@@ -226,6 +226,7 @@ export function createMarkLayer(ctx: PdfEditorCtx): MarkLayer {
   let unFonts: (() => void) | null = null;
   function relayFonts(): void {
     if (disposed) return;
+    const released: SVGElement[] = [];
     for (const f of [...frames.values()]) {
       const cache = nodeCache.get(f.key);
       if (!cache) continue;
@@ -236,15 +237,26 @@ export function createMarkLayer(ctx: PdfEditorCtx): MarkLayer {
           hit = true;
         }
       }
-      if (hit) paintMarks(f, session.project);
+      if (hit) paintMarks(f, session.project, released);
     }
+    releaseAll(released);
+  }
+
+  /** Hand cut-out nodes back to the renderer once every page of a pass has
+   *  painted. A piece moved to a page painted later in the same pass is
+   *  attached there first and so keeps its canvas; released at once, its
+   *  canvas would be freed and pdf.js asked to draw it again. */
+  function releaseAll(nodes: SVGElement[]): void {
+    for (const n of nodes) releaseCut(n);
   }
 
   /** Bring a page's mark nodes up to `p`: marks are immutable, so a mark
    *  object seen before keeps its node (only new or changed marks are built;
    *  pictures are rebuilt when the media list changed — a relink moves their
-   *  file). Nodes are then put in draw order. */
-  function paintMarks(f: PageFrame, p: ProjectFile): void {
+   *  file). Nodes are then put in draw order. Cut-out nodes no longer wanted
+   *  go onto `released` when given (the caller hands them back after its
+   *  pass, see releaseAll), else straight back to the renderer. */
+  function paintMarks(f: PageFrame, p: ProjectFile, released?: SVGElement[]): void {
     const page = pageOf(p, f.key);
     const annots = pageAnnots(p, f.key);
     const last = painted.get(f.key);
@@ -270,13 +282,15 @@ export function createMarkLayer(ctx: PdfEditorCtx): MarkLayer {
     if (!unFonts && annots.some(hasFontId)) unFonts = onFontsChanged(relayFonts);
     const keep = new Set<Node>(want);
     // cut-out nodes no longer wanted go back to the renderer, AFTER the new
-    // ones were handed over (a moved piece's canvas has moved on by now)
+    // ones were handed over (a piece moved within this page has taken its
+    // canvas by now; one moved to another page waits for `released`)
     const cs = cutNodes.get(f.key);
     if (cs) {
       for (const n of [...cs]) {
         if (keep.has(n)) continue;
         cs.delete(n);
-        releaseCut(n);
+        if (released) released.push(n);
+        else releaseCut(n);
       }
       if (cs.size === 0) cutNodes.delete(f.key);
     }
@@ -308,7 +322,7 @@ export function createMarkLayer(ctx: PdfEditorCtx): MarkLayer {
     emit(key, f);
   }
 
-  function drop(key: string, tell = true): void {
+  function drop(key: string, tell = true, released?: SVGElement[]): void {
     const f = frames.get(key);
     if (!f) return;
     frames.delete(key);
@@ -317,7 +331,10 @@ export function createMarkLayer(ctx: PdfEditorCtx): MarkLayer {
     const cs = cutNodes.get(key);
     if (cs) {
       cutNodes.delete(key);
-      for (const n of cs) releaseCut(n);
+      for (const n of cs) {
+        if (released) released.push(n);
+        else releaseCut(n);
+      }
     }
     f.svg.remove();
     if (tell) emit(key, null);
@@ -351,10 +368,11 @@ export function createMarkLayer(ctx: PdfEditorCtx): MarkLayer {
 
   const unProject = session.store.subscribe((p) => {
     if (disposed) return;
+    const released: SVGElement[] = [];
     for (const f of [...frames.values()]) {
       const page = pageOf(p, f.key);
       if (!page) {
-        drop(f.key);
+        drop(f.key, true, released);
         continue;
       }
       const last = painted.get(f.key);
@@ -368,17 +386,19 @@ export function createMarkLayer(ctx: PdfEditorCtx): MarkLayer {
       }
       const annots = pageAnnots(p, f.key);
       if (!last || last.annots !== annots || (last.media !== p.media && annots.some((a) => a.t === "image"))) {
-        paintMarks(f, p);
+        paintMarks(f, p, released);
       } else if (last.page !== page) {
         painted.set(f.key, { ...last, page });
       }
     }
+    releaseAll(released);
   });
 
   // Which files are missing changed (found missing on open, or a relink):
   // the pages' pictures are drawn again, nothing else.
   const unMissing = ctx.missingPictures?.subscribe(() => {
     if (disposed) return;
+    const released: SVGElement[] = [];
     for (const f of [...frames.values()]) {
       const cache = nodeCache.get(f.key);
       if (!cache) continue;
@@ -389,8 +409,9 @@ export function createMarkLayer(ctx: PdfEditorCtx): MarkLayer {
           hit = true;
         }
       }
-      if (hit) paintMarks(f, session.project);
+      if (hit) paintMarks(f, session.project, released);
     }
+    releaseAll(released);
   });
 
   return {

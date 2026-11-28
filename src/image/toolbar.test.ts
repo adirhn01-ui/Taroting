@@ -12,9 +12,18 @@ vi.mock("./layers", () => ({
 vi.mock("./icons", () => ({ imgIcon: (n: string) => `<svg data-i="${n}"></svg>` }));
 
 /** Every picker opened, with the options it was opened on and its close count. */
-const pickers = vi.hoisted(() => [] as { opts: { label: string; onPreview(h: string): void; onClose(): void }; closes: number }[]);
+type PickerOpts = { label: string; onPreview(h: string): void; onCommit(h: string): void; onClose(): void };
+const pickers = vi.hoisted(() => [] as { opts: PickerOpts; closes: number }[]);
+/** Colours handed to the recent-colour shelf (the real one writes settings). */
+const recents = vi.hoisted(() => [] as string[]);
+vi.mock("../ui/color-button", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../ui/color-button")>()),
+  pushRecentColor: (hex: string) => {
+    recents.push(hex);
+  },
+}));
 vi.mock("../ui/color-picker", () => ({
-  openColorPicker: (opts: { label: string; onPreview(h: string): void; onClose(): void }) => {
+  openColorPicker: (opts: PickerOpts) => {
     const rec = { opts, closes: 0 };
     pickers.push(rec);
     let open = true;
@@ -535,6 +544,37 @@ describe("the Brush button (0.9.6)", () => {
     await flush();
     expect(pickers[0]!.closes).toBe(1);
     t.handle.dispose();
+  });
+
+  it("Shapes: closing the Fill color without a pick leaves No fill on", async () => {
+    // The picker reports Escape, a click outside and the button again as a
+    // commit of the colour it opened on, which is white from No fill.
+    const cases: { previews: string[]; commit: string; fill: string | null; recent: string[] }[] = [
+      { previews: [], commit: "#ffffff", fill: null, recent: [] },
+      { previews: ["#00aa00"], commit: "#ffffff", fill: null, recent: [] },
+      { previews: ["#00aa00", "#FFFFFF"], commit: "#ffffff", fill: "#ffffff", recent: [] },
+      { previews: ["#00aa00"], commit: "#00aa00", fill: "#00aa00", recent: ["#00aa00"] },
+    ];
+    for (const c of cases) {
+      const label = `${c.previews.join(",")} → ${c.commit}`;
+      pickers.length = 0;
+      recents.length = 0;
+      const t = mount();
+      t.tools.set({ ...t.tools.get(), tool: "shape", shape: "rect", shapeFill: null });
+      await flush();
+      t.byClass("imged-fill-btn").fire("click");
+      await flush();
+      expect(pickers, label).toHaveLength(1);
+      const p = pickers[0]!.opts;
+      for (const h of c.previews) p.onPreview(h);
+      p.onCommit(c.commit);
+      p.onClose();
+      await flush();
+      expect(t.tools.get().shapeFill, label).toBe(c.fill);
+      expect(t.byClass("imged-fill-none").getAttribute("aria-pressed"), label).toBe(String(c.fill === null));
+      expect(recents, label).toEqual(c.recent);
+      t.handle.dispose();
+    }
   });
 });
 

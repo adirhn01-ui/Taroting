@@ -1032,12 +1032,13 @@ export const inspectorPart: PdfEditorPart = (ctx: PdfEditorCtx, hosts) => {
           "Opacity",
           markSlider(
             "Opacity",
-            0,
+            // 1 %, as the Brush: a mark at 0 would draw nothing and read as lost
+            1,
             100,
             1,
             "%",
             () => Math.round(first((a) => (hasOpacity(a) ? markOpacity(a) : undefined), 1) * 100),
-            (v) => ({ o: Math.min(Math.max(v / 100, 0), 1) }),
+            (v) => ({ o: clampBrushOpacity(v / 100) }),
           ),
         ),
       );
@@ -1331,13 +1332,13 @@ export const inspectorPart: PdfEditorPart = (ctx: PdfEditorCtx, hosts) => {
       "Opacity",
       slider({
         label: "Opacity",
-        min: 0,
+        min: 1,
         max: 100,
         step: 1,
         unit: "%",
         read: () => Math.round(ctx.tools.get().opacity[k] * 100),
         write: (v) => {
-          const o = Math.min(Math.max(v / 100, 0), 1);
+          const o = clampBrushOpacity(v / 100);
           ctx.tools.update((st) => (st.opacity[k] === o ? st : { ...st, opacity: { ...st.opacity, [k]: o } }));
         },
       }),
@@ -1514,7 +1515,7 @@ export const inspectorPart: PdfEditorPart = (ctx: PdfEditorCtx, hosts) => {
               return st.sizes.shape === v ? st : { ...st, sizes: { ...st.sizes, shape: v } };
             }
             if ("opacity" in p) {
-              const v = Math.min(Math.max(p.opacity, 0), 1);
+              const v = clampBrushOpacity(p.opacity);
               return st.opacity.shape === v ? st : { ...st, opacity: { ...st.opacity, shape: v } };
             }
             if ("dashed" in p) return st.shapeDashed === p.dashed ? st : { ...st, shapeDashed: p.dashed };

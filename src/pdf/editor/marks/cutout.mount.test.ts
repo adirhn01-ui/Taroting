@@ -38,12 +38,14 @@ function fakeIo() {
   const io = {
     renders: 0,
     samples: 0,
+    /** set, every render waits for it (a slow page) */
+    gate: null as Promise<void> | null,
     page: async () => ({
       getViewport: (o: { scale: number }) => ({ width: 612 * o.scale, height: 792 * o.scale }),
       render: (opts: Record<string, any>) => {
         io.renders++;
         if (opts.background === "#ffffff") io.samples++;
-        return { promise: Promise.resolve(), cancel() {} };
+        return { promise: io.gate ?? Promise.resolve(), cancel() {} };
       },
       cleanup() {},
     }),
@@ -300,6 +302,53 @@ describe("cutting", () => {
     expect(kit.session.steps).toBe(0);
     expect(marks()).toEqual([]);
     expect(toasts).toEqual([]);
+  });
+
+  it("an undo or another edit made while the cut renders drops the cut: the redo step stays, nothing lands", async () => {
+    const earlier = piece({ id: "e", x: 400, y: 600, cut: [400, 600, 200, 60] });
+    await mount();
+    await setTool("cutout");
+    const start = kit.session.project;
+    // an earlier edit, then a cut on a slow page, then Undo before it lands
+    kit.session.commit((p) => ({ ...p, pdf: { ...p.pdf!, annots: { ...p.pdf!.annots, P1: [earlier] } } }));
+    const edited = kit.session.project;
+    let open!: () => void;
+    io.gate = new Promise<void>((r) => (open = r));
+    drag([
+      [100, 100],
+      [300, 160],
+    ]);
+    await settle();
+    expect(marks().map((a) => a.id)).toEqual(["e"]);
+    kit.session.replace(kit.session.history.pop()!);
+    expect(kit.session.project).toBe(start);
+    open();
+    await settle();
+    expect(kit.session.project).toBe(start);
+    expect(kit.session.steps).toBe(1);
+    expect(marks()).toEqual([]);
+    expect((kit.view.overlay("P1") as unknown as FakeElement).querySelector(".pdfmk-marquee")).toBeNull();
+    // the undone edit can still come back: it was not buried under the cut
+    kit.session.replace(edited);
+    expect(marks().map((a) => a.id)).toEqual(["e"]);
+    expect(toasts).toEqual([]);
+  });
+
+  it("an autosave's restamp while the cut renders does not drop it", async () => {
+    await mount();
+    await setTool("cutout");
+    let open!: () => void;
+    io.gate = new Promise<void>((r) => (open = r));
+    drag([
+      [100, 100],
+      [300, 160],
+    ]);
+    await settle();
+    kit.session.replace({ ...kit.session.project, modifiedAt: "2026-11-27T00:00:00.000Z" } as ProjectFile, { edit: false });
+    open();
+    await settle();
+    expect(kit.session.steps).toBe(1);
+    expect(marks().map((a) => a.t)).toEqual(["cutfill", "cutout"]);
   });
 
   it("a Select drag of a piece onto a page shown turned 90 turns it there; its fill stays on page 1", async () => {
