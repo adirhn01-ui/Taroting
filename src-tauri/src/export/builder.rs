@@ -938,6 +938,23 @@ fn register_clip_input(
         if media.no_autorotate == Some(true) {
             flags.push("-noautorotate".into());
         }
+        // image2 reads a still at 25 fps unless told otherwise. An opacity
+        // keyframe pairs that stream with a mask made at the export's own rate
+        // (`color=...:r={fps}`) through blend and alphamerge, and on an upper
+        // track nothing caps the result (the bottom segment's `tpad` and
+        // `shortest=1` are not there): a 1 s picture with a fade exported
+        // 2.4 s, 144 frames, at 60 fps. A scale ramp (`eval=frame`) would also
+        // step at 25 fps. So an animated still is read at the export rate, as
+        // a styled text's picture is; a still without such keyframes keeps its
+        // 25 frames a second and its argv, since the trailing `fps` only
+        // repeats them.
+        let animated = clip.keyframes.as_ref().is_some_and(|k| {
+            k.opacity.as_ref().is_some_and(|v| !v.is_empty()) || k.scale.as_ref().is_some_and(|v| v.len() > 1)
+        });
+        if animated {
+            flags.push("-framerate".into());
+            flags.push(fps.into());
+        }
         flags.push("-loop".into());
         flags.push("1".into());
         // SOURCE seconds, not timeline seconds. `emit_clip_chain` puts a
@@ -6300,6 +6317,74 @@ mod tests {
         s2.media[0].generator = Some(Generator::Solid { color: "#123456".into() });
         let b2 = build_full(&s2, &enc(), &FontTable::new(), &rasters(&[("g0", RASTER)])).unwrap();
         assert!(!argstr(&b2).contains(&RASTER.to_string()));
+    }
+
+    /// A picture clip with an opacity keyframe, or a scale ramp, is read at the
+    /// export's rate (image2 would read it at 25 fps against a 60 fps mask);
+    /// the same picture without them, a single constant scale keyframe, and a
+    /// video clip with the same keyframes keep their argv.
+    #[test]
+    fn a_still_with_opacity_keyframes_reads_at_the_export_rate() {
+        let still = image_media("p1", r"C:\pics\fade.png");
+        let video = media("v1", r"C:\clips\base.mp4", 1920, 1080, false);
+        let fade = || ClipKeyframes {
+            x: None, y: None, scale: None,
+            opacity: Some(vec![Keyframe { t: 0.5, v: 0.2 }, Keyframe { t: 1.5, v: 0.9 }]),
+        };
+        let build_with = |top_kfs: Option<ClipKeyframes>, video_kfs: Option<ClipKeyframes>| {
+            let mut top = clip("c0", "p1", 0.25, 0.5, 1.75);
+            top.keyframes = top_kfs;
+            let mut bot = clip("c1", "v1", 0.0, 2.0, 5.0);
+            bot.keyframes = video_kfs;
+            let s = spec(
+                vec![still.clone(), video.clone()],
+                timeline(1280, 720, Rational { num: 60, den: 1 },
+                    vec![vtrack_id("top", vec![top]), vtrack_id("bot", vec![bot])]),
+                preset("mp4", "h264"),
+                r"C:\o.mp4",
+            );
+            argstr(&build(&s, &enc()).unwrap())
+        };
+        let plain_still = ["-loop", "1", "-t", "1.250000", "-protocol_whitelist", "file", "-i"];
+
+        let a = build_with(Some(fade()), None);
+        let (_, flags) = input_of(&a, r"C:\pics\fade.png", 9);
+        assert_eq!(flags, ["-framerate", "60", "-loop", "1", "-t", "1.250000", "-protocol_whitelist", "file", "-i"], "{a:?}");
+        assert_eq!(a.iter().filter(|s| *s == "-framerate").count(), 1, "{a:?}");
+
+        // a scale ramp too; one scale keyframe is a constant size and is not
+        let ramp = ClipKeyframes {
+            x: None, y: None, opacity: None,
+            scale: Some(vec![Keyframe { t: 0.5, v: 1.0 }, Keyframe { t: 1.5, v: 1.6 }]),
+        };
+        let a = build_with(Some(ramp), None);
+        assert_eq!(input_of(&a, r"C:\pics\fade.png", 9).1[..2], ["-framerate", "60"], "{a:?}");
+        let one = ClipKeyframes {
+            x: None, y: None, opacity: None,
+            scale: Some(vec![Keyframe { t: 0.5, v: 1.6 }]),
+        };
+        let a = build_with(Some(one), None);
+        assert_eq!(input_of(&a, r"C:\pics\fade.png", 7).1, plain_still, "{a:?}");
+        assert!(!a.iter().any(|s| s == "-framerate"), "{a:?}");
+
+        // no keyframes, or only position ones: the argv of every earlier build
+        let a = build_with(None, None);
+        assert_eq!(input_of(&a, r"C:\pics\fade.png", 7).1, plain_still, "{a:?}");
+        let moved = ClipKeyframes {
+            x: Some(vec![Keyframe { t: 0.5, v: 0.0 }, Keyframe { t: 1.5, v: 90.0 }]),
+            y: None, scale: None, opacity: None,
+        };
+        let a = build_with(Some(moved), None);
+        assert_eq!(input_of(&a, r"C:\pics\fade.png", 7).1, plain_still, "{a:?}");
+
+        // a video clip with the same fade keeps its -ss/-to window
+        let a = build_with(None, Some(fade()));
+        assert_eq!(
+            input_of(&a, r"C:\clips\base.mp4", 7).1,
+            ["-ss", "2.000000", "-to", "5.000000", "-protocol_whitelist", "file", "-i"],
+            "{a:?}"
+        );
+        assert!(!a.iter().any(|s| s == "-framerate"), "{a:?}");
     }
 
     /// The animated opacity multiplies the picture's own alpha, exactly as it

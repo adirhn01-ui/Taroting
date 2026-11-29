@@ -3123,6 +3123,63 @@ mod e2e {
         assert!(late - early > 60.0, "alpha ramp should brighten: {early} -> {late}");
     }
 
+    /// A picture with an opacity fade on an upper track, in a 60 fps export,
+    /// lasts as long as its timeline. image2 reads a still at 25 fps; paired
+    /// with the 60 fps opacity mask and with no `shortest=1` on an upper
+    /// track, a 1 s timeline came out 2.4 s long, 144 frames.
+    #[test]
+    fn e2e_a_faded_picture_on_an_upper_track_keeps_the_timeline_length() {
+        let dir = case_dir("faded picture");
+        let png = dir.join("faded picture.png");
+        ffmpeg_ok(&[
+            "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", "color=c=white:s=200x120",
+            "-frames:v", "1", png.to_str().unwrap(),
+        ]);
+        let info = probe::probe_sync(png.to_str().unwrap()).unwrap();
+        let pic = MediaRef {
+            id: "pic".into(), path: png.to_string_lossy().into_owned(),
+            size: info.size, mtime_ms: info.mtime_ms,
+            kind: "image".into(), duration: 0.0, fps: None,
+            width: Some(200), height: Some(120),
+            container: info.container.clone(), vcodec: info.vcodec.clone(), acodec: None,
+            pix_fmt: info.pix_fmt.clone(), bit_depth: Some(8), has_audio: false,
+            audio_rate: None, audio_channels: None, generator: None,
+            no_autorotate: None, drop_inband_headers: None,
+        };
+        let base = solid_media("base", "#000000");
+        let mut top = clip_at("t1", "pic", 0.0, 0.0, 1.0);
+        top.keyframes = Some(ClipKeyframes {
+            x: None, y: None, scale: None,
+            opacity: Some(vec![Keyframe { t: 0.0, v: 0.2 }, Keyframe { t: 1.0, v: 0.9 }]),
+        });
+        let tl = Timeline {
+            fps: Rational { num: 60, den: 1 }, width: 640, height: 360,
+            tracks: vec![vtrack("vtop", vec![top]), vtrack("vbot", vec![clip_at("b1", "base", 0.0, 0.0, 1.0)])],
+            markers: vec![],
+        };
+        let spec = ExportSpec {
+            kind: None,
+            media: vec![base, pic], timeline: tl, preset: preset_640(60.0),
+            out_path: dir.join("faded.mp4").to_string_lossy().into_owned(),
+        };
+        let out = encode(&spec, &dir, "faded.mp4");
+        let frames = ffmpeg::run(
+            "ffprobe",
+            &["-v", "error", "-count_frames", "-select_streams", "v:0", "-show_entries", "stream=nb_read_frames",
+              "-of", "default=nw=1:nk=1", out.to_str().unwrap()],
+        )
+        .unwrap();
+        assert_eq!(String::from_utf8_lossy(&frames.stdout).trim(), "60");
+        let d = probe_dur(&out);
+        assert!((d - 1.0).abs() < 0.05, "duration {d}");
+        // and the fade is still there: dim early, bright late
+        let early = yavg(&out, 0.05, 280, 150, 80, 60);
+        let late = yavg(&out, 0.95, 280, 150, 80, 60);
+        assert!(late - early > 60.0, "fade: {early} -> {late}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /* -------- (4) text over solid -------- */
 
     #[test]
