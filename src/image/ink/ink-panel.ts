@@ -115,14 +115,16 @@ export const SMOOTHING_TITLE = "Steadies a shaky hand. The same for every preset
 export const WHOLE_TITLE = "Remove each mark the eraser touches";
 export const PART_TITLE = "Rub out only the part the eraser touches";
 
+// The look only: what pressure does is each preset's own choice (and a mouse
+// never varies it), so a fixed tooltip cannot promise it.
 const PRESET_TIP: Readonly<Record<InkKind, string>> = {
-  pen: "a solid line, thinner where you press lightly",
-  pencil: "a soft line, lighter where you press lightly",
+  pen: "a solid line",
+  pencil: "a soft line",
   marker: "a wide see-through line you draw by hand",
 };
 const MARKER_PDF_TIP = ". To mark printed text, use Highlight text.";
 
-/** A preset row's title: "Pen (P): a solid line, …", the chord left out when
+/** A preset row's title: "Pen (P): a solid line", the chord left out when
  *  the shortcut is unbound. */
 export function presetTitle(kind: InkKind, chord: string | undefined, pdf: boolean): string {
   const label = BRUSH_PRESETS.find((p) => p.id === kind)?.label ?? kind;

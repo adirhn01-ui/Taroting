@@ -74,7 +74,7 @@ function recorder() {
     fillRect: () => calls.push(`fillRect ${String(g.fillStyle)} op=${String(g.globalCompositeOperation)}`),
     beginPath: () => {},
     arc: () => {},
-    drawImage: () => calls.push("drawImage"),
+    drawImage: () => calls.push(`drawImage a=${String(g.globalAlpha)} op=${String(g.globalCompositeOperation)}`),
   };
   return { g, calls };
 }
@@ -152,7 +152,47 @@ describe("paintBrushSample", () => {
     paintBrushSample(canvas, look({ kind: "pencil", pressure: "off", opacity: 0.5, grain: false }), 1, scratch);
     expect(scratch.get).not.toHaveBeenCalled();
     expect(calls).toContain("fill #112233 a=0.5 op=source-over");
-    expect(calls).not.toContain("drawImage");
+    expect(calls.some((c) => c.startsWith("drawImage"))).toBe(false);
+  });
+
+  it("the image pencil (grain) is cut by the grain in the scratch and composited once at its opacity", () => {
+    // grainTile() builds its tile on an OffscreenCanvas, which node lacks.
+    vi.stubGlobal(
+      "OffscreenCanvas",
+      class {
+        width: number;
+        height: number;
+        constructor(w: number, h: number) {
+          this.width = w;
+          this.height = h;
+        }
+        getContext() {
+          return {
+            createImageData: (w: number, h: number) => ({ data: new Uint8ClampedArray(w * h * 4) }),
+            putImageData: () => {},
+          };
+        }
+      },
+    );
+    const { g, calls } = recorder();
+    // deviceBox clips to the target: an empty target would paint nothing.
+    (g.canvas as { width: number; height: number }).width = 96;
+    (g.canvas as { width: number; height: number }).height = 24;
+    const canvas = { width: 0, height: 0, getContext: () => g } as unknown as HTMLCanvasElement;
+    const sc = recorder();
+    sc.g.canvas = { width: 200, height: 200 };
+    sc.g.createPattern = () => ({ grain: true });
+    const scratch = { get: vi.fn(() => sc.g as unknown as OffscreenCanvasRenderingContext2D), release: () => {} };
+    paintBrushSample(canvas, look({ kind: "pencil", pressure: "off", opacity: 0.5, grain: true }), 1, scratch);
+    expect(scratch.get).toHaveBeenCalledTimes(1);
+    const fill = sc.calls.indexOf("fill #112233 a=1 op=source-over");
+    const cut = sc.calls.findIndex((c) => c.startsWith("fillRect") && c.endsWith("op=destination-in"));
+    expect(fill).toBeGreaterThan(-1);
+    expect(cut).toBeGreaterThan(fill);
+    // the cut is filled with the grain pattern (the last style the scratch took)
+    expect(sc.g.fillStyle).toEqual({ grain: true });
+    expect(calls.filter((c) => c.startsWith("drawImage"))).toEqual(["drawImage a=0.5 op=source-over"]);
+    expect(calls.some((c) => c.startsWith("fill #112233"))).toBe(false);
   });
 
   it("an invalid colour paints black rather than whatever the context held", () => {

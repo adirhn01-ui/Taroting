@@ -158,7 +158,9 @@ export async function runBlocks(ctx: Wave1Ctx): Promise<void> {
       }
       assert(penSolid >= 20, `the Pen sample has ${penSolid} pixels of its colour ${st.colors.pen}`);
 
-      // Pencil: blue ink through the grain (lighter than the colour, still blue).
+      // Pencil: blue ink, lighter than the colour and still blue. (A pixel
+      // count cannot tell grain from a flat tint: brush-sample.test.ts pins
+      // the grain cut itself.)
       const pencil = pixels(canvas("pencil"));
       let pencilInk = 0;
       for (let i = 0; i < pencil.length; i += 4) if (pencil[i + 2]! - pencil[i]! > 40) pencilInk++;
@@ -218,7 +220,7 @@ export async function runBlocks(ctx: Wave1Ctx): Promise<void> {
       await frames(1);
       assert(rendered(rounded), "for a rectangle: Rounded corners shown");
 
-      return `3 samples painted (pen ${penSolid} solid px, pencil ${pencilInk} grain px, marker luminance ${lGot.toFixed(1)}/${lWant.toFixed(1)}); colour change repainted only the Pen; rows and More hit at their centres; More and Rounded corners hidden until due — ${Math.round(performance.now() - t0)} ms`;
+      return `3 samples painted (pen ${penSolid} solid px, pencil ${pencilInk} blue px, marker luminance ${lGot.toFixed(1)}/${lWant.toFixed(1)}); colour change repainted only the Pen; rows and More hit at their centres; More and Rounded corners hidden until due — ${Math.round(performance.now() - t0)} ms`;
     } finally {
       brush.dispose();
       shapes.dispose();

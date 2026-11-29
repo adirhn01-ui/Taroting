@@ -112,8 +112,13 @@ describe("the Brush panel", () => {
     const { host } = brushHost({}, { chord: (k) => (k === "pencil" ? "" : k === "pen" ? "P" : "H") });
     const p = mountBrushPanel(host);
     const [pen, pencil, marker] = qa(p.el, "[role=radio]");
-    expect(pen!.title).toBe("Pen (P): a solid line, thinner where you press lightly");
-    expect(pencil!.title).toBe("Pencil: a soft line, lighter where you press lightly");
+    expect(pen!.title).toBe("Pen (P): a solid line");
+    expect(pencil!.title).toBe("Pencil: a soft line");
+    // pressure is each preset's own choice and a mouse never varies it, so no
+    // tooltip may promise a pressure effect, in either editor
+    for (const kind of ["pen", "pencil", "marker"] as const) {
+      for (const pdfMode of [false, true]) expect(presetTitle(kind, "X", pdfMode)).not.toMatch(/press/i);
+    }
     expect(marker!.title).toBe("Marker (H): a wide see-through line you draw by hand");
     expect(presetTitle("marker", "H", true)).toBe(
       "Marker (H): a wide see-through line you draw by hand. To mark printed text, use Highlight text.",
