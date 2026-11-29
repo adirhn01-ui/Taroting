@@ -70,6 +70,38 @@ describe("drawOrder and isPageLayer", () => {
     expect(drawOrder(none)).toBe(none);
   });
 
+  it("the same array for the same out-of-order list, a new one for a new list", () => {
+    const list = [white("w1"), piece("c1"), ink("k1"), fill("f1", "c1"), bg("b1"), white("w2"), piece("c2"), fill("f2", "c2")];
+    const first = drawOrder(list);
+    expect(first).not.toBe(list);
+    expect(drawOrder(list)).toBe(first);
+    const copy = [...list];
+    const again = drawOrder(copy);
+    expect(again).not.toBe(first);
+    expect(ids(again)).toEqual(ids(first));
+  });
+
+  it("a long mixed list keeps list order inside each tier", () => {
+    const makers = [
+      (i: number) => bg(`b${i}`),
+      (i: number) => fill(`f${i}`, `c${i}`),
+      (i: number) => piece(`c${i}`),
+      (i: number) => (i % 2 === 0 ? white(`w${i}`) : ink(`k${i}`)),
+    ];
+    // Tiers in a scrambled but fixed pattern, so every tier appears many
+    // times, out of order, and with uneven counts (3 > 2 > 1 > 0).
+    const pattern = [3, 2, 3, 1, 0, 3, 2, 1, 3, 3, 2, 0, 1, 3, 2, 3, 1];
+    const list: PdfAnnot[] = [];
+    for (let i = 0; i < 50; i++) list.push(makers[pattern[i % pattern.length]!]!(i));
+    const tier = (a: PdfAnnot) => (a.t === "image" ? 0 : a.t === "cutfill" ? 1 : a.t === "cutout" ? 2 : 3);
+    const expected = list
+      .map((a, i) => ({ a, i, t: tier(a) }))
+      .sort((x, y) => x.t - y.t || x.i - y.i)
+      .map((e) => e.a.id);
+    expect(ids(drawOrder(list))).toEqual(expected);
+    expect(drawOrder(list)).toHaveLength(50);
+  });
+
   it("only a page picture and a cut fill are part of the page", () => {
     expect([bg("b"), fill("f", "c"), piece("c"), white("w")].map(isPageLayer)).toEqual([true, true, false, false]);
   });

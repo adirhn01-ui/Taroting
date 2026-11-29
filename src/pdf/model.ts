@@ -185,10 +185,18 @@ function drawTier(a: PdfAnnot): number {
   return isPagePicture(a) ? 0 : a.t === "cutfill" ? 1 : a.t === "cutout" ? 2 : 3;
 }
 
+/** The drawing order of each out-of-order page list. Lists are immutable and
+ *  replaced on change, so a page repainted or hit-tested again with the same
+ *  list gets the order computed the first time. */
+const drawnByList = new WeakMap<readonly PdfAnnot[], readonly PdfAnnot[]>();
+
 /** A page's marks in DRAWING order: page pictures, then cut fills, then
  *  cut-outs (all under every other mark, whatever their place in the list),
- *  then the rest in list order. A stable sort by tier; the list itself when
- *  it is already in tier order (no allocation on the common path). */
+ *  then the rest in list order. Stable by tier; the list itself when it is
+ *  already in tier order (no allocation on the common path). A page with a
+ *  cut-out placed after other marks stays out of order for as long as the
+ *  piece is there, so that order is kept per list and built in one counting
+ *  pass, without a sort. */
 export function drawOrder(list: readonly PdfAnnot[]): readonly PdfAnnot[] {
   let prev = 0;
   let sorted = true;
@@ -201,10 +209,18 @@ export function drawOrder(list: readonly PdfAnnot[]): readonly PdfAnnot[] {
     prev = t;
   }
   if (sorted) return list;
-  return list
-    .map((a, i) => ({ a, i, t: drawTier(a) }))
-    .sort((x, y) => x.t - y.t || x.i - y.i)
-    .map((e) => e.a);
+  const known = drawnByList.get(list);
+  if (known !== undefined) return known;
+  const pos = [0, 0, 0, 0];
+  for (const a of list) pos[drawTier(a)]!++;
+  pos[3] = pos[0]! + pos[1]! + pos[2]!;
+  pos[2] = pos[0]! + pos[1]!;
+  pos[1] = pos[0]!;
+  pos[0] = 0;
+  const out = new Array<PdfAnnot>(list.length);
+  for (const a of list) out[pos[drawTier(a)]!++] = a;
+  drawnByList.set(list, out);
+  return out;
 }
 
 /** The typed-in values of one source's form fields (own entry or undefined). */
