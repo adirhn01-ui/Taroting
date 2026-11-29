@@ -569,7 +569,7 @@ export function openPdfExportDialog(ctx: PdfEditorCtx, opts?: PdfExportDialogOpt
   /** The one page field of either tab. A page number is never spell checked. */
   function pagesField(id: string, value: string): string {
     return (
-      `<input class="input" id="${id}" type="text" maxlength="500" autocomplete="off" spellcheck="false"` +
+      `<input class="input" id="${id}" type="text" autocomplete="off" spellcheck="false"` +
       ` placeholder="${escapeHtml(PAGES_PLACEHOLDER)}" title="${escapeHtml(PAGES_FIELD_TIP)}" value="${escapeHtml(value)}" />`
     );
   }

@@ -24,14 +24,18 @@ export function pageOutside(n: number, count: number): string {
 const DASHES = /[\u2010-\u2015\u2212]/g;
 
 /** "1, 3, 5-8" → [1, 3, 5, 6, 7, 8] (1-based, ascending, distinct). The first
- *  bad part, in typed order, is the error. */
+ *  bad part, in typed order, is the error. The field has no length limit, so
+ *  the work stays linear in the text and the page count whatever is pasted:
+ *  whitespace runs are folded to one space before the dash rule (a bare
+ *  `\s*-\s*` backtracks over a long run of spaces), and each range costs two
+ *  writes into a difference array rather than one write per page. */
 export function parsePageList(raw: string, count: number): PageListCheck {
   if (!(count >= 1)) return { ok: false, error: NO_PAGES };
-  const s = raw.replace(DASHES, "-").replace(/\s*-\s*/g, "-");
+  const s = raw.replace(DASHES, "-").replace(/\s+/g, " ").replace(/ ?- ?/g, "-");
   const parts = s.split(/[\s,;]+/).filter(Boolean);
   if (parts.length === 0) return { ok: false, error: PAGES_EMPTY };
   // bounded by the document: "1-999999" is refused before anything is marked
-  const marked = new Uint8Array(count + 1);
+  const diff = new Int32Array(count + 2);
   for (const part of parts) {
     const m = /^(\d{1,6})(?:-(\d{1,6}))?$/.exec(part);
     if (!m) return { ok: false, error: pagesBadPart(part) };
@@ -41,10 +45,15 @@ export function parsePageList(raw: string, count: number): PageListCheck {
     const hi = Math.max(a, b);
     if (lo < 1) return { ok: false, error: pageOutside(lo, count) };
     if (hi > count) return { ok: false, error: pageOutside(hi, count) };
-    for (let n = lo; n <= hi; n++) marked[n] = 1;
+    diff[lo]!++;
+    diff[hi + 1]!--;
   }
   const pages: number[] = [];
-  for (let n = 1; n <= count; n++) if (marked[n]) pages.push(n);
+  let run = 0;
+  for (let n = 1; n <= count; n++) {
+    run += diff[n]!;
+    if (run > 0) pages.push(n);
+  }
   return { ok: true, pages };
 }
 

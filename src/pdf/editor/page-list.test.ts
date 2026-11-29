@@ -64,6 +64,34 @@ describe("parsePageList", () => {
     expect(NO_PAGES).toBe("There are no pages to export.");
   });
 
+  it("reads a list far longer than 500 characters to its last part", () => {
+    const odd: number[] = [];
+    for (let n = 1; n <= 999; n += 2) odd.push(n);
+    const list = `${odd.join(", ")}, 764-765`;
+    expect(list.length).toBeGreaterThan(500);
+    expect(parsePageList(list, 1000)).toEqual(ok([...odd, 764].sort((a, b) => a - b)));
+  });
+
+  it("merges overlapping, reversed and nested ranges", () => {
+    expect(parsePageList("5-8, 6-10, 3-1, 7", 12)).toEqual(ok([1, 2, 3, 5, 6, 7, 8, 9, 10]));
+    expect(parsePageList("2-11, 4-6, 11", 12)).toEqual(ok([2, 3, 4, 5, 6, 7, 8, 9, 10, 11]));
+    expect(parsePageList("12, 12-12, 1-1", 12)).toEqual(ok([1, 12]));
+  });
+
+  it("stays quick on a huge pasted text of ranges or spaces", () => {
+    // 50,000 ranges of 50,000 pages each: one write per page would be 2.5e9
+    const ranges = "1-50000, ".repeat(50000);
+    let t = performance.now();
+    const many = parsePageList(ranges, 50000);
+    expect(performance.now() - t).toBeLessThan(200);
+    expect(many).toEqual(ok(Array.from({ length: 50000 }, (_, i) => i + 1)));
+    const spaces = `${" ".repeat(100000)}2 -${" ".repeat(100000)}4`;
+    t = performance.now();
+    const spaced = parsePageList(spaces, 50000);
+    expect(performance.now() - t).toBeLessThan(200);
+    expect(spaced).toEqual(ok([2, 3, 4]));
+  });
+
   it("reports the first failure in typed order", () => {
     expect(parsePageList("9, x", 8)).toEqual(bad(pageOutside(9, 8)));
     expect(parsePageList("x, 9", 8)).toEqual(bad(pagesBadPart("x")));

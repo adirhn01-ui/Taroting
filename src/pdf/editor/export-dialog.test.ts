@@ -478,6 +478,16 @@ describe("PDF export", () => {
     expect(d.has('[data-range="range"]')).toBe(false);
   });
 
+  it("neither page field limits its length, so a long pasted list is never cut short", async () => {
+    const d = open();
+    d.$('[data-range="custom"]').click();
+    expect(d.$("#px-pages").getAttribute("maxlength")).toBeNull();
+    const img = open({ tab: "image" });
+    await settle();
+    pickPages(img, "custom");
+    expect(img.$("#px-img-pages").getAttribute("maxlength")).toBeNull();
+  });
+
   it("a slot list out of the document opens on All pages", () => {
     const d = open({ pageSlots: [7, -1] });
     expect(d.$('[data-range="all"]').classList.contains("btn--on")).toBe(true);
