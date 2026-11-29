@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { CANVAS_MAX_AREA, CANVAS_MAX_SIDE } from "../../view/math";
-import { fillSampleRect, modeColor, pieceBacking, pieceRenderTransform } from "./cut-render";
+import { capPieceScale, fairShare, fillSampleRect, modeColor, pieceBacking, pieceRenderTransform } from "./cut-render";
 
 describe("a piece's render transform", () => {
   it("stretches the cut onto the canvas", () => {
@@ -31,6 +31,40 @@ describe("a piece's backing size", () => {
     expect(pieceBacking(1000, 500, 1, 1, 0)).toEqual({ bw: 1, bh: 1 });
     expect(pieceBacking(1000, 500, 1, 1, -5)).toEqual({ bw: 1, bh: 1 });
     expect(pieceBacking(0, 0, 1, 1, Infinity)).toEqual({ bw: 1, bh: 1 });
+  });
+});
+
+describe("a piece kept to its page's sharpness", () => {
+  it("a magnified piece: the page at the piece's scale fits the strip's canvas area", () => {
+    // a 50 × 20 pt cut drawn 1200 × 480 (scale 24) from a Letter page
+    const cut: [number, number, number, number] = [30, 40, 50, 20];
+    const b = capPieceScale(1200, 480, cut, 612, 792);
+    expect(612 * 792 * (b.bw / 50) * (b.bh / 20)).toBeLessThanOrEqual(CANVAS_MAX_AREA);
+    // as large as the cap allows, the proportions kept
+    expect(612 * 792 * ((b.bw + 1) / 50) * ((b.bh + 1) / 20)).toBeGreaterThan(CANVAS_MAX_AREA);
+    expect(b.bw / b.bh).toBeCloseTo(1200 / 480, 1);
+  });
+  it("a piece under the cap comes back unchanged", () => {
+    expect(capPieceScale(300, 150, [0, 10, 100, 50], 612, 792)).toEqual({ bw: 300, bh: 150 });
+  });
+  it("is never under 1 × 1", () => {
+    expect(capPieceScale(8000, 3, [0, 0, 1, 1], 612, 792, 100)).toEqual({ bw: 1, bh: 1 });
+  });
+});
+
+describe("a piece's share of the budget", () => {
+  it("all of it when the pieces fit", () => {
+    expect(fairShare({ bw: 400, bh: 300 }, 900_000, 1_000_000)).toEqual({ bw: 400, bh: 300 });
+  });
+  it("the same scale for every piece when they don't, the total within the room", () => {
+    const a = fairShare({ bw: 4000, bh: 3000 }, 12_000_000 + 2_000_000, 7_000_000);
+    const b = fairShare({ bw: 2000, bh: 1000 }, 12_000_000 + 2_000_000, 7_000_000);
+    expect(a.bw / 4000).toBeCloseTo(b.bw / 2000, 3);
+    expect(a.bh / 3000).toBeCloseTo(b.bh / 1000, 2);
+    expect(a.bw * a.bh + b.bw * b.bh).toBeLessThanOrEqual(7_000_000);
+  });
+  it("is never under 1 × 1", () => {
+    expect(fairShare({ bw: 400, bh: 300 }, 120_000, 0)).toEqual({ bw: 1, bh: 1 });
   });
 });
 

@@ -18,7 +18,8 @@ vi.mock("./cut-render", async (importOriginal) => {
 });
 
 const cutRender = await import("./cut-render");
-const { CUT_SETTLE_MS, pieceRenderTransform, setCutIo } = cutRender;
+const { CUT_SETTLE_MS, PIECE_PIXEL_BUDGET, pieceRenderTransform, setCutIo } = cutRender;
+const { CANVAS_MAX_AREA } = await import("../../view/math");
 const { createMarkLayer } = await import("./layer");
 
 const DISABLE = 7;
@@ -69,7 +70,7 @@ function fakeIo() {
     /** every getContext call: its options, and how many renders had started */
     contexts: [] as { type: string; o: unknown; renders: number }[],
     disabled: async () => DISABLE,
-    dpr: () => 1,
+    dpr: (): number => 1,
     canvas: () => {
       const c = new FakeElement("canvas");
       const own = c.getContext.bind(c);
@@ -269,6 +270,113 @@ describe("a page with a cut-out", () => {
     kit.view.overlays.delete("P2");
     kit.view.emit("pagehidden", { key: "P1" });
     expect(io.cleanups).toBe(1);
+    layer.dispose();
+  });
+});
+
+describe("several large pieces", () => {
+  // three whole-page pieces: at zoom 4 and device ratio 2 each wants about
+  // 16.7 MP, together half again the budget
+  const big = (id: string, y: number): PdfCutout => ({ id, t: "cutout", x: 0, y, w: 612, h: 792, src: "src", page: 0, cut: [0, 0, 612, 792] });
+  const area = (id: string, key = "P1"): number => {
+    const c = svgOf(key).querySelector(`[data-id="${id}"]`)?.querySelector(".pdfmk-cutout__box")?.children[0];
+    return c ? c.width * c.height : 0;
+  };
+  async function zoomTo(z: number): Promise<void> {
+    kit.view.state.set({ ...kit.view.state.get(), zoom: z });
+    kit.view.emit("layout", undefined);
+    await settleAll();
+  }
+  async function settleAll(): Promise<void> {
+    for (let i = 0; i < 4; i++) {
+      vi.advanceTimersByTime(CUT_SETTLE_MS);
+      await settle();
+    }
+  }
+
+  it("share the budget evenly whatever order they draw in, and grow when one goes", async () => {
+    io.dpr = () => 2;
+    // two on P1, one on P2
+    kit = makeKit(project({ P1: [big("a", 0), big("b", 10)], P2: [big("c", 20)] }));
+    const layer = createMarkLayer(kit.ctx);
+    showPages(kit);
+    await settle();
+    await zoomTo(4);
+    const [a, b, c] = [area("a"), area("b"), area("c", "P2")];
+    expect(Math.min(a, b, c) / Math.max(a, b, c)).toBeGreaterThan(0.97);
+    expect(a + b + c).toBeLessThanOrEqual(PIECE_PIXEL_BUDGET);
+    expect(a + b + c).toBeGreaterThan(PIECE_PIXEL_BUDGET * 0.97);
+    // P2 scrolled out of the render window: the two left grow into its
+    // pixels after the settle (no layout comes with a scroll)
+    kit.view.emit("pagehidden", { key: "P2" });
+    await settleAll();
+    expect(area("a")).toBeGreaterThan(a * 1.3);
+    expect(area("b")).toBeGreaterThan(b * 1.3);
+    expect(area("a") + area("b")).toBeLessThanOrEqual(PIECE_PIXEL_BUDGET);
+    layer.dispose();
+  });
+
+  it("a new piece makes the ones already drawn give it room", async () => {
+    io.dpr = () => 2;
+    kit = makeKit(project({ P1: [big("a", 0), big("b", 10)] }));
+    const layer = createMarkLayer(kit.ctx);
+    showPages(kit);
+    await settle();
+    await zoomTo(4);
+    const a = area("a");
+    const p = kit.session.project;
+    kit.session.replace({ ...p, pdf: { ...p.pdf!, annots: { ...p.pdf!.annots, P2: [big("c", 20)] } } });
+    await settle();
+    await settleAll();
+    expect(area("a")).toBeLessThan(a * 0.8);
+    expect(area("a") + area("b") + area("c", "P2")).toBeLessThanOrEqual(PIECE_PIXEL_BUDGET);
+    expect(Math.min(area("a"), area("c", "P2")) / Math.max(area("a"), area("c", "P2"))).toBeGreaterThan(0.97);
+    layer.dispose();
+  });
+
+  it("a new cut drawn ahead of its step makes the ones already drawn give it room", async () => {
+    io.dpr = () => 2;
+    kit = makeKit(project({ P1: [big("a", 0), big("b", 10)] }));
+    const layer = createMarkLayer(kit.ctx);
+    showPages(kit);
+    await settle();
+    await zoomTo(4);
+    const a = area("a");
+    const r = await layer.cutRenderer();
+    const c = big("c", 20);
+    await r.prime(c);
+    const n = io.renders.length;
+    const p = kit.session.project;
+    kit.session.replace({ ...p, pdf: { ...p.pdf!, annots: { ...p.pdf!.annots, P2: [c] } } });
+    await settle();
+    // the primed canvas is taken as it is, not drawn again
+    expect(io.renders.length).toBe(n);
+    await settleAll();
+    expect(area("a")).toBeLessThan(a * 0.8);
+    expect(area("a") + area("b") + area("c", "P2")).toBeLessThanOrEqual(PIECE_PIXEL_BUDGET);
+    layer.dispose();
+  });
+
+  it("a magnified piece draws its page at no more than the strip's largest canvas, and settles once", async () => {
+    io.dpr = () => 1.5;
+    // a 50 × 20 pt cut shown 100 × 40: at zoom 8 it would want 1200 × 480,
+    // i.e. its whole page at scale 24 (279 MP)
+    kit = makeKit(project({ P1: [{ id: "m", t: "cutout", x: 0, y: 0, w: 100, h: 40, src: "src", page: 0, cut: [30, 40, 50, 20] }] }));
+    const layer = createMarkLayer(kit.ctx);
+    showPages(kit);
+    await settle();
+    expect(io.renders).toHaveLength(1);
+    expect(io.renders[0]!.opts.transform[0]).toBe(3);
+    await zoomTo(8);
+    const n = io.renders.length;
+    expect(n).toBe(2);
+    const t = io.renders[n - 1]!.opts.transform as number[];
+    expect(612 * 792 * t[0]! * t[3]!).toBeLessThanOrEqual(CANVAS_MAX_AREA);
+    expect(612 * 792 * t[0]! * t[3]!).toBeGreaterThan(CANVAS_MAX_AREA * 0.9);
+    // the same zoom again draws nothing more
+    kit.view.emit("layout", undefined);
+    await settleAll();
+    expect(io.renders).toHaveLength(n);
     layer.dispose();
   });
 });

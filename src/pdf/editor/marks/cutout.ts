@@ -4,8 +4,9 @@
 // "cutfill" mark, on the spot it left). The two land as ONE history step and
 // the new piece is selected, with the tool still Cut out: a drag on the piece
 // then moves it (the controller's own-kind press), a drag elsewhere cuts
-// again. The colour is sampled and the piece drawn BEFORE the step lands, so
-// the page never flashes the hole; meanwhile the dashed box stays up.
+// again (a tool picked while the piece renders leaves it unselected). The
+// colour is sampled and the piece drawn BEFORE the step lands, so the page
+// never flashes the hole; meanwhile the dashed box stays up.
 // Small and pdf.js-free: the sampling and drawing are the lazy renderer's
 // (cut-render.ts, reached through the mark layer).
 
@@ -23,6 +24,14 @@ export const CUT_NOT_A_PDF_PAGE = "Cut out works on pages that come from a PDF."
 export const CUT_SOURCE_GONE = "This page's PDF can't be opened, so nothing can be cut from it.";
 /** The fill a cut gets when its page's colour could not be sampled. */
 export const CUT_FALLBACK_FILL = "#ffffff";
+
+/** A cut let go and not landed yet: `released` is the project it lands on. */
+interface Pending {
+  released: ProjectFile;
+}
+/** The cuts of each editor still rendering, so that one landing is not taken
+ *  for someone else's edit by the others (two quick cuts both land). */
+const pendingCuts = new WeakMap<object, Set<Pending>>();
 
 /** The region a drag from (x0, y0) to (x1, y1) cuts on a pageW × pageH page
  *  (page space): the box clamped onto the page; null when a side is under
@@ -127,11 +136,12 @@ export function startCut(env: Env, e: PointerEvent, key: string, alive: () => bo
     return !!now && now.src === src && now.page === index;
   };
 
-  /** `released` is the project as the drag was let go: an undo, a redo or any
-   *  other edit made while the piece renders drops the cut, so it never lands
-   *  over that edit or clears the redo steps. An autosave's restamp does not
-   *  count (sameEdit). */
-  async function settle(region: Box, released: ProjectFile): Promise<void> {
+  /** `mine.released` is the project as the drag was let go (moved on by each
+   *  other cut that lands meanwhile): an undo, a redo or any other edit made
+   *  while the piece renders drops the cut, so it never lands over that edit
+   *  or clears the redo steps. An autosave's restamp does not count
+   *  (sameEdit). */
+  async function settle(region: Box, mine: Pending): Promise<void> {
     let fill: string | null = null;
     let r: Awaited<ReturnType<Env["layer"]["cutRenderer"]>> | null = null;
     const ids = { piece: newId(), fill: newId() };
@@ -149,7 +159,7 @@ export function startCut(env: Env, e: PointerEvent, key: string, alive: () => bo
       // the piece renders when its node attaches
     }
     drop();
-    if (!stillValid() || !sameEdit(ctx.session.project, released)) {
+    if (!stillValid() || !sameEdit(ctx.session.project, mine.released)) {
       r?.forget(ids.piece);
       return;
     }
@@ -160,7 +170,13 @@ export function startCut(env: Env, e: PointerEvent, key: string, alive: () => bo
       toast.refuse(PAGE_FULL);
       return;
     }
-    ctx.selection.set([{ key, id: ids.piece }]);
+    // the other cuts let go on the same project now land on this one; one let
+    // go before an undo or another edit stays behind it and is dropped
+    for (const o of pendingCuts.get(ctx.session) ?? []) if (o !== mine && sameEdit(o.released, before)) o.released = ctx.session.project;
+    // its page scrolled away meanwhile: nothing attaches the canvas until the
+    // page shows again (then it is drawn afresh), so it is not held till then
+    if (!env.layer.frame(key)) r?.forget(ids.piece);
+    if (ctx.tools.get().tool === "cutout") ctx.selection.set([{ key, id: ids.piece }]);
   }
 
   return {
@@ -177,7 +193,11 @@ export function startCut(env: Env, e: PointerEvent, key: string, alive: () => bo
       // the box stays up, where it was let go, until the cut lands
       box = region;
       draw();
-      void settle(region, ctx.session.project);
+      const mine: Pending = { released: ctx.session.project };
+      let set = pendingCuts.get(ctx.session);
+      if (!set) pendingCuts.set(ctx.session, (set = new Set()));
+      set.add(mine);
+      void settle(region, mine).finally(() => set.delete(mine));
     },
     cancel() {
       ended = true;

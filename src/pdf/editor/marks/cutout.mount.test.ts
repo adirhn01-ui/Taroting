@@ -8,7 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PdfAnnot, PdfCutFill, PdfCutout, ProjectFile } from "../../../core/types";
 import { DEFAULT_SETTINGS } from "../../../core/types";
 import { pageAnnots } from "../../model";
-import { FakeElement, makeKit, project, type Kit } from "./testkit.test-util";
+import { FakeElement, makeKit, project, showPages, type Kit } from "./testkit.test-util";
 
 const toasts = vi.hoisted(() => [] as string[]);
 vi.mock("../../../ui/toast", () => ({
@@ -40,11 +40,18 @@ function fakeIo() {
     samples: 0,
     /** set, every render waits for it (a slow page) */
     gate: null as Promise<void> | null,
+    /** on, every render waits to be let through one by one, in `held` */
+    hold: false,
+    held: [] as (() => void)[],
+    /** the canvases the piece was drawn into (not the fill samples) */
+    drawn: [] as FakeElement[],
     page: async () => ({
       getViewport: (o: { scale: number }) => ({ width: 612 * o.scale, height: 792 * o.scale }),
       render: (opts: Record<string, any>) => {
         io.renders++;
         if (opts.background === "#ffffff") io.samples++;
+        else io.drawn.push(opts.canvas);
+        if (io.hold) return { promise: new Promise<void>((r) => io.held.push(r)), cancel() {} };
         return { promise: io.gate ?? Promise.resolve(), cancel() {} };
       },
       cleanup() {},
@@ -349,6 +356,142 @@ describe("cutting", () => {
     await settle();
     expect(kit.session.steps).toBe(1);
     expect(marks().map((a) => a.t)).toEqual(["cutfill", "cutout"]);
+  });
+
+  /** Let a held cut through: its fill sample (render `i` of `held`), then the
+   *  piece's own render that follows it. */
+  async function landHeld(i: number): Promise<void> {
+    const n = io.held.length;
+    io.held[i]!();
+    await settle();
+    expect(io.held.length).toBe(n + 1);
+    io.held[n]!();
+    await settle();
+  }
+  /** a cut on a slow page; returns the index of its held fill sample */
+  async function heldCut(from: [number, number], to: [number, number]): Promise<number> {
+    const n = io.held.length;
+    drag([from, to]);
+    await settle();
+    expect(io.held.length).toBe(n + 1);
+    return n;
+  }
+
+  it("two cuts let go before either lands both land, as two steps, whichever renders first", async () => {
+    await mount();
+    await setTool("cutout");
+    const start = kit.session.project;
+    io.hold = true;
+    const a = await heldCut([100, 100], [300, 160]);
+    const b = await heldCut([350, 400], [450, 470]);
+    // the second one's page answers first
+    await landHeld(b);
+    await landHeld(a);
+    const list = marks();
+    expect(list.filter((m) => m.t === "cutout").map((m) => (m as PdfCutout).cut)).toEqual([
+      [350, 400, 100, 70],
+      [100, 100, 200, 60],
+    ]);
+    expect(list.filter((m) => m.t === "cutfill")).toHaveLength(2);
+    expect(kit.session.steps).toBe(2);
+    kit.session.replace(kit.session.history.pop()!);
+    expect(marks().filter((m) => m.t === "cutout").map((m) => (m as PdfCutout).cut)).toEqual([[350, 400, 100, 70]]);
+    kit.session.replace(kit.session.history.pop()!);
+    expect(kit.session.project).toBe(start);
+    expect(toasts).toEqual([]);
+  });
+
+  it("three cuts let go on the same project all land", async () => {
+    await mount();
+    await setTool("cutout");
+    io.hold = true;
+    const a = await heldCut([100, 100], [300, 160]);
+    const b = await heldCut([350, 400], [450, 470]);
+    const c = await heldCut([50, 600], [150, 700]);
+    await landHeld(a);
+    await landHeld(c);
+    await landHeld(b);
+    expect(marks().filter((m) => m.t === "cutout")).toHaveLength(3);
+    expect(marks().filter((m) => m.t === "cutfill")).toHaveLength(3);
+    expect(kit.session.steps).toBe(3);
+  });
+
+  it("an undo after the first of two cuts lands still drops the second", async () => {
+    await mount();
+    await setTool("cutout");
+    const start = kit.session.project;
+    io.hold = true;
+    const a = await heldCut([100, 100], [300, 160]);
+    const b = await heldCut([350, 400], [450, 470]);
+    await landHeld(a);
+    const landed = kit.session.project;
+    kit.session.replace(kit.session.history.pop()!);
+    expect(kit.session.project).toBe(start);
+    await landHeld(b);
+    expect(kit.session.project).toBe(start);
+    expect(marks()).toEqual([]);
+    // the undone cut can still come back
+    kit.session.replace(landed);
+    expect(marks().filter((m) => m.t === "cutout")).toHaveLength(1);
+  });
+
+  it("a tool picked while the cut renders lands the cut unselected under that tool", async () => {
+    await mount();
+    await setTool("cutout");
+    let open!: () => void;
+    io.gate = new Promise<void>((r) => (open = r));
+    drag([
+      [100, 100],
+      [300, 160],
+    ]);
+    await settle();
+    await setTool("pen");
+    open();
+    await settle();
+    kit.runFrames();
+    await kit.flush();
+    expect(kit.session.steps).toBe(1);
+    expect(marks().map((a) => a.t)).toEqual(["cutfill", "cutout"]);
+    expect(kit.ctx.selection.get()).toEqual([]);
+    expect(kit.ctx.tools.get().tool).toBe("pen");
+  });
+
+  it("a cut whose page leaves while it renders lets go of its drawn canvas; the page shown again draws it afresh", async () => {
+    await mount();
+    await setTool("cutout");
+    let open!: () => void;
+    io.gate = new Promise<void>((r) => (open = r));
+    drag([
+      [100, 100],
+      [300, 160],
+    ]);
+    await settle();
+    kit.view.emit("pagehidden", { key: "P1" });
+    open();
+    await settle();
+    expect(marks().map((a) => a.t)).toEqual(["cutfill", "cutout"]);
+    expect(io.drawn).toHaveLength(1);
+    const primed = io.drawn[0]!;
+    expect(primed.width).toBe(0);
+    showPages(kit);
+    await settle();
+    expect(io.drawn).toHaveLength(2);
+    const c = marks().find((a) => a.t === "cutout")!;
+    expect((kit.view.overlay("P1") as unknown as FakeElement).querySelector(`[data-id="${c.id}"] canvas`)).toBe(io.drawn[1]);
+  });
+
+  it("a cut whose page stays shown keeps its drawn canvas: no second render", async () => {
+    await mount();
+    await setTool("cutout");
+    drag([
+      [100, 100],
+      [300, 160],
+    ]);
+    await settle();
+    expect(io.drawn).toHaveLength(1);
+    expect(io.drawn[0]!.width).toBe(200);
+    const c = marks().find((a) => a.t === "cutout")!;
+    expect((kit.view.overlay("P1") as unknown as FakeElement).querySelector(`[data-id="${c.id}"] canvas`)).toBe(io.drawn[0]);
   });
 
   it("a Select drag of a piece onto a page shown turned 90 turns it there; its fill stays on page 1", async () => {

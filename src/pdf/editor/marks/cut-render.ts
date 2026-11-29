@@ -17,7 +17,7 @@
 import type { PdfCutout } from "../../../core/types";
 import type { Box } from "../../model";
 import type { PdfDoc, PdfEditorCtx } from "../../types";
-import { backingSize } from "../../view/math";
+import { CANVAS_MAX_AREA, backingSize } from "../../view/math";
 import { loadPdfjs, type PDFDocumentProxy } from "../../view/pdfjs";
 import { frameOf } from "./geom";
 
@@ -99,6 +99,28 @@ export function pieceBacking(frameW: number, frameH: number, zoom: number, dpr: 
   if (bw * bh <= room) return { bw, bh };
   const k = Math.sqrt(room / (bw * bh));
   return { bw: Math.max(1, Math.floor(bw * k)), bh: Math.max(1, Math.floor(bh * k)) };
+}
+
+/** A piece's backing size kept at or under the strip's own sharpness for its
+ *  source page: pdf.js draws the WHOLE page through the piece's transform, and
+ *  some of what it draws (image masks) gets a scratch canvas the size of its
+ *  whole box at that scale, so a magnified piece would allocate far more than
+ *  its own canvas. Capped, the page at the piece's scale is at most
+ *  `maxArea` pixels, as the strip's page canvases are. Never under 1×1. */
+export function capPieceScale(bw: number, bh: number, cut: Box, pageW: number, pageH: number, maxArea: number = CANVAS_MAX_AREA): { bw: number; bh: number } {
+  const s = pageW * pageH * (bw / cut[2]) * (bh / cut[3]);
+  if (!(Number.isFinite(s) && s > maxArea)) return { bw, bh };
+  const k = Math.sqrt(maxArea / s);
+  return { bw: Math.max(1, Math.floor(bw * k)), bh: Math.max(1, Math.floor(bh * k)) };
+}
+
+/** One piece's share of `room` backing pixels when the pieces together want
+ *  `sumFull`: all of `full` when they fit, else every piece scaled by the same
+ *  factor, so no piece is starved by the order they are drawn in. */
+export function fairShare(full: { bw: number; bh: number }, sumFull: number, room: number): { bw: number; bh: number } {
+  if (sumFull <= room) return full;
+  const k = room >= 1 ? Math.sqrt(room / sumFull) : 0;
+  return { bw: Math.max(1, Math.floor(full.bw * k)), bh: Math.max(1, Math.floor(full.bh * k)) };
 }
 
 /** Where a new cut's fill colour is sampled (page space): `rect` = the region
@@ -214,21 +236,58 @@ export function createCutRenderer(ctx: PdfEditorCtx, refresh: (key: string, a: P
     return !!doc && Number.isInteger(a.page) && a.page >= 0 && a.page < doc.numPages && !failed.get(doc)?.has(a.page);
   }
 
-  function pixelsBut(e: Entry | null): number {
-    let n = 0;
-    for (const x of entries.values()) if (x !== e && x.canvas) n += x.bw * x.bh;
-    for (const p of primed.values()) n += p.bw * p.bh;
-    return n;
+  const fulls = new WeakMap<PdfCutout, { z: number; d: number; paged: boolean; bw: number; bh: number }>();
+
+  /** The size a piece would have with the budget to itself: the strip's caps
+   *  for its frame at this zoom, kept to its page's own sharpness once that
+   *  page is known (`page`, or the proxy it last drew from). */
+  function fullOf(a: PdfCutout, page?: PageLike): { bw: number; bh: number } {
+    const z = zoom();
+    const d = ioNow().dpr();
+    // Every piece's size is asked again whenever one of them changes, on each
+    // frame of a drag too: a mark object is never changed in place, so its
+    // answer for this zoom and pixel ratio is kept (until its page is known).
+    const m = fulls.get(a);
+    if (m && m.z === z && m.d === d && m.paged) return m;
+    const pg = page ?? pages.get(`${a.src}|${a.page}`);
+    if (m && m.z === z && m.d === d && !pg) return m;
+    const { W, H } = frameOf(a);
+    let b = pieceBacking(W, H, z, d, Infinity);
+    if (pg) {
+      const vp = pg.getViewport({ scale: 1 / (pg.userUnit || 1), rotation: 0 });
+      b = capPieceScale(b.bw, b.bh, a.cut, vp.width, vp.height);
+    }
+    const kept = { z, d, paged: !!pg, bw: b.bw, bh: b.bh };
+    fulls.set(a, kept);
+    return kept;
   }
 
-  function wanted(a: PdfCutout, e: Entry | null): { bw: number; bh: number } {
-    const { W, H } = frameOf(a);
-    return pieceBacking(W, H, zoom(), ioNow().dpr(), PIECE_PIXEL_BUDGET - pixelsBut(e));
+  /** What `a` is drawn at: its full size, or, when the shown pieces (with `a`,
+   *  which may be a new cut not shown yet) want more than the budget leaves
+   *  after the primed canvases, the same fraction of it as every other piece.
+   *  It depends on the pieces, never on which was drawn first. */
+  function wanted(a: PdfCutout, page?: PageLike): { bw: number; bh: number } {
+    const full = fullOf(a, page);
+    let sum = full.bw * full.bh;
+    for (const x of entries.values()) {
+      if (x.a.id === a.id) continue;
+      const f = fullOf(x.a);
+      sum += f.bw * f.bh;
+    }
+    let held = 0;
+    for (const p of primed.values()) if (p.a.id !== a.id) held += p.bw * p.bh;
+    return fairShare(full, sum, PIECE_PIXEL_BUDGET - held);
   }
 
   function sizeChanged(e: Entry): boolean {
-    const w = wanted(e.a, e);
+    const w = wanted(e.a);
     return w.bw !== e.bw || w.bh !== e.bh;
+  }
+
+  /** A drawn piece no longer has the size it should (the pieces' shares moved). */
+  function anyStale(): boolean {
+    for (const x of entries.values()) if (x.canvas && !x.task && !x.queued && sizeChanged(x)) return true;
+    return false;
   }
 
   function listen(): void {
@@ -316,6 +375,8 @@ export function createCutRenderer(ctx: PdfEditorCtx, refresh: (key: string, a: P
     freeCanvas(e.canvas);
     e.canvas = null;
     release(e.a);
+    // its pixels are free: the others may grow into them after the settle
+    if (entries.size > 0) arm();
   }
 
   /** The piece can't be drawn after all: the layer draws its placeholder. */
@@ -368,7 +429,7 @@ export function createCutRenderer(ctx: PdfEditorCtx, refresh: (key: string, a: P
       const mode = await io.disabled();
       if (stale()) return;
       // the newest mark object: it may have been resized while pdf.js answered
-      const { bw, bh } = wanted(e.a, e);
+      const { bw, bh } = wanted(e.a);
       const canvas = await renderInto(page, e.a, bw, bh, mode, (t) => (e.task = t));
       e.task = null;
       if (stale()) {
@@ -380,8 +441,9 @@ export function createCutRenderer(ctx: PdfEditorCtx, refresh: (key: string, a: P
       e.bw = bw;
       e.bh = bh;
       boxIn(e.node)?.appendChild(canvas);
-      // resized again while it drew: once more after the settle
-      if (sizeChanged(e)) arm();
+      // resized again while it drew, or its page's size (now known) moved the
+      // other pieces' shares: once more after the settle
+      if (anyStale()) arm();
     } catch {
       if (e.gen === gen) e.task = null;
       if (stale()) return;
@@ -412,7 +474,8 @@ export function createCutRenderer(ctx: PdfEditorCtx, refresh: (key: string, a: P
         have.key = key;
         if (have.canvas) {
           box.appendChild(have.canvas);
-          if (sizeChanged(have)) arm();
+          // resized, it may also move the other pieces' shares
+          if (anyStale()) arm();
         } else if (!have.task && !have.queued) enqueue(have);
         return;
       }
@@ -426,7 +489,8 @@ export function createCutRenderer(ctx: PdfEditorCtx, refresh: (key: string, a: P
         e.bw = p.bw;
         e.bh = p.bh;
         box.appendChild(p.canvas);
-        if (sizeChanged(e)) arm();
+        // a new piece: the ones already drawn may now hold more than their share
+        if (anyStale()) arm();
         return;
       }
       enqueue(e);
@@ -452,7 +516,7 @@ export function createCutRenderer(ctx: PdfEditorCtx, refresh: (key: string, a: P
         const page = await io.page(doc, a.page);
         const mode = await io.disabled();
         if (disposed) return;
-        const { bw, bh } = wanted(a, null);
+        const { bw, bh } = wanted(a, page);
         const canvas = await renderInto(page, a, bw, bh, mode, () => {});
         if (disposed || entries.has(a.id)) {
           freeCanvas(canvas);
