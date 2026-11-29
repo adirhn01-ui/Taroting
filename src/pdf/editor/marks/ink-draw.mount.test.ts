@@ -331,4 +331,22 @@ describe("the size circle", () => {
     await kit.flush();
     expect([moves(), circle().hidden]).toEqual([idleMoves, true]);
   });
+
+  it("takes the pointer's place only while it shows, so a page never has no pointer", async () => {
+    await mount();
+    const ring = (): boolean => kit.view.el.classList.contains("pdfmk-ring");
+    // the tool picked with the pointer resting: no circle yet, the crosshair stays
+    await set({ tool: "pen" });
+    expect([ring(), kit.view.el.classList.contains("pdfmk-cur-brush")]).toEqual([false, true]);
+    kit.pointer("pointermove", 100, 100);
+    expect([ring(), circle().hidden]).toEqual([true, false]);
+    // off the strip: the circle goes, and the pointer comes back with it
+    kit.pointer("pointerleave", 100, 100, {}, kit.view.el);
+    expect([ring(), circle().hidden]).toEqual([false, true]);
+    // another tool while the circle shows
+    kit.pointer("pointermove", 100, 100);
+    expect(ring()).toBe(true);
+    await set({ tool: "select" });
+    expect([ring(), circle().hidden]).toEqual([false, true]);
+  });
 });

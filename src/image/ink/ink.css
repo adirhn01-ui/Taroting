@@ -16,8 +16,10 @@
   overflow: hidden;
 }
 
-/* With a Brush preset or the eraser the brush-size circle (ink-cursor.css)
-   is the cursor; Shapes keep the crosshair. */
+/* While the brush-size circle (ink-cursor.css) shows, it is the cursor. The
+   class is set only while the circle is on screen, so the crosshair stays
+   until it appears (a tool key pressed with the pointer resting) and Shapes,
+   which have no circle, keep it. */
 .imged-ink--ring {
   cursor: none;
 }

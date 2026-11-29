@@ -236,7 +236,10 @@ export function mountInk(ctx: ImageEditorCtx): { dispose(): void } {
   let surfaceRect: DOMRect | null = null;
   /** the diameter (CSS px) the circle was last placed at; -1 = not yet */
   let cursorD = -1;
-  /** whether the surface carries imged-ink--ring (no system cursor) */
+  /** whether the surface carries imged-ink--ring (no system cursor): only
+   *  while the circle is actually shown, so the stage never goes without a
+   *  pointer (a tool key pressed with the pointer resting, a pointer that
+   *  left the surface) */
   let ringOn = false;
   /** Where the circle was last put (client px), and whether a pen's eraser
    *  end put it there: a size or zoom change re-places it without a move. */
@@ -781,8 +784,17 @@ export function mountInk(ctx: ImageEditorCtx): { dispose(): void } {
     return imageRingCss(clampInkSize(size), v.zoom, v.dpr);
   };
 
+  /** The system cursor gives way to the circle while the circle shows.
+   *  Written only when it flips. */
+  const setRing = (on: boolean): void => {
+    if (!surface || on === ringOn) return;
+    ringOn = on;
+    surface.classList.toggle("imged-ink--ring", on);
+  };
+
   const hideCursor = (): void => {
     cursor?.hide();
+    setRing(false);
   };
 
   const moveCursor = (e: PointerEvent): void => {
@@ -816,6 +828,7 @@ export function mountInk(ctx: ImageEditorCtx): { dispose(): void } {
       r = surfaceRect;
     }
     cursor.place(cursorX - r.left, cursorY - r.top, d);
+    setRing(cursor.shown);
   };
 
   /** Re-place a shown circle only when its diameter moved: a size step, a
@@ -901,28 +914,33 @@ export function mountInk(ctx: ImageEditorCtx): { dispose(): void } {
     const want = INK_TOOLS.has(tool) && ctx.mode.get() === "idle";
     if (want) mountSurface();
     else unmountSurface();
-    // The system cursor gives way to the circle for the presets and the
-    // eraser; Shapes keep the crosshair. Written only when it flips.
-    const ring = surface !== null && ringTool(tool);
-    if (surface && ring !== ringOn) {
-      ringOn = ring;
-      surface.classList.toggle("imged-ink--ring", ring);
-    }
     // The brush circle follows the tool's size as soon as it changes ([ / ]
     // with the pointer resting): re-placed around the same centre. Nothing
-    // is written unless the diameter actually differs.
+    // is written unless the diameter actually differs. A switch to Shapes
+    // hides it, and the crosshair comes back with it (placeCursor).
     refreshCursor(null);
   };
 
   const unTools = ctx.tools.subscribe(syncSurface);
   const unMode = ctx.mode.subscribe(syncSurface);
+  let lastView = ctx.view.store.get();
   const unView = ctx.view.store.subscribe(() => {
-    const r = surfaceRect;
-    surfaceRect = null;
-    // A zoom step resizes a shown circle around the resting pointer, with the
-    // rect cached before this change (no layout read in here); a pan leaves
-    // the diameter alone and writes nothing.
-    refreshCursor(r);
+    const v = ctx.view.store.get();
+    // A zoom or pan never moves the stage, and the surface fills it: the
+    // cached rect stays good, so a zoom step resizes a shown circle around
+    // the resting pointer without a layout read, however many steps follow.
+    // A new stage size or dpr (a panel toggled, the window resized) can move
+    // the surface: the rect is dropped and measured again on the next move.
+    // A pan leaves the diameter alone and writes nothing.
+    if (v.stageW !== lastView.stageW || v.stageH !== lastView.stageH || v.dpr !== lastView.dpr) {
+      const r = surfaceRect;
+      surfaceRect = null;
+      lastView = v;
+      refreshCursor(r);
+    } else {
+      lastView = v;
+      refreshCursor(surfaceRect);
+    }
     // A second finger turns a touch mark into a pinch: the view claims both
     // pointers in its capture phase, so this surface may never see the second
     // pointerdown or the first one's pointerup. The view moving under a touch

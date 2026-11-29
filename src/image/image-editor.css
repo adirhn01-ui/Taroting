@@ -32,6 +32,11 @@
 .imged-stage.imged-stage--panning * {
   cursor: grabbing;
 }
+/* The hand is the only pointer while Space is held: the brush circle steps
+   aside and comes back where it was on release. */
+.imged-stage.imged-stage--pan .ink-cursor {
+  display: none;
+}
 
 /* ---------- tool row ----------
    The video transport's row, under the stage instead of above a timeline.

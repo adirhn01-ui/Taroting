@@ -1168,7 +1168,7 @@ describe("the brush circle (0.9.6): the size on the picture at the current zoom"
     h.handle.dispose();
   });
 
-  it("follows a zoom with the pointer resting, reading no layout in that notification; a pan writes nothing", async () => {
+  it("follows zoom after zoom with the pointer resting, reading no layout in those notifications; a pan writes nothing", async () => {
     const h = harness(project(), "pen");
     h.ctx.tools.set({ ...h.ctx.tools.get(), sizes: { ...h.ctx.tools.get().sizes, pen: 20 } });
     await Promise.resolve();
@@ -1189,15 +1189,52 @@ describe("the brush circle (0.9.6): the size on the picture at the current zoom"
     expect(cur.style.width).toBe("30px");
     expect(cur.style.transform).toBe("translate(285px, 235px)");
     expect(reads).toBe(0);
+    // more notches with no move in between: still no layout read
+    h.ctx.view.store.set({ ...VIEW, zoom: 4 });
+    await Promise.resolve();
+    expect(cur.style.width).toBe("40px");
+    expect(cur.style.transform).toBe("translate(280px, 230px)");
+    h.ctx.view.store.set({ ...VIEW, zoom: 5 });
+    await Promise.resolve();
+    expect(cur.style.width).toBe("50px");
+    expect(cur.style.transform).toBe("translate(275px, 225px)");
+    expect(reads).toBe(0);
     // a pan: the same diameter, nothing written
     const writes = countStyleWrites(cur);
-    h.ctx.view.store.set({ ...VIEW, zoom: 3, panX: 120, panY: -40 });
+    h.ctx.view.store.set({ ...VIEW, zoom: 5, panX: 120, panY: -40 });
     await Promise.resolve();
     expect(writes.n).toBe(0);
     h.handle.dispose();
   });
 
-  it("Shapes show no circle (the crosshair); the presets and the eraser hide the system cursor", async () => {
+  it("measures the surface again after the stage is resized", async () => {
+    const h = harness(project(), "pen");
+    const surf = h.surface()!;
+    let reads = 0;
+    const rect = surf.getBoundingClientRect.bind(surf);
+    surf.getBoundingClientRect = () => {
+      reads++;
+      return rect();
+    };
+    hoverAt(surf, 400, 300);
+    reads = 0;
+    hoverAt(surf, 410, 300);
+    expect(reads).toBe(0); // cached between moves
+    // a panel toggled: the stage is narrower, the surface may have moved
+    h.ctx.view.store.set({ ...VIEW, stageW: 1500 });
+    await Promise.resolve();
+    hoverAt(surf, 420, 300);
+    expect(reads).toBe(1);
+    // and a new dpr (the window moved to another screen) drops it too
+    reads = 0;
+    h.ctx.view.store.set({ ...VIEW, stageW: 1500, dpr: 1 });
+    await Promise.resolve();
+    hoverAt(surf, 430, 300);
+    expect(reads).toBe(1);
+    h.handle.dispose();
+  });
+
+  it("Shapes show no circle (the crosshair); the presets and the eraser hide the system cursor once the circle shows", async () => {
     const h = harness(project(), "shape");
     const surf = h.surface()!;
     expect(hasClass(surf, "imged-ink--ring")).toBe(false);
@@ -1210,9 +1247,14 @@ describe("the brush circle (0.9.6): the size on the picture at the current zoom"
       ["eraser", true],
       ["shape", false],
     ] as const) {
+      // start each tool with the pointer off the surface: no circle, no ring
+      surf.fire("pointerleave", {});
       h.ctx.tools.set({ ...h.ctx.tools.get(), tool });
       await Promise.resolve();
+      expect(hasClass(h.surface()!, "imged-ink--ring"), tool).toBe(false);
+      hoverAt(surf, 400, 300);
       expect(hasClass(h.surface()!, "imged-ink--ring"), tool).toBe(ring);
+      expect(circleOf(surf).hidden, tool).toBe(!ring);
       // the same surface stays: a tool switch between ink tools re-mounts nothing
       expect(h.surface(), tool).toBe(surf);
     }
@@ -1225,6 +1267,49 @@ describe("the brush circle (0.9.6): the size on the picture at the current zoom"
     h.ctx.tools.set({ ...h.ctx.tools.get(), tool: "shape" });
     await Promise.resolve();
     expect(circleOf(surf).hidden).toBe(true);
+    expect(hasClass(surf, "imged-ink--ring")).toBe(false);
+    h.handle.dispose();
+  });
+
+  it("never leaves the stage without a pointer: Pen, then Shapes and back with the pointer resting", async () => {
+    const h = harness(project(), "pen");
+    const surf = h.surface()!;
+    hoverAt(surf, 400, 300);
+    expect(hasClass(surf, "imged-ink--ring")).toBe(true);
+    h.ctx.tools.set({ ...h.ctx.tools.get(), tool: "shape" });
+    await Promise.resolve();
+    h.ctx.tools.set({ ...h.ctx.tools.get(), tool: "pen" });
+    await Promise.resolve();
+    // no move yet: the circle is hidden, so the crosshair must show
+    expect(circleOf(surf).hidden).toBe(true);
+    expect(hasClass(surf, "imged-ink--ring")).toBe(false);
+    hoverAt(surf, 405, 300);
+    expect(circleOf(surf).hidden).toBe(false);
+    expect(hasClass(surf, "imged-ink--ring")).toBe(true);
+    h.handle.dispose();
+  });
+
+  it("a Brush key pressed over the stage from Select keeps the crosshair until the pointer moves", async () => {
+    const h = harness(project(), "select");
+    expect(h.surface()).toBeUndefined();
+    h.ctx.tools.set({ ...h.ctx.tools.get(), tool: "pen" });
+    await Promise.resolve();
+    const surf = h.surface()!;
+    expect(circleOf(surf).hidden).toBe(true);
+    expect(hasClass(surf, "imged-ink--ring")).toBe(false);
+    hoverAt(surf, 400, 300);
+    expect(hasClass(surf, "imged-ink--ring")).toBe(true);
+    h.handle.dispose();
+  });
+
+  it("a pointer leaving the surface takes the circle and the hidden system cursor with it", async () => {
+    const h = harness(project(), "eraser");
+    const surf = h.surface()!;
+    hoverAt(surf, 400, 300);
+    expect(hasClass(surf, "imged-ink--ring")).toBe(true);
+    surf.fire("pointerleave", {});
+    expect(circleOf(surf).hidden).toBe(true);
+    expect(hasClass(surf, "imged-ink--ring")).toBe(false);
     h.handle.dispose();
   });
 });

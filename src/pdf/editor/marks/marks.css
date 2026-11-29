@@ -147,7 +147,12 @@
 .pdfmk-cur-text .pdfv-page {
   cursor: text;
 }
+/* A brush or the eraser: the size circle is the pointer, but only while it
+   shows (pdfmk-ring, set by the controller); until then the crosshair. */
 .pdfmk-cur-brush .pdfv-page {
+  cursor: crosshair;
+}
+.pdfmk-cur-brush.pdfmk-ring .pdfv-page {
   cursor: none;
 }
 /* a drawing tool owns touch on the pages (the brush-size circle is the

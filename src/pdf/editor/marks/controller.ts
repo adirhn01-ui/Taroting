@@ -518,17 +518,32 @@ export function mountMarkTools(ctx: PdfEditorCtx, layer: MarkLayer): MarkTools {
     if (t !== "pen" && t !== "pencil" && t !== "marker" && t !== "eraser") return 0;
     return pdfRingCss(clampInkSize(s.sizes[t]), env.zoom());
   };
+  /** The system pointer gives way to the circle only while the circle shows
+   *  (marks.css), so a page never goes without a pointer: a tool key pressed
+   *  with the pointer resting keeps the crosshair until the first move.
+   *  Written only when it flips. */
+  let ringOn = false;
+  const setRing = (on: boolean): void => {
+    if (on === ringOn) return;
+    ringOn = on;
+    view.el.classList.toggle("pdfmk-ring", on);
+  };
+  const hideCursor = (): void => {
+    cursor.hide();
+    setRing(false);
+  };
   const onHover = (e: PointerEvent): void => {
     hoverX = e.clientX;
     hoverY = e.clientY;
     if (!view.clientToPage(e.clientX, e.clientY)) {
-      cursor.hide();
+      hideCursor();
       return;
     }
     shownD = diameter();
     cursor.place(e.clientX, e.clientY, shownD);
+    setRing(cursor.shown);
   };
-  const onLeave = (): void => cursor.hide();
+  const onLeave = (): void => hideCursor();
   /** A shown circle whose size changed with the pointer resting (a zoom,
    *  `[` / `]`, the panel's Size): one compare, a write only on a change. */
   const replaceCursor = (): void => {
@@ -537,6 +552,7 @@ export function mountMarkTools(ctx: PdfEditorCtx, layer: MarkLayer): MarkTools {
     if (d === shownD) return;
     shownD = d;
     cursor.place(hoverX, hoverY, d);
+    setRing(cursor.shown);
   };
   let unhover: (() => void) | null = null;
   const hoverCursor = (on: boolean): void => {
@@ -554,7 +570,7 @@ export function mountMarkTools(ctx: PdfEditorCtx, layer: MarkLayer): MarkTools {
     }
     unhover!();
     unhover = null;
-    cursor.hide();
+    hideCursor();
   };
   cleanup.push(() => hoverCursor(false));
 
