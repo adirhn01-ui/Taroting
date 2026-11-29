@@ -226,8 +226,8 @@ shipped on 2026-11-13 has more in it: the image editor's Text tool and
 styling part of a text, PDF projects started from PDFs and pictures
 together, picture pages resized and relinked, Arabic PDF text exported as text, the editor's new
 dragging over heavy recordings, and FFmpeg's libraries carried once, as
-separate files beside `ffmpeg.exe` and `ffprobe.exe`. The shipped build has
-not been measured with this method yet; its row is added when it is.
+separate files beside `ffmpeg.exe` and `ffprobe.exe`. The shipped build is
+measured in the 2026-11-29 section at the end of this page.
 
 Method, where it differs from the sections above:
 
@@ -329,4 +329,124 @@ of 10 MB early on and nothing measurable at the peak. The job itself is one
 `ffmpeg` process on its own queue, so it never delays a thumbnail, a remux or
 a repair. The shipped 0.9.5 makes the copy with the same recipe; its shared
 FFmpeg build was checked to write the same files, but this table was not
-measured again on it.
+measured again on it. The next section measures the shipped build's memory
+and CPU on this clip with the copy already made, in a later session whose
+figures are not comparable with these.
+
+## v0.9.5 as shipped, and v0.9.6 (2026-11-29)
+
+The 0.9.5 that shipped had not been measured: the 0.9.5 figures above are
+from a build made the day before. It is measured here beside 0.9.6, with
+0.9.4 as the link to the table above. The three are the portable builds from
+their release folders, in one scripted session, with the method and the three
+test files of the 2026-11-12 section (plus a three-page PDF for the PDF
+editor, below). WebView2 runtime 158.0.4370.45.
+
+**Read these numbers against each other, not against the tables above.** The
+machine had been running for eleven hours, other programs kept its
+processors partly busy for the whole session (a load of 36 to 59 % read at
+the start of each run), and the WebView2 runtime is one version newer. 0.9.4
+itself reads 24 ms from start to window here against 15 ms on 2026-11-12, and
+about 475 MB with the clip playing against about 425 MB. What this session
+answers is whether the three builds differ from one another. For that, every
+round runs all of them and the order is reversed each round; the memory
+rounds are ordered that way too this time. The one exception is the
+hand-off, where each build's three runs come one after another.
+
+| Metric | 0.9.4 | 0.9.5 | 0.9.6 | Verdict |
+|---|---|---|---|---|
+| Start → window, warm (median of 9) | 24.1 ms | 25.0 ms | 25.1 ms | parity |
+| Idle RAM, home screen (median of 3) | 364.5 MB | 361.8 MB | 363.3 MB | parity |
+| Idle CPU, home screen, 10 s | 0.00 s | 0.00 s | 0.00 s | parity |
+| Explorer launch → viewer on file, cold (median of 5) | 268.4 ms | 259.7 ms | 260.9 ms | parity |
+| File handed to a running instance (median of 3) | 30.7 ms | 30.6 ms | 30.7 ms | parity |
+| Viewer RAM, a 12 MP still (two runs) | 379.6 / 380.4 MB | 379.0 / 384.1 MB | 379.9 / 382.6 MB | parity |
+| Viewer RAM, the 1080p clip playing (two runs) | 479.1 / 470.8 MB | 486.1 / 480.2 MB | 480.2 / 482.5 MB | parity |
+
+Times in this session do not land on 15.6 ms ticks as they did on
+2026-11-12, so read a difference against the spread of single runs instead:
+the cold viewer launch ranged from 257 to 291 ms across the runs of the
+three builds, and the 8 ms between 0.9.4 and the other two is inside that.
+
+First launch of each build in the session, recorded apart from the medians:
+0.9.6 43 ms (this exe had never been started on the machine), 0.9.5 55 ms,
+0.9.4 41 ms.
+
+The 65 s, 63 Mbit/s recording in the viewer, two runs per build in the order
+0.9.5, 0.9.6, 0.9.6, 0.9.5. Its scrub copy was already in the cache, so no
+copy was made:
+
+| | 0.9.5 | 0.9.6 |
+|---|---|---|
+| RAM, 3 s after the title names the file | 572 / 570 MB | 579 / 579 MB |
+| RAM, at 10 s | 566 / 566 MB | 563 / 568 MB |
+| RAM, peak over the first 30 s | 593 / 593 MB | 599 / 593 MB |
+| App + WebView CPU, second 1 to second 30 | 7.4 / 2.5 s | 8.0 / 5.3 s |
+
+0.9.6 reads 7 to 9 MB higher three seconds in and the same at ten seconds.
+After that one of its two runs stays 6 to 7 MB higher (peak 599 against
+593 MB) and the other matches 0.9.5. The CPU figures dropped over the
+session, in the order the runs were made (7.4, 8.0, 5.3, 2.5 s), whichever
+build was on: the session, not the builds.
+
+### Each editor at rest (new in this run)
+
+0.9.6 changed the three editors and almost nothing on the home screen or in
+the viewer, so this run adds what the method did not have: each editor open
+on a temporary project and left alone. The file is opened the way Explorer
+opens it, with Settings → Opening files set to the editor for these launches
+(the setting was put back afterwards): the 1080p clip in the video editor,
+the 12 MP still in the image editor, a three-page text PDF in the PDF editor.
+Memory is read 8 s after the window appears and CPU over the next 10 s; the
+project is then closed untouched. A picture of the app's own window, taken
+once per editor and build, confirmed that the editor was showing.
+
+| Editor at rest | 0.9.5 | 0.9.6 | Verdict |
+|---|---|---|---|
+| Video editor, RAM (median of 8, range) | 488.6 MB (482.8 to 493.9) | 492.4 MB (485.4 to 495.7) | +0.8 %, see below |
+| Image editor, RAM (two runs) | 398.3 / 392.5 MB | 392.5 / 392.2 MB | parity |
+| PDF editor, RAM (two runs) | 399.6 / 404.1 MB | 401.1 / 400.6 MB | parity |
+| Video editor, idle CPU over 10 s (two runs) | 0.09 / 0.11 s | 0.05 / 0.08 s | parity |
+| Image editor, idle CPU over 10 s | 0.00 s | 0.03 s | parity |
+| PDF editor, idle CPU over 10 s | 0.00 s | 0.03 s | parity |
+
+In its first two runs per build the video editor read 9 MB higher in 0.9.6,
+so it was run six more times per build. Over all eight, 0.9.6 reads just
+under 4 MB higher at the median, while single runs of one build are spread
+over 10 MB: a difference at the edge of what eight runs can tell apart. The
+image and PDF editors, which gained more script than the video editor (see
+below), read level in their two runs each. At rest no editor uses more than
+about a tenth of a second of CPU over 10 s, in either version.
+
+What each screen loads at once, read from the built files the way
+`scripts/check-boot.mjs` reads them (minified script reached through static
+imports). 0.9.5's files were built again from the shipped source for this.
+Its start-up is 108.6 kB, not the 106 kB measured above on the 2026-11-12
+build, because the shipped 0.9.5 has more in it:
+
+| Script loaded at once | 0.9.5 | 0.9.6 |
+|---|---|---|
+| Start-up | 108.6 kB | 110.2 kB |
+| The viewer, on top of start-up | 40.8 kB | 40.8 kB |
+| A video project, on top of start-up | 207.8 kB | 225.1 kB |
+| An image project, on top of start-up | 417.1 kB | 455.3 kB |
+| A PDF project, on top of start-up | 458.4 kB | 518.0 kB |
+
+An image or PDF project also loads the video editor's file, which holds the
+code that reads a project and picks its editor; that was already so in
+0.9.5. pdf.js itself (431 kB, the same file in both versions) is fetched as
+soon as a PDF is shown and is not in these figures. The growth is the shared
+Brush panel, the colour button, the new shape options, page lists and
+cut-outs. The colour picker, the new page chooser and cut-out renderer, and
+the code that paints styled video text for export are fetched only when they
+are used.
+
+Every launch was closed the way a user closes it; none had to be ended and
+no marker was left. Settings and recents were backed up first and compared
+afterwards: the same, except the recents list's backup copy, which the editor
+launches rewrote while the list itself did not change. It was put back. The
+cache gained one thumbnail.
+
+0.9.5 as shipped stands where 0.9.4 stood, and 0.9.6 stands where 0.9.5
+stands: start-up, the home screen and the viewer are level, and the editors
+are level within one percent.
