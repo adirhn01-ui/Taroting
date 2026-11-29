@@ -73,6 +73,8 @@ export interface ColorButtonOptions {
   onPreview(hex: string): void;
   /** Once per finished gesture and once on close (Escape: the value it opened on). */
   onCommit(hex: string): void;
+  /** Escape, right before its closing commit (a row at "None" goes back to it). */
+  onCancel?(): void;
   /** Right before the picker shows (a panel holds its rebuilds from here). */
   onOpen?(): void;
   /** After the picker is gone, on every close path. */
@@ -84,7 +86,9 @@ export interface ColorButtonOptions {
   recent?: boolean;
   /** Inside a dialog: when the picker closes with focus lost to <body>, put
    *  it back on this button, or the dialog's Tab trap hears nothing. In the
-   *  editors the button is blurred instead (Space pans the canvas). */
+   *  editors a button clicked with the pointer is blurred instead (Space
+   *  pans the canvas); one opened from the keyboard always gets focus back,
+   *  as it had focus before. */
   returnFocus?: boolean;
   /** The toast's `op` when the picker chunk fails to load. */
   op: string;
@@ -133,6 +137,8 @@ export function mountColorButton(o: ColorButtonOptions): ColorButton {
   let last = "#000000";
   /** true only inside dropPreview(): the closing commit keeps `committed` */
   let dropping = false;
+  /** this open came from Enter / Space on the button (a click with detail 0) */
+  let viaKeys = false;
 
   const fallback = (): string => normalizeHexColor(o.defaultValue, "#000000");
   /** what read() says, validated: the face never receives an unchecked string */
@@ -170,6 +176,7 @@ export function mountColorButton(o: ColorButtonOptions): ColorButton {
           paint(last);
           o.onCommit(last);
         },
+        onCancel: () => o.onCancel?.(),
         onClose: () => {
           handle = null;
           el.setAttribute("aria-expanded", "false");
@@ -179,7 +186,7 @@ export function mountColorButton(o: ColorButtonOptions): ColorButton {
           if (o.recent && last !== opened) pushRecentColor(last);
           o.onClose?.();
           paint(shown());
-          if (o.returnFocus && el.isConnected !== false) {
+          if ((o.returnFocus || viaKeys) && el.isConnected !== false) {
             const active = document.activeElement;
             // `!active`: the test fakes' documents have no activeElement at all
             if (!active || active === document.body) el.focus({ preventScroll: true });
@@ -204,6 +211,7 @@ export function mountColorButton(o: ColorButtonOptions): ColorButton {
       return;
     }
     if (loading || disposed || el.disabled) return;
+    viaKeys = (e as MouseEvent).detail === 0;
     loading = true;
     import("./color-picker")
       .then(({ openColorPicker }) => {

@@ -282,7 +282,41 @@ export async function runBlocks(ctx: Wave1Ctx): Promise<void> {
         JSON.stringify(settingsStore.get().inkColors ?? []) === JSON.stringify(inkBefore),
         `Escape changed the recent colors to ${JSON.stringify(settingsStore.get().inkColors)}`,
       );
-      return `previewed ${PREVIEW} on the rendered text, Escape → ${rgb(START)} again, 0 steps, recents unchanged — ${ms(t0)}`;
+
+      // A Fill at None: previews that end back ON the colour the picker
+      // opened with, then Escape. Only the picker itself knows that was a
+      // cancel, so this goes through the real one: the box has no fill again.
+      const bgOf = (): string | undefined => {
+        const a = (d.session.project.pdf?.annots[key] ?? []).find((x) => x.id === MARK_ID);
+        return a && a.t === "text" ? a.bg : undefined;
+      };
+      const fillBtn = await until(
+        () =>
+          Array.from(document.querySelectorAll<HTMLButtonElement>("#pdfed-inspector .colorbtn")).find(
+            (b) => rendered(b) && (b.getAttribute("aria-label") ?? "").startsWith("Text box fill"),
+          ) ?? null,
+        2_000,
+        () => "the Text box fill button of the selected box",
+      );
+      const fillCaption = (): string => {
+        const b = Array.from(document.querySelectorAll<HTMLButtonElement>("#pdfed-inspector .colorbtn")).find((x) => (x.getAttribute("aria-label") ?? "").startsWith("Text box fill"));
+        return b?.querySelector(".colorbtn__hex")?.textContent ?? "";
+      };
+      assert(bgOf() === undefined && fillCaption() === "None", `the box starts with fill ${bgOf()} and the button reads "${fillCaption()}", not None`);
+      const fill = await openPicker(fillBtn);
+      const openedOn = fill.hex.value;
+      assert(/^#[0-9a-f]{6}$/.test(openedOn) && openedOn !== PREVIEW, `the Fill picker opened on "${openedOn}"`);
+      typeHex(fill.hex, PREVIEW);
+      await until(() => (bgOf() === PREVIEW ? true : null), 1_500, () => `the previewed fill ${PREVIEW} (it is ${bgOf()})`);
+      typeHex(fill.hex, openedOn);
+      await until(() => (bgOf() === openedOn ? true : null), 1_500, () => `the fill previewed back on ${openedOn} (it is ${bgOf()})`);
+      fill.hex.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true, cancelable: true }));
+      await frames(2);
+      assert(!$(".cp"), "Escape left the Fill picker on screen");
+      await until(() => (bgOf() === undefined ? true : null), 1_500, () => `the fill back at None after Escape (it is ${bgOf()})`);
+      await until(() => (fillCaption() === "None" ? true : null), 1_000, () => `the Fill button reading None after Escape (it reads "${fillCaption()}")`);
+      assert(undoDepth(d.session) === depth0, `the cancelled Fill left ${undoDepth(d.session) - depth0} history step(s)`);
+      return `previewed ${PREVIEW} on the rendered text, Escape → ${rgb(START)} again, 0 steps, recents unchanged; a Fill at None previewed to ${PREVIEW} and back to ${openedOn}, Escape → None, 0 steps — ${ms(t0)}`;
     } finally {
       await backHome();
       if (JSON.stringify(settingsStore.get().inkColors ?? []) !== JSON.stringify(inkBefore)) await updateSettings({ inkColors: inkBefore }).catch(() => {});

@@ -48,6 +48,24 @@ export function selectedMarks(p: ProjectFile, sel: readonly SelRef[]): { key: st
   return out;
 }
 
+/** selectedMarks' marks, resolved again only when the project or the
+ *  selection is a different object: both are replaced, never changed in
+ *  place, so one panel sync (a frame of a drag) scans the page once. The
+ *  array returned is shared between calls: read it, never change it. */
+export function selectionMemo(): (p: ProjectFile, sel: readonly SelRef[]) => readonly PdfAnnot[] {
+  let lp: ProjectFile | null = null;
+  let ls: readonly SelRef[] | null = null;
+  let out: readonly PdfAnnot[] = [];
+  return (p, sel) => {
+    if (p !== lp || sel !== ls) {
+      lp = p;
+      ls = sel;
+      out = selectedMarks(p, sel).map((m) => m.a);
+    }
+    return out;
+  };
+}
+
 /** The selection's handle box: every selected mark on ONE page and none of
  *  them a highlight (those follow the text they mark); else null. */
 export function handleBox(p: ProjectFile, sel: readonly SelRef[]): { key: string; box: Box } | null {

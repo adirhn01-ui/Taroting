@@ -173,6 +173,9 @@ export interface ColorPickerOptions {
   /** Once per completed gesture, and once more when the popover closes.
    *  Persist here. On Escape this fires with the value the popover opened on. */
   onCommit(hex: string): void;
+  /** Escape only, right before its closing commit: the value it opened on
+   *  then says nothing about whether the person cancelled. */
+  onCancel?(): void;
   /** After the popover has been removed, on every close path. */
   onClose?(): void;
 }
@@ -614,6 +617,7 @@ export function openColorPicker(opts: ColorPickerOptions): ColorPickerHandle {
     releaseKeys();
     el.remove();
     // Escape is a real cancel: the value the popover opened on wins.
+    if (cancel) opts.onCancel?.();
     opts.onCommit(cancel ? initial : current());
     opts.onClose?.();
   }

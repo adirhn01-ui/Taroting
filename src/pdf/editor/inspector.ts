@@ -37,6 +37,7 @@ import "./marks/marks.css";
 import type { ActionId, FontFamily, FontId, InkKind, PdfAnnot, ProjectFile, ShapeKind } from "../../core/types";
 import { isFontId, isLegacyFont } from "../../core/font-id";
 import { mountFontPicker, onFontsChanged } from "../../fonts";
+import { registerBeforeClose } from "../../core/app-close";
 import { normalizeHexColor, settingsStore } from "../../core/session";
 import { ROUND_FRACTION, fillable } from "../../core/shape-look";
 import { inkPresets, mountColorButton, pushRecentColor } from "../../ui/color-button";
@@ -68,7 +69,7 @@ import { CLEAR_FORM_LABEL, FILL_FORMS_LABEL, FORMS_TIP, NO_FIELDS_NOTE, clearFor
 import { sameEdit } from "./marks/env";
 import { FONT_MIN, clampFont, clampWidthPt, frameOf, withFrameH } from "./marks/geom";
 import { textBoxHeight, textFaces } from "./marks/render";
-import { selectedMarks } from "./marks/select";
+import { selectedMarks, selectionMemo } from "./marks/select";
 
 /* ------------------------------------------------------------------ */
 /* Pure rules                                                          */
@@ -533,9 +534,12 @@ export const inspectorPart: PdfEditorPart = (ctx: PdfEditorCtx, hosts) => {
   /** the text box open for typing, if any */
   const editing = () => ctx.textEdit.get();
   const draftOf = (): Extract<PdfAnnot, { t: "text" }> | null => editing()?.draft ?? null;
-  const marks = (): PdfAnnot[] => {
+  const resolveSel = selectionMemo();
+  /** shared between reads (the project and the selection are replaced, never
+   *  changed in place): read it, never change it */
+  const marks = (): readonly PdfAnnot[] => {
     const d = draftOf();
-    return d ? [d] : selectedMarks(session.project, sel()).map((m) => m.a);
+    return d ? [d] : resolveSel(session.project, sel());
   };
 
   /* ---------- writing the marks (or the open box's draft) ---------- */
@@ -703,18 +707,26 @@ export const inspectorPart: PdfEditorPart = (ctx: PdfEditorCtx, hosts) => {
     }
     // The hex code, the eyedropper and every other colour sit behind one
     // button that shows the code itself (src/ui/color-button.ts).
-    // Opened on "None", the picker shows the fallback colour. Escape closes
-    // it putting back the value it opened on — the fallback — while the
-    // colour last shown was another: that is a cancel, so the row goes back
-    // to None (previews never committed are dropped with no step; a colour a
-    // pick inside the picker already landed is taken off again). Closed
-    // untouched it is no pick either. Done on a colour shown last keeps it,
-    // the fallback included.
+    // Opened on "None", the picker shows the fallback colour. Escape is a
+    // cancel, which the picker says itself (its closing commit carries the
+    // fallback either way), so the row goes back to None: previews never
+    // committed are dropped with no step; a colour a pick inside the picker
+    // already landed is taken off again. Closed untouched it is no pick
+    // either. Done on a colour shown last keeps it, the fallback included.
     let openedNone = false;
     let openHex = "";
-    let seen = "";
     let previewed = false;
     let landed = false;
+    let cancelled = false;
+    // A preview lives in the project itself, and the window's close saves
+    // the project without disposing this panel: while the picker is up, a
+    // close first drops the preview back to the last finished pick (a row
+    // opened on None with nothing landed goes back to None).
+    let unregClose: (() => void) | null = null;
+    const dropClose = (): void => {
+      unregClose?.();
+      unregClose = null;
+    };
     const custom = mountColorButton({
       // read at every paint and open: a caller's label may follow its state
       get label() {
@@ -727,34 +739,39 @@ export const inspectorPart: PdfEditorPart = (ctx: PdfEditorCtx, hosts) => {
       onOpen: () => {
         openedNone = none?.read() === true;
         openHex = normalizeHexColor(t.fallback, "#000000");
-        seen = openHex;
         previewed = false;
         landed = false;
+        cancelled = false;
+        dropClose();
+        unregClose = registerBeforeClose(() => {
+          if (!landed) cancelled = true;
+          custom.dropPreview();
+        });
         t.open?.();
       },
       onPreview: (hex) => {
         previewed = true;
-        seen = normalizeHexColor(hex, openHex);
         t.preview(hex);
       },
       onCommit: (hex) => {
         // the picker takes its element away before its closing commit
         const closing = typeof document.querySelector === "function" && document.querySelector(".cp") === null;
         const c = normalizeHexColor(hex, openHex);
-        if (none && openedNone && closing && c === openHex && (seen !== openHex || !(previewed || landed))) {
+        if (none && openedNone && closing && (cancelled || (c === openHex && !(previewed || landed)))) {
           t.revert?.();
           t.end();
           if (!none.read() && (landed || previewed)) none.pick();
           return;
         }
-        if (!closing) {
-          landed = true;
-          seen = c;
-        }
+        if (!closing) landed = true;
         t.preview(hex);
         t.end();
       },
+      onCancel: () => {
+        cancelled = true;
+      },
       onClose: () => {
+        dropClose();
         openedNone = false;
         t.end();
         t.closed?.();
@@ -762,6 +779,7 @@ export const inspectorPart: PdfEditorPart = (ctx: PdfEditorCtx, hosts) => {
       registerOverlay: (close) => ctx.registerOverlay(close),
       op: "PDF editor",
     });
+    // dispose closes an open picker, and its onClose drops the close task
     cleanup.push(() => custom.dispose());
     wrap.appendChild(custom.el);
     // The group and its button are named by a label that may follow state
@@ -906,7 +924,7 @@ export const inspectorPart: PdfEditorPart = (ctx: PdfEditorCtx, hosts) => {
 
   /* ---------- panels ---------- */
 
-  function buildMarks(list: PdfAnnot[]): void {
+  function buildMarks(list: readonly PdfAnnot[]): void {
     const header = el("div", "insp-header");
     const name = el("div", "insp-header__name");
     watch(() => selectionLabel(marks()), (v) => (name.textContent = v));
@@ -923,6 +941,14 @@ export const inspectorPart: PdfEditorPart = (ctx: PdfEditorCtx, hosts) => {
 
     const style = section("Style");
     let any = false;
+    // Built first, placed after: a selected ink or shape mark shows its rows
+    // in the order of the Brush and Shapes panels it was drawn with (Size,
+    // Opacity, Color, Fill); every other mark keeps Color first, as the Text
+    // tool does.
+    let colorField: HTMLElement | null = null;
+    let fillField: HTMLElement | null = null;
+    let sizeField: HTMLElement | null = null;
+    let opacityField: HTMLElement | null = null;
     if (list.some(hasColor)) {
       any = true;
       const g = gestures.gesture();
@@ -936,34 +962,32 @@ export const inspectorPart: PdfEditorPart = (ctx: PdfEditorCtx, hosts) => {
         return e ? `${e.key}|${e.id}` : null;
       };
       const partLost = (): boolean => heldPart !== null && partKey() !== heldPart;
-      style.appendChild(
-        field(
-          "Color",
-          colorRow({
-            label: "Mark color",
-            fallback: "#000000",
-            read: () => rangeStyle()?.c ?? first((a) => ("c" in a ? a.c : undefined), "#000000"),
-            commit: (hex) => commitMarks({ c: normalizeHexColor(hex, "#000000") }),
-            preview: (hex) => {
-              if (partLost()) {
-                last = null;
-                return;
-              }
-              last = { c: normalizeHexColor(hex, "#000000") };
-              liveWrite(g, last);
-            },
-            end: () => {
-              endWrite(g, last);
+      colorField = field(
+        "Color",
+        colorRow({
+          label: "Mark color",
+          fallback: "#000000",
+          read: () => rangeStyle()?.c ?? first((a) => ("c" in a ? a.c : undefined), "#000000"),
+          commit: (hex) => commitMarks({ c: normalizeHexColor(hex, "#000000") }),
+          preview: (hex) => {
+            if (partLost()) {
               last = null;
-            },
-            open: () => {
-              heldPart = partKey();
-            },
-            closed: () => {
-              heldPart = null;
-            },
-          }),
-        ),
+              return;
+            }
+            last = { c: normalizeHexColor(hex, "#000000") };
+            liveWrite(g, last);
+          },
+          end: () => {
+            endWrite(g, last);
+            last = null;
+          },
+          open: () => {
+            heldPart = partKey();
+          },
+          closed: () => {
+            heldPart = null;
+          },
+        }),
       );
     }
     if (list.some(isShape)) {
@@ -981,26 +1005,24 @@ export const inspectorPart: PdfEditorPart = (ctx: PdfEditorCtx, hosts) => {
           const s = sel();
           session.commit((p) => shapeLookSelected(p, s, { f }));
         };
-        style.appendChild(
-          field(
-            "Fill",
-            colorRow({
-              label: "Fill color",
-              fallback: "#ffffff",
-              read: () => fillOf() ?? "#ffffff",
-              commit: (hex) => {
-                const c = normalizeHexColor(hex, "");
-                if (c) land(c);
-              },
-              preview: (hex) => {
-                const c = normalizeHexColor(hex, "");
-                if (c) g.write((base) => session.replace(shapeLookSelected(base, sel(), { f: c })));
-              },
-              end: () => g.commit(),
-              revert: () => g.cancel((b) => session.replace(b, { edit: false })),
-              none: { read: () => fillOf() === undefined, pick: () => land(null) },
-            }),
-          ),
+        fillField = field(
+          "Fill",
+          colorRow({
+            label: "Fill color",
+            fallback: "#ffffff",
+            read: () => fillOf() ?? "#ffffff",
+            commit: (hex) => {
+              const c = normalizeHexColor(hex, "");
+              if (c) land(c);
+            },
+            preview: (hex) => {
+              const c = normalizeHexColor(hex, "");
+              if (c) g.write((base) => session.replace(shapeLookSelected(base, sel(), { f: c })));
+            },
+            end: () => g.commit(),
+            revert: () => g.cancel((b) => session.replace(b, { edit: false })),
+            none: { read: () => fillOf() === undefined, pick: () => land(null) },
+          }),
         );
       }
     }
@@ -1023,26 +1045,26 @@ export const inspectorPart: PdfEditorPart = (ctx: PdfEditorCtx, hosts) => {
         hold: () => g.hold(),
       });
       inkControl(size);
-      style.appendChild(field("Size", size.el));
+      sizeField = field("Size", size.el);
     }
     if (list.some(hasOpacity)) {
       any = true;
-      style.appendChild(
-        field(
+      opacityField = field(
+        "Opacity",
+        markSlider(
           "Opacity",
-          markSlider(
-            "Opacity",
-            // 1 %, as the Brush: a mark at 0 would draw nothing and read as lost
-            1,
-            100,
-            1,
-            "%",
-            () => Math.round(first((a) => (hasOpacity(a) ? markOpacity(a) : undefined), 1) * 100),
-            (v) => ({ o: clampBrushOpacity(v / 100) }),
-          ),
+          // 1 %, as the Brush: a mark at 0 would draw nothing and read as lost
+          1,
+          100,
+          1,
+          "%",
+          () => Math.round(first((a) => (hasOpacity(a) ? markOpacity(a) : undefined), 1) * 100),
+          (v) => ({ o: clampBrushOpacity(v / 100) }),
         ),
       );
     }
+    const order = sizeField ? [sizeField, opacityField, colorField, fillField] : [colorField, fillField, opacityField];
+    for (const f of order) if (f) style.appendChild(f);
     if (list.some(isShape)) {
       any = true;
       const more = mountMore();

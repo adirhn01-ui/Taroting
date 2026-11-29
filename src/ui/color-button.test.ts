@@ -18,6 +18,7 @@ interface PickerOpts {
   presets?: readonly string[];
   onPreview(h: string): void;
   onCommit(h: string): void;
+  onCancel?(): void;
   onClose?(): void;
 }
 interface Rec {
@@ -40,6 +41,7 @@ vi.mock("./color-picker", () => ({
     const dismiss = (cancel: boolean): void => {
       if (!rec.open) return;
       rec.open = false;
+      if (cancel) opts.onCancel?.();
       opts.onCommit(cancel ? opts.value : cur);
       opts.onClose?.();
     };
@@ -254,6 +256,58 @@ describe("the colour button", () => {
     r = await openIt(b.el);
     r.done();
     expect(doc.activeElement).toBe(doc.body);
+  });
+
+  it("an open from the keyboard puts focus back on the button even without returnFocus; a pointer open does not", async () => {
+    const { el } = mount();
+    // the real picker moves focus into its hex field and takes it away with itself
+    const intoPicker = (): void => {
+      doc.activeElement = doc.body;
+    };
+    el.focus();
+    el.click(0);
+    await flush();
+    let r = pk.list[pk.list.length - 1]!;
+    intoPicker();
+    r.done();
+    expect(doc.activeElement).toBe(el);
+    el.click(0);
+    await flush();
+    r = pk.list[pk.list.length - 1]!;
+    intoPicker();
+    r.escape();
+    expect(doc.activeElement).toBe(el);
+    // a close that already moved focus somewhere real is left alone
+    const other = doc.createElement("button");
+    doc.body.appendChild(other);
+    el.click(0);
+    await flush();
+    r = pk.list[pk.list.length - 1]!;
+    other.focus();
+    r.done();
+    expect(doc.activeElement).toBe(other);
+    // the pointer: the button is blurred and stays so (Space pans the canvas)
+    el.focus();
+    r = await openIt(el);
+    r.done();
+    expect(doc.activeElement).toBe(doc.body);
+  });
+
+  it("onCancel runs on Escape only, before its closing commit; never on Done, close or dropPreview", async () => {
+    const order: string[] = [];
+    const { el, b } = mount({ onCancel: () => order.push("cancel"), onCommit: (h) => order.push(`commit ${h}`) });
+    let r = await openIt(el);
+    r.preview("#ff0000");
+    r.escape();
+    expect(order).toEqual(["cancel", "commit #12ab34"]);
+    order.length = 0;
+    r = await openIt(el);
+    r.done();
+    r = await openIt(el);
+    b.close();
+    r = await openIt(el);
+    b.dropPreview();
+    expect(order).not.toContain("cancel");
   });
 
   it("setDisabled greys it out with a reason and closes an open picker; enabling restores the title", async () => {

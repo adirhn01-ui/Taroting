@@ -31,6 +31,7 @@ interface PickerOpts {
   label: string;
   onPreview(h: string): void;
   onCommit(h: string): void;
+  onCancel?(): void;
   onClose?(): void;
 }
 interface Rec {
@@ -53,6 +54,7 @@ vi.mock("../../../ui/color-picker", () => ({
       if (!rec.open) return;
       rec.open = false;
       el.remove();
+      if (cancel) opts.onCancel?.();
       opts.onCommit(cancel ? opts.value : cur);
       opts.onClose?.();
     };
@@ -74,6 +76,22 @@ vi.mock("../../../ui/color-picker", () => ({
     return { close: () => dismiss(false) };
   },
 }));
+
+// the window's close: what the panel asks to run before it decides anything
+const closing = vi.hoisted(() => new Set<() => void>());
+vi.mock("../../../core/app-close", async (orig) => ({
+  ...(await orig<typeof import("../../../core/app-close")>()),
+  registerBeforeClose: (task: () => void) => {
+    const entry = (): void => task();
+    closing.add(entry);
+    return () => {
+      closing.delete(entry);
+    };
+  },
+}));
+const runBeforeClose = (): void => {
+  for (const t of [...closing]) t();
+};
 
 const { settingsStore } = await import("../../../core/session");
 const { inspectorPart, inkPresets, withRecent, patchFor, HIGHLIGHT_NOTE, PART_ERASE_NOTE, CUT_NOTE, CUT_TIP } = await import("../inspector");
@@ -137,6 +155,7 @@ const moreBody = (): FakeElement => host().querySelector(".ink-more__body")!;
 
 beforeEach(() => {
   pk.list = [];
+  closing.clear();
   settingsStore.set({ ...DEFAULT_SETTINGS, inkColors: [] });
 });
 afterEach(() => {
@@ -474,6 +493,18 @@ describe("selected marks: Size, Fill, More, the header", () => {
     expect(kit.session.history[0]!.pdf!.annots.P1![0]).toBe(rect);
   });
 
+  it("a selected ink or shape mark: Size, Opacity, Color (and Fill), as the Brush and Shapes panels; a text box keeps Color first", async () => {
+    await mount([ink, rect, text]);
+    await select("i");
+    expect(fieldLabels(host())).toEqual(["Size", "Opacity", "Color"]);
+    await select("r");
+    // the Shapes panel's order without its Shape choice
+    expect(fieldLabels(host())).toEqual(["Size", "Opacity", "Color", "Fill", "Dashed line", "Rounded corners"]);
+    await select("t");
+    const style = host().querySelectorAll(".insp-section").find((x) => x.children[0]!.textContent === "Style")!;
+    expect(fieldLabels(style)).toEqual(["Color", "Opacity"]);
+  });
+
   it("a line: no Fill and no Rounded corners, but Dashed line", async () => {
     await mount([line]);
     await select("l");
@@ -601,6 +632,92 @@ describe("colour pickers on a row at None, and on a selected part", () => {
     r.escape();
     await kit.flush();
     expect("bg" in markOf("t")).toBe(false);
+  });
+
+  it("a text box Fill at None: previews that end on the fallback white, then Escape: None again, no step", async () => {
+    await mount([text]);
+    await select("t");
+    const r = await openPicker(colorBtn("Text box fill"));
+    r.preview("#ff0000");
+    r.preview("#ffffff");
+    expect((markOf("t") as Text).bg).toBe("#ffffff");
+    r.escape();
+    await kit.flush();
+    expect(markOf("t")).toBe(text);
+    expect(kit.session.steps).toBe(0);
+    expect(colorBtn("Text box fill").querySelector(".colorbtn__hex")!.textContent).toBe("None");
+  });
+
+  it("a pick of the fallback white that landed, then Escape: back to None", async () => {
+    await mount([text]);
+    await select("t");
+    const r = await openPicker(colorBtn("Text box fill"));
+    r.commit("#ffffff");
+    expect((markOf("t") as Text).bg).toBe("#ffffff");
+    r.escape();
+    await kit.flush();
+    expect("bg" in markOf("t")).toBe(false);
+  });
+
+  it("Done on the fallback white after previews keeps white, one step", async () => {
+    await mount([text]);
+    await select("t");
+    const r = await openPicker(colorBtn("Text box fill"));
+    r.preview("#ff0000");
+    r.preview("#ffffff");
+    r.done();
+    await kit.flush();
+    expect((markOf("t") as Text).bg).toBe("#ffffff");
+    expect(kit.session.steps).toBe(1);
+  });
+
+  it("the window's close drops a Fill preview: the colour it had, the picker shut, no step, nothing left registered", async () => {
+    const filled: PdfAnnot = { ...(rect as object), f: "#112233" } as PdfAnnot;
+    await mount([filled]);
+    await select("r");
+    expect(closing.size).toBe(0);
+    const r = await openPicker(colorBtn("Fill color"));
+    expect(closing.size).toBe(1);
+    r.preview("#ff0000");
+    expect((markOf("r") as { f?: string }).f).toBe("#ff0000");
+    runBeforeClose();
+    expect(r.open).toBe(false);
+    expect((markOf("r") as { f?: string }).f).toBe("#112233");
+    expect(kit.session.steps).toBe(0);
+    expect(closing.size).toBe(0);
+  });
+
+  it("the window's close drops a Fill preview opened on None: no fill again; a colour picked first is kept", async () => {
+    await mount([rect]);
+    await select("r");
+    let r = await openPicker(colorBtn("Fill color"));
+    r.preview("#ff0000");
+    runBeforeClose();
+    expect(r.open).toBe(false);
+    expect(markOf("r")).toBe(rect);
+    expect(kit.session.steps).toBe(0);
+    r = await openPicker(colorBtn("Fill color"));
+    r.commit("#00ff00");
+    r.preview("#0000ff");
+    runBeforeClose();
+    expect((markOf("r") as { f?: string }).f).toBe("#00ff00");
+    expect(kit.session.steps).toBe(1);
+    expect(closing.size).toBe(0);
+  });
+
+  it("a Mark color preview is dropped by the window's close too; a disposed panel leaves no close task", async () => {
+    await mount([ink]);
+    await select("i");
+    const r = await openPicker(colorBtn("Mark color"));
+    r.preview("#ff0000");
+    expect((markOf("i") as Ink).c).toBe("#ff0000");
+    runBeforeClose();
+    expect((markOf("i") as Ink).c).toBe("#000000");
+    expect(kit.session.steps).toBe(0);
+    await openPicker(colorBtn("Mark color"));
+    expect(closing.size).toBe(1);
+    part.dispose();
+    expect(closing.size).toBe(0);
   });
 
   it("a shape's Fill and the Text tool's Fill at None: Escape after previews is None again", async () => {
