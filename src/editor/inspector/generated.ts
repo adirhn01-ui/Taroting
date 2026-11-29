@@ -383,7 +383,14 @@ function buildText(
         // once per colour: the picker's closing re-commit of the same pick
         // (landed, still waiting for a font, or refused at the cap) adds
         // nothing and says nothing twice
-        if (hex === partPick || hex === partStyle()?.c) return;
+        if (hex === partPick) return;
+        // The button shows a mixed part's first colour, so a pick of exactly
+        // that colour still colours the rest (on a part already all that
+        // colour it lands nothing). Only the closing re-commit of the shown
+        // colour, Done or Escape with no pick, must not: the picker takes its
+        // element away before that commit.
+        const closing = typeof document.querySelector === "function" && document.querySelector(".cp") === null;
+        if (closing && hex === partStyle()?.c) return;
         partPick = hex;
         styleBy(() => ({}), () => ({ c: hex }));
         return;
@@ -601,6 +608,12 @@ function buildText(
     syncPart();
   });
   wholeBtn.addEventListener("click", () => {
+    // The same as clicking in the field without selecting: the caret
+    // collapses (so a keyup back in the field cannot hold the part again)
+    // and focus goes to the field before this button's row hides.
+    const end = textarea.selectionEnd;
+    if (typeof end === "number") textarea.setSelectionRange(end, end);
+    if (document.activeElement === wholeBtn) textarea.focus({ preventScroll: true });
     held = null;
     syncPart();
   });

@@ -40,6 +40,7 @@ vi.mock("../../ui/color-picker", () => ({
       },
       done() {
         if (!rec.open) return;
+        // as the real picker: its element goes before the closing commit
         rec.open = false;
         opts.onCommit(cur);
         opts.onClose?.();
@@ -92,6 +93,12 @@ const gen = (over: Partial<TextGen> = {}): TextGen => ({
 
 function mount(g: TextGen) {
   const { doc } = fakeDocument();
+  // `.cp` is the open picker's element: there while a picker is open, gone
+  // (null) from the moment it starts closing
+  const cpEl = new FakeEl("div");
+  const query = doc.querySelector.bind(doc);
+  (doc as unknown as { querySelector(sel: string): FakeEl | null }).querySelector = (sel: string) =>
+    sel === ".cp" ? (pk.list.some((r) => r.open) ? cpEl : null) : query(sel);
   vi.stubGlobal("document", doc);
   const made = addGeneratedMedia(createProject("t"), g, 2, 2, "Text");
   const id = made.media.id;
@@ -350,6 +357,60 @@ describe("a held part", () => {
     expect(t.genNow().color).toBe("#00aaff");
     expect("runs" in t.genNow()).toBe(false);
     expect(t.build().partRow.style.display).toBe("none");
+  });
+
+  it("picking a mixed part's first colour makes the whole part that colour, as one step", async () => {
+    // red, the text's own white, then blue: the button shows the first, red
+    const t = mount(gen({ runs: [{ s: 0, e: 5, c: "#ff0000" }, { s: 6, e: 11, c: "#0000ff" }] }));
+    const ui = t.build();
+    ui.select(0, 11);
+    expect(ui.caption()).toBe("#ff0000");
+    const p = await ui.openColor();
+    p.commit("#ff0000");
+    p.done();
+    expect(t.history).toHaveLength(1);
+    expect(t.genNow().color).toBe("#ffffff");
+    expect(t.genNow().runs).toEqual([{ s: 0, e: 11, c: "#ff0000" }]);
+  });
+
+  it("opening and closing on a mixed part without a pick changes nothing", async () => {
+    const t = mount(gen({ runs: [{ s: 0, e: 5, c: "#ff0000" }, { s: 6, e: 11, c: "#0000ff" }] }));
+    const ui = t.build();
+    ui.select(0, 11);
+    const p = await ui.openColor();
+    p.done();
+    expect(t.history).toHaveLength(0);
+  });
+
+  it("picking the colour a part already has all over adds no step", async () => {
+    const t = mount(gen({ runs: [{ s: 6, e: 11, c: "#ff3300" }] }));
+    const ui = t.build();
+    ui.select(6, 11);
+    const p = await ui.openColor();
+    p.commit("#ff3300");
+    p.done();
+    expect(t.history).toHaveLength(0);
+  });
+
+  it("Whole text puts focus and a collapsed caret in the field: a keyup there holds no part again", () => {
+    const t = mount(gen());
+    const ui = t.build();
+    ui.select(6, 11);
+    const doc = globalThis.document as unknown as { activeElement: unknown };
+    const btn = ui.whole();
+    // a pressed button has focus (by keyboard, and by mouse in Chromium)
+    doc.activeElement = btn;
+    ui.textarea.focus = () => void (doc.activeElement = ui.textarea);
+    btn.fire("click");
+    expect(doc.activeElement).toBe(ui.textarea);
+    expect(ui.textarea.selectionStart).toBe(ui.textarea.selectionEnd);
+    expect(ui.partRow.style.display).toBe("none");
+    ui.textarea.fire("keyup");
+    expect(ui.partRow.style.display).toBe("none");
+    ui.size.value = "50";
+    ui.size.fire("change");
+    expect(t.genNow().sizePx).toBe(50);
+    expect("runs" in t.genNow()).toBe(false);
   });
 
   it("typing drops the part: the next change is the whole text's", () => {
