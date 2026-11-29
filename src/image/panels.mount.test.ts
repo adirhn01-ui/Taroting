@@ -464,10 +464,12 @@ describe("the image editor's panel toggles", () => {
     m.key("F4");
     expect(doc.activeElement).toBe(m.$("#imged-layers-toggle"));
     inInspector.focus();
-    // A pointer press on the toggle: its own click blurs it, then the
-    // collapse hands focus to it, out of the vanishing panel.
+    // A pointer press on the toggle: the collapse hands focus to it, out of
+    // the vanishing panel, then its own click blurs it, so the next Space
+    // pans instead of pressing the handle again.
     m.$("#imged-insp-toggle").press();
-    expect(doc.activeElement).toBe(m.$("#imged-insp-toggle"));
+    expect(collapsed(m).inspector).toBe(true);
+    expect(doc.activeElement).toBeNull();
     // Opening moves nothing.
     const outside = new El("button");
     outside.focus();

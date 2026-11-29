@@ -4,6 +4,7 @@ import { Store } from "../core/store";
 import { DEFAULT_SETTINGS } from "../core/types";
 import { settingsStore } from "../core/session";
 import { createToolStore } from "./tool-state";
+import { blockShortcuts, shortcutsBlocked } from "../core/shortcuts";
 
 const target = vi.hoisted(() => ({ create: true }));
 vi.mock("./layers", () => ({
@@ -501,6 +502,134 @@ describe("the Brush button (0.9.6)", () => {
     flyout.fire("keydown", key("Escape", more));
     expect(flyout.hidden).toBe(true);
     t.handle.dispose();
+  });
+
+  describe("Escape after a mouse click blurred a pop-up control", () => {
+    /** A document that keeps its keydown listeners by phase and delivers a
+     *  key the way a browser does: capture first, then (unless stopped) the
+     *  bubble listeners. Focus is on the page itself (activeElement = body). */
+    const docWithKeys = () => {
+      const body = new El("body");
+      const capture = new Set<Handler>();
+      const bubble = new Set<Handler>();
+      const doc = {
+        createElement: (t: string) => new El(t),
+        body,
+        activeElement: body as El | null,
+        addEventListener: (t: string, fn: Handler, cap?: boolean) => {
+          if (t === "keydown") (cap ? capture : bubble).add(fn);
+        },
+        removeEventListener: (t: string, fn: Handler, cap?: boolean) => {
+          if (t === "keydown") (cap ? capture : bubble).delete(fn);
+        },
+      };
+      vi.stubGlobal("document", doc);
+      const press = (k: string) => {
+        let stopped = false;
+        let prevented = false;
+        const e = {
+          key: k,
+          target: body,
+          repeat: false,
+          get defaultPrevented() {
+            return prevented;
+          },
+          preventDefault() {
+            prevented = true;
+          },
+          stopPropagation() {
+            stopped = true;
+          },
+        };
+        for (const fn of [...capture]) fn(e);
+        if (!stopped) for (const fn of [...bubble]) fn(e);
+        return e;
+      };
+      return { doc, body, capture, bubble, press };
+    };
+
+    const openOnPen = async () => {
+      const d = docWithKeys();
+      const t = mount();
+      t.tools.set({ ...t.tools.get(), tool: "pen" });
+      await flush();
+      const sizeBtn = t.byClass("imged-brush__btn");
+      let focused = 0;
+      sizeBtn.focus = () => {
+        focused++;
+        d.doc.activeElement = sizeBtn;
+      };
+      sizeBtn.fire("click");
+      const flyout = t.byClass("imged-brush__flyout");
+      expect(flyout.hidden).toBe(false);
+      expect(shortcutsBlocked()).toBe(true);
+      return { ...d, t, sizeBtn, flyout, focused: () => focused };
+    };
+
+    it("a preset row clicked with the mouse, then Escape: the pop-up closes and gives the keys back", async () => {
+      const o = await openOnPen();
+      const rows = o.flyout.find((e) => e.getAttribute("role") === "radiogroup")!;
+      // Pencil: the same family, so the panel only syncs and focus stays on the page
+      rows.children[1]!.fire("click", { detail: 1 });
+      expect(o.t.tools.get().tool).toBe("pencil");
+      await flush();
+      expect(o.flyout.hidden).toBe(false);
+      const e = o.press("Escape");
+      expect(o.flyout.hidden).toBe(true);
+      expect(o.sizeBtn.getAttribute("aria-expanded")).toBe("false");
+      expect(shortcutsBlocked()).toBe(false);
+      expect(e.defaultPrevented).toBe(true);
+      expect(o.focused()).toBe(1);
+      // nothing of the pop-up keeps listening once it is closed
+      expect(o.bubble.size).toBe(0);
+      o.t.handle.dispose();
+    });
+
+    it("More clicked with the mouse, then Escape: the same", async () => {
+      const o = await openOnPen();
+      const more = o.flyout.find((e) => e.classList.contains("ink-more"))!;
+      more.fire("click", { detail: 1 });
+      expect(o.flyout.find((e) => e.classList.contains("ink-more__body"))!.hidden).toBe(false);
+      o.press("Escape");
+      expect(o.flyout.hidden).toBe(true);
+      expect(shortcutsBlocked()).toBe(false);
+      expect(o.focused()).toBe(1);
+      o.t.handle.dispose();
+    });
+
+    it("a surface opened over the pop-up takes its Escape first, and the pop-up stays", async () => {
+      const o = await openOnPen();
+      // what the colour picker does: a capture listener that claims Escape
+      const releaseOver = blockShortcuts();
+      const over: Handler = (e) => {
+        const k = e as { key: string; preventDefault(): void; stopPropagation(): void };
+        if (k.key !== "Escape") return;
+        k.preventDefault();
+        k.stopPropagation();
+      };
+      o.capture.add(over);
+      o.press("Escape");
+      expect(o.flyout.hidden).toBe(false);
+      o.capture.delete(over);
+      releaseOver();
+      // a key someone already handled is not taken again either
+      o.bubble.forEach((fn) => fn({ key: "Escape", defaultPrevented: true, preventDefault() {} }));
+      expect(o.flyout.hidden).toBe(false);
+      // other keys pass through untouched
+      o.press("b");
+      expect(o.flyout.hidden).toBe(false);
+      o.press("Escape");
+      expect(o.flyout.hidden).toBe(true);
+      expect(shortcutsBlocked()).toBe(false);
+      o.t.handle.dispose();
+    });
+
+    it("dispose while open removes the document listener and gives the keys back", async () => {
+      const o = await openOnPen();
+      o.t.handle.dispose();
+      expect(o.bubble.size).toBe(0);
+      expect(shortcutsBlocked()).toBe(false);
+    });
   });
 
   it("Shapes: the Fill pair shows for rectangles and ellipses only; None clears the fill", async () => {

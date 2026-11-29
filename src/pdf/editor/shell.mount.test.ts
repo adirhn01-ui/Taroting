@@ -833,6 +833,23 @@ describe("the two panel toggles", () => {
     await m.handle.dispose();
   });
 
+  it("a pointer click that closes the panel holding focus leaves the handle unfocused", async () => {
+    const m = await mount();
+    const btn = m.$("#pdfed-rail-toggle");
+    const inner = document.createElement("button") as unknown as FakeElement;
+    m.$("#pdfed-pages").appendChild(inner);
+    try {
+      inner.focus();
+      btn.click(1);
+      expect(collapsed(m).rail).toBe(true);
+      // The next Space pans the page instead of pressing the handle again.
+      expect(doc.activeElement).toBe(doc.body);
+    } finally {
+      if (collapsed(m).rail) btn.click();
+    }
+    await m.handle.dispose();
+  });
+
   it("focus inside a closing panel moves to its handle", async () => {
     const m = await mount();
     const host = m.$("#pdfed-inspector");

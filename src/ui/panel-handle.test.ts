@@ -152,7 +152,7 @@ describe("panelEdge", () => {
 });
 
 describe("bindPanelHandle", () => {
-  it("a press never takes focus; a pointer click blurs then toggles; a keyboard press keeps focus", () => {
+  it("a press never takes focus; a pointer click toggles then blurs; a keyboard press keeps focus", () => {
     const b = btn();
     const order: string[] = [];
     const f = fake(b);
@@ -163,10 +163,29 @@ describe("bindPanelHandle", () => {
     bindPanelHandle(b, () => order.push("toggle"));
     expect(f.fire("mousedown").defaultPrevented).toBe(true);
     f.fire("click", 1);
-    expect(order).toEqual(["blur", "toggle"]);
+    expect(order).toEqual(["toggle", "blur"]);
     f.fire("click", 0);
-    expect(order).toEqual(["blur", "toggle", "toggle"]);
+    expect(order).toEqual(["toggle", "blur", "toggle"]);
     expect(f.blurs).toBe(1);
+  });
+
+  it("a pointer click leaves the handle unfocused even when the toggle hands focus to it", () => {
+    const b = btn();
+    const f = fake(b);
+    let focused = false;
+    f.blur = () => {
+      f.blurs++;
+      focused = false;
+    };
+    // What an editor's toggle does when focus was inside the panel it closes.
+    bindPanelHandle(b, () => {
+      focused = true;
+    });
+    f.fire("click", 1);
+    expect(focused).toBe(false);
+    // A keyboard press keeps the focus the toggle gave.
+    f.fire("click", 0);
+    expect(focused).toBe(true);
   });
 });
 

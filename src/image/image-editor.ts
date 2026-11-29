@@ -905,7 +905,8 @@ function mount(
   };
   // A press never takes focus (a field being typed into keeps its caret, an
   // ink or select gesture's keyboard state is left alone); a pointer click
-  // blurs, a keyboard press keeps focus. See bindPanelHandle.
+  // leaves the handle unfocused, even when focus was in the closing panel, so
+  // the next Space pans; a keyboard press keeps focus. See bindPanelHandle.
   bindPanelHandle(layersBtn, toggleLayers);
   bindPanelHandle(inspBtn, toggleInspector);
   paintLayers();

@@ -60,12 +60,15 @@ export function paintPanelHandle(btn: HTMLButtonElement, open: boolean, what: st
 }
 
 /** A press never takes focus (a field being typed into keeps its caret); a
- *  pointer click blurs (a focused button would take the next Space, hold to
- *  pan); a keyboard press keeps focus. The listeners die with the element. */
+ *  pointer click leaves the handle unfocused (a focused button would take the
+ *  next Space, hold to pan), even when focus was inside the panel it closes:
+ *  the toggle hands focus to the handle as the panel goes, so the blur comes
+ *  after it. A keyboard press keeps focus. The listeners die with the
+ *  element. */
 export function bindPanelHandle(btn: HTMLButtonElement, toggle: () => void): void {
   btn.addEventListener("mousedown", (e) => e.preventDefault());
   btn.addEventListener("click", (e) => {
-    if (e.detail > 0) btn.blur();
     toggle();
+    if (e.detail > 0) btn.blur();
   });
 }

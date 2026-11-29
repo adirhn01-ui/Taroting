@@ -489,6 +489,19 @@ export function mountToolbar(host: HTMLElement, ctx: ImageEditorCtx): { dispose(
     // The Brush button toggles the pop-up itself: a press on it is not "outside".
     if (!sizeWrap.contains(t) && !brushBtn.contains(t)) closeFlyout();
   };
+  // A mouse click on a preset or on More blurs that button, so focus lands on
+  // the page and the pop-up's own Escape never hears the key, while the
+  // shortcuts it holds stay off. The document hears it instead. Bubble phase:
+  // a picker opened from the pop-up takes its Escape first and stops it.
+  const onDocKeyDown = (e: Event): void => {
+    const k = e as KeyboardEvent;
+    if (k.key !== "Escape" || k.defaultPrevented) return;
+    k.preventDefault();
+    const a = document.activeElement;
+    const refocus = !a || a === document.body || sizeWrap.contains(a);
+    closeFlyout();
+    if (refocus) sizeBtn.focus();
+  };
   const openFlyout = (): void => {
     if (flyoutOpen) return;
     const fam = familyOf(ctx.tools.get().tool);
@@ -502,6 +515,7 @@ export function mountToolbar(host: HTMLElement, ctx: ImageEditorCtx): { dispose(
     releaseKeys = blockShortcuts();
     unregisterFlyout = ctx.registerOverlay(closeFlyout);
     document.addEventListener("pointerdown", onDocPointerDown, true);
+    document.addEventListener("keydown", onDocKeyDown);
     // Straight to the size: arrows adjust it at once.
     const range = panel ? panel.el.querySelector<HTMLElement>('input[type="range"]') : slider;
     range?.focus();
@@ -520,6 +534,7 @@ export function mountToolbar(host: HTMLElement, ctx: ImageEditorCtx): { dispose(
     unregisterFlyout = null;
     un?.();
     document.removeEventListener("pointerdown", onDocPointerDown, true);
+    document.removeEventListener("keydown", onDocKeyDown);
   };
   cleanup.push(closeFlyout);
 
