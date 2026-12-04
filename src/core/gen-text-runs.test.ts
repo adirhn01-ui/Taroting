@@ -11,6 +11,7 @@ import { describe, expect, it } from "vitest";
 import {
   activeRuns,
   changedRunFields,
+  clearGenRunFields,
   genFontRequests,
   genRunBase,
   genSegments,
@@ -136,6 +137,29 @@ describe("styleGenWhole", () => {
     expect(changedRunFields(old, { ...old, sizePx: 50 })).toEqual(["size"]);
     const same = { ...old };
     expect(styleGenWhole(same, old)).toBe(same);
+  });
+});
+
+describe("clearGenRunFields", () => {
+  it("takes the colour off every run and keeps the other fields and the base", () => {
+    const g = gen();
+    const out = clearGenRunFields(g, ["c"]);
+    expect(out).not.toBe(g);
+    expect(out.runs).toEqual([{ s: 1, e: 5, size: 64 }, RUN2]);
+    expect({ ...out, runs: undefined }).toEqual({ ...g, runs: undefined });
+  });
+
+  it("drops the runs key when nothing is left", () => {
+    const out = clearGenRunFields(gen({ runs: [{ s: 1, e: 5, c: "#aa5500" }] }), ["c"]);
+    expect("runs" in out).toBe(false);
+  });
+
+  it("is the same reference when no run carries the field, or there are no runs", () => {
+    const g = gen({ runs: [RUN2] });
+    expect(clearGenRunFields(g, ["c"])).toBe(g);
+    const plain = gen({ runs: undefined });
+    expect(clearGenRunFields(plain, ["c"])).toBe(plain);
+    expect(clearGenRunFields(gen(), [])).toEqual(gen());
   });
 });
 

@@ -15,7 +15,8 @@ interface PickerOpts {
   value: string;
   label: string;
   onPreview(h: string): void;
-  onCommit(h: string): void;
+  onCommit(h: string, closing?: "done" | "cancel"): void;
+  onCancel?(): void;
   onClose?(): void;
 }
 interface Rec {
@@ -34,7 +35,9 @@ vi.mock("../../ui/color-picker", () => ({
     const dismiss = (cancel: boolean): void => {
       if (!rec.open) return;
       rec.open = false;
-      opts.onCommit(cancel ? opts.value : cur);
+      // as the real picker: only the closing commit says how it closed
+      if (cancel) opts.onCancel?.();
+      opts.onCommit(cancel ? opts.value : cur, cancel ? "cancel" : "done");
       opts.onClose?.();
     };
     const rec: Rec = {

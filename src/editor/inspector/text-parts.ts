@@ -8,7 +8,16 @@
 
 import type { FontFamily, FontId } from "../../core/types";
 import type { PdfResolvedStyle, PdfRunPatch } from "../../core/pdf-runs";
-import { genSummary, styleGenRangeChecked, styleGenWhole, withGenText, type TextGen } from "../../core/gen-text-runs";
+import {
+  clearGenRunFields,
+  genRuns,
+  genSummary,
+  styleGenRangeChecked,
+  styleGenWhole,
+  withGenText,
+  type TextGen,
+} from "../../core/gen-text-runs";
+import { runsEqual } from "../../core/pdf-runs";
 
 // The image editor's own strings, copied (the editor chunk may not import
 // src/image); a test pins the copies to the originals.
@@ -97,6 +106,27 @@ export function stylePart(
   patch: PdfRunPatch,
 ): { gen: TextGen; refused: boolean } {
   return styleGenRangeChecked(textEdited(cur, value), range, patch);
+}
+
+/** A whole-text pick of the colour the text already has: textEdited, then
+ *  every part's own colour goes, so the whole text shows that colour. `cur`
+ *  itself when nothing changes. */
+export function clearPartColors(cur: TextGen, value: string): TextGen {
+  return clearGenRunFields(textEdited(cur, value), ["c"]);
+}
+
+/** Do `a` and `b` describe the same text? By value, whatever the key order:
+ *  a pick followed by a pick back makes a new object equal to the old one. */
+export function sameTextGen(a: TextGen, b: TextGen): boolean {
+  if (a === b) return true;
+  // every field but the runs is a plain value
+  const ra = a as unknown as Record<string, unknown>;
+  const rb = b as unknown as Record<string, unknown>;
+  const keys = (r: Record<string, unknown>): string[] => Object.keys(r).filter((k) => k !== "runs" && r[k] !== undefined);
+  const ka = keys(ra);
+  if (ka.length !== keys(rb).length) return false;
+  for (const k of ka) if (ra[k] !== rb[k]) return false;
+  return runsEqual(genRuns(a), genRuns(b));
 }
 
 /** What the controls show for a held part. */

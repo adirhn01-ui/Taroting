@@ -78,7 +78,12 @@ const pickers = vi.hoisted(() => ({
   }[],
 }));
 vi.mock("../../ui/color-picker", () => ({
-  openColorPicker(o: { value: string; onPreview(h: string): void; onCommit(h: string): void; onClose?(): void }) {
+  openColorPicker(o: {
+    value: string;
+    onPreview(h: string): void;
+    onCommit(h: string, closing?: "done" | "cancel"): void;
+    onClose?(): void;
+  }) {
     let cur = o.value;
     const rec = {
       open: true,
@@ -93,7 +98,8 @@ vi.mock("../../ui/color-picker", () => ({
       done() {
         if (!rec.open) return;
         rec.open = false;
-        o.onCommit(cur);
+        // as the real picker: only the closing commit says how it closed
+        o.onCommit(cur, "done");
         o.onClose?.();
       },
     };

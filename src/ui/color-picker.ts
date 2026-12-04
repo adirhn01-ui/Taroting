@@ -171,8 +171,11 @@ export interface ColorPickerOptions {
    *  pointermove is exactly the kind of cost the perf veto exists for). */
   onPreview(hex: string): void;
   /** Once per completed gesture, and once more when the popover closes.
-   *  Persist here. On Escape this fires with the value the popover opened on. */
-  onCommit(hex: string): void;
+   *  Persist here. On Escape this fires with the value the popover opened on.
+   *  A finished pick passes the colour alone; only the closing call passes
+   *  `closing` ("done" for every close but Escape, "cancel" for Escape), so a
+   *  caller can tell a pick from the close without guessing. */
+  onCommit(hex: string, closing?: "done" | "cancel"): void;
   /** Escape only, right before its closing commit: the value it opened on
    *  then says nothing about whether the person cancelled. */
   onCancel?(): void;
@@ -618,7 +621,7 @@ export function openColorPicker(opts: ColorPickerOptions): ColorPickerHandle {
     el.remove();
     // Escape is a real cancel: the value the popover opened on wins.
     if (cancel) opts.onCancel?.();
-    opts.onCommit(cancel ? initial : current());
+    opts.onCommit(cancel ? initial : current(), cancel ? "cancel" : "done");
     opts.onClose?.();
   }
 

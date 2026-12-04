@@ -4,11 +4,13 @@ import { describe, expect, it, vi } from "vitest";
 import { PDF_TEXT_MAX_RUNS, type PdfTextRun } from "../../core/types";
 import type { TextGen } from "../../core/gen-text-runs";
 import {
+  clearPartColors,
   excerptOf,
   heldFor,
   partNote,
   partSummary,
   RTL_RANGE_TITLE,
+  sameTextGen,
   stylePart,
   styleWhole,
   textEdited,
@@ -192,5 +194,41 @@ describe("partSummary", () => {
     expect(partSummary(g, g.text, { s: 4, e: 11 }).bold).toBe(false);
     // the offsets of an edited value
     expect(partSummary(g, "Big Hello world", { s: 10, e: 15 }).c).toBe("#ff3300");
+  });
+});
+
+describe("clearPartColors", () => {
+  it("takes every part's own colour away and keeps the rest; the base colour stays", () => {
+    const g = gen({ runs: [{ s: 0, e: 5, c: "#ff0000", bold: true }, { s: 6, e: 11, c: "#0000ff" }] });
+    const out = clearPartColors(g, g.text);
+    expect(out.color).toBe("#ffffff");
+    expect(out.runs).toEqual([{ s: 0, e: 5, bold: true }]);
+  });
+
+  it("is `cur` itself when no part has a colour; follows a changed field first", () => {
+    const g = gen({ runs: [{ s: 6, e: 11, size: 140 }] });
+    expect(clearPartColors(g, g.text)).toBe(g);
+    const typed = clearPartColors(gen({ runs: [{ s: 6, e: 11, c: "#0000ff" }] }), "Big Hello world");
+    expect(typed.text).toBe("Big Hello world");
+    expect("runs" in typed).toBe(false);
+  });
+});
+
+describe("sameTextGen", () => {
+  it("compares by value, whatever the key order of the runs", () => {
+    const a = gen({ runs: [{ s: 6, e: 11, c: "#ff3300", bold: true }] });
+    const b = { ...gen(), runs: [{ bold: true, c: "#ff3300", e: 11, s: 6 }] } as TextGen;
+    expect(sameTextGen(a, b)).toBe(true);
+    expect(sameTextGen(gen(), gen())).toBe(true);
+  });
+
+  it("tells apart every field and the runs", () => {
+    const a = gen({ runs: [{ s: 6, e: 11, c: "#ff3300" }] });
+    expect(sameTextGen(a, { ...a, color: "#fffffe" })).toBe(false);
+    expect(sameTextGen(a, { ...a, text: "Hello worle" })).toBe(false);
+    expect(sameTextGen(a, { ...a, sizePx: 97 })).toBe(false);
+    expect(sameTextGen(a, { ...a, fontId: "lib:X" })).toBe(false);
+    expect(sameTextGen(a, { ...a, runs: [{ s: 6, e: 11, c: "#ff3301" }] })).toBe(false);
+    expect(sameTextGen(a, gen())).toBe(false);
   });
 });

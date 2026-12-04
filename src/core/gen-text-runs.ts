@@ -134,6 +134,19 @@ export function styleGenWhole(next: TextGen, old: TextGen): TextGen {
   return withRunsKey(next, clearRunFields(base, normalizeRuns(next.text, genRunBase(old), next.runs), fields));
 }
 
+/**
+ * `g` with `fields` taken off every run, the base untouched: what a
+ * whole-text pick of the colour the text already has does to its parts.
+ * `g` itself when no run carries any of `fields`.
+ */
+export function clearGenRunFields(g: TextGen, fields: readonly PdfRunField[]): TextGen {
+  if (!Array.isArray(g.runs) || g.runs.length === 0 || fields.length === 0) return g;
+  const base = genRunBase(g);
+  const before = normalizeRuns(g.text, base, g.runs);
+  const next = clearRunFields(base, before, fields);
+  return runsEqual(next, before) ? g : withRunsKey(g, next);
+}
+
 /* ------------------------------------------------------------------ */
 /* Right-to-left text                                                   */
 /* ------------------------------------------------------------------ */

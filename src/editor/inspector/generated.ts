@@ -18,11 +18,13 @@ import type { PdfResolvedStyle, PdfRunPatch } from "../../core/pdf-runs";
 import { measureTextWhenReady, styleAvailability, withFont } from "../media/generators";
 import type { InspectorCtx } from "./inspector";
 import {
+  clearPartColors,
   excerptOf,
   heldFor,
   partNote,
   partSummary,
   RTL_RANGE_TITLE,
+  sameTextGen,
   stylePart,
   styleWhole,
   textEdited,
@@ -363,6 +365,14 @@ function buildText(
   let release: (() => void) | null = null;
   /** The last colour this open of the picker gave a held part. */
   let partPick: string | null = null;
+  /** The text as it stood when the picker opened, kept when a part is held
+   *  or the text has styled parts: Escape puts exactly that back (a mixed
+   *  part's colours, the parts' own colours a whole-text pick took away),
+   *  where the picker's closing commit carries only ONE colour. Null: a plain
+   *  text, whose Escape is the colour commit it always was. */
+  let openedOn: TextGen | null = null;
+  /** A pick was made during this open of the picker. */
+  let pickedSinceOpen = false;
   const color: ColorButton = mountColorButton({
     label: "Text color",
     // a held part shows its own colour
@@ -372,13 +382,30 @@ function buildText(
     recent: true,
     onOpen: () => {
       partPick = null;
+      pickedSinceOpen = false;
+      const g = cur();
+      openedOn = range() || hasRuns(g) ? g : null;
       release = holdRebuild?.(color) ?? null;
     },
     // the button's face shows the preview
     onPreview: () => {},
     // the picker's closing re-commit of the same colour must not land an
     // empty step (commitMedia always makes a new project)
-    onCommit: (hex) => {
+    onCommit: (hex, closing) => {
+      if (closing === undefined) pickedSinceOpen = true;
+      if (closing === "cancel" && openedOn) {
+        const was = openedOn;
+        openedOn = null;
+        // Nothing picked, or the text itself changed meanwhile: nothing to
+        // put back (the one colour Escape carries would paint over the mix).
+        if (!pickedSinceOpen || textarea.value !== was.text || cur().text !== was.text) return;
+        // a pick still waiting for its font must not land after this
+        pendingCommit.delete(mediaKey);
+        colorNow = normalizeHexColor(was.color, "#ffffff");
+        // compared by value: a pick and a pick back is no step at all
+        if (!sameTextGen(cur(), was)) commitGen(was);
+        return;
+      }
       if (range()) {
         // once per colour: the picker's closing re-commit of the same pick
         // (landed, still waiting for a font, or refused at the cap) adds
@@ -387,15 +414,24 @@ function buildText(
         // The button shows a mixed part's first colour, so a pick of exactly
         // that colour still colours the rest (on a part already all that
         // colour it lands nothing). Only the closing re-commit of the shown
-        // colour, Done or Escape with no pick, must not: the picker takes its
-        // element away before that commit.
-        const closing = typeof document.querySelector === "function" && document.querySelector(".cp") === null;
-        if (closing && hex === partStyle()?.c) return;
+        // colour, Done with no pick, must not.
+        if (closing !== undefined && hex === partStyle()?.c) return;
         partPick = hex;
         styleBy(() => ({}), () => ({ c: hex }));
         return;
       }
-      if (hex !== colorNow) onColor(hex);
+      if (hex !== colorNow) {
+        onColor(hex);
+        return;
+      }
+      // A pick of the colour the whole text already has still makes the
+      // whole text that colour: the parts' own colours go. The closing
+      // re-commit of the same colour lands nothing.
+      if (closing === undefined && hasRuns(cur())) {
+        const g = cur();
+        const next = clearPartColors(g, textarea.value);
+        if (next !== g) commitGen(next);
+      }
     },
     onClose: () => {
       release?.();

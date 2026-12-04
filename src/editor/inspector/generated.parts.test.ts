@@ -14,7 +14,8 @@ import { FakeEl, fakeDocument, flush, fontsState } from "../media/fonts-fake.tes
 interface PickerOpts {
   value: string;
   onPreview(h: string): void;
-  onCommit(h: string): void;
+  onCommit(h: string, closing?: "done" | "cancel"): void;
+  onCancel?(): void;
   onClose?(): void;
 }
 interface Rec {
@@ -22,6 +23,7 @@ interface Rec {
   preview(h: string): void;
   commit(h: string): void;
   done(): void;
+  cancel(): void;
 }
 const pk = vi.hoisted(() => ({ list: [] as Rec[] }));
 vi.mock("../../ui/color-picker", () => ({
@@ -40,9 +42,17 @@ vi.mock("../../ui/color-picker", () => ({
       },
       done() {
         if (!rec.open) return;
-        // as the real picker: its element goes before the closing commit
         rec.open = false;
-        opts.onCommit(cur);
+        // as the real picker: the closing commit says how it closed
+        opts.onCommit(cur, "done");
+        opts.onClose?.();
+      },
+      cancel() {
+        if (!rec.open) return;
+        rec.open = false;
+        // Escape: the value it opened on wins
+        opts.onCancel?.();
+        opts.onCommit(opts.value, "cancel");
         opts.onClose?.();
       },
     };
@@ -93,12 +103,6 @@ const gen = (over: Partial<TextGen> = {}): TextGen => ({
 
 function mount(g: TextGen) {
   const { doc } = fakeDocument();
-  // `.cp` is the open picker's element: there while a picker is open, gone
-  // (null) from the moment it starts closing
-  const cpEl = new FakeEl("div");
-  const query = doc.querySelector.bind(doc);
-  (doc as unknown as { querySelector(sel: string): FakeEl | null }).querySelector = (sel: string) =>
-    sel === ".cp" ? (pk.list.some((r) => r.open) ? cpEl : null) : query(sel);
   vi.stubGlobal("document", doc);
   const made = addGeneratedMedia(createProject("t"), g, 2, 2, "Text");
   const id = made.media.id;
@@ -471,6 +475,137 @@ describe("a held part", () => {
     ui.size.fire("change");
     expect(t.genNow().sizePx).toBe(50);
     expect("runs" in t.genNow()).toBe(false);
+  });
+});
+
+describe("Escape puts back what the text was when the picker opened", () => {
+  // red, the text's own white, then blue
+  const mixed = (): TextGen => gen({ runs: [{ s: 0, e: 5, c: "#ff0000" }, { s: 6, e: 11, c: "#0000ff" }] });
+
+  it("after a pick on a mixed part: the three colours come back, in two steps", async () => {
+    const t = mount(mixed());
+    const start = JSON.stringify(t.genNow());
+    const ui = t.build();
+    ui.select(0, 11);
+    expect(ui.caption()).toBe("#ff0000");
+    const p = await ui.openColor();
+    p.commit("#00ff00");
+    expect(t.genNow().runs).toEqual([{ s: 0, e: 11, c: "#00ff00" }]);
+    p.cancel();
+    expect(JSON.stringify(t.genNow().runs)).toBe(JSON.stringify(mixed().runs));
+    expect(t.genNow().color).toBe("#ffffff");
+    expect(t.history).toHaveLength(2);
+    // the step before the putting back is the pick, the one before that the start
+    expect(JSON.stringify((t.history[0]!.media.find((m) => m.generator?.type === "text")!.generator as TextGen))).toBe(start);
+  });
+
+  it("after two picks on a mixed part: the same", async () => {
+    const t = mount(mixed());
+    const ui = t.build();
+    ui.select(0, 11);
+    const p = await ui.openColor();
+    p.commit("#00ff00");
+    p.commit("#123456");
+    p.cancel();
+    expect(t.genNow().runs).toEqual(mixed().runs);
+    expect(t.history).toHaveLength(3);
+  });
+
+  it("with no pick: nothing lands", async () => {
+    const t = mount(mixed());
+    const ui = t.build();
+    ui.select(0, 11);
+    const p = await ui.openColor();
+    p.cancel();
+    expect(t.history).toHaveLength(0);
+    // and on a text with parts and no part held
+    const p2 = await t.build().openColor();
+    p2.cancel();
+    expect(t.history).toHaveLength(0);
+  });
+
+  it("a pick and a pick back on a one-colour part lands no third, empty step", async () => {
+    const t = mount(gen({ runs: [{ s: 6, e: 11, c: "#ff3300" }] }));
+    const ui = t.build();
+    ui.select(6, 11);
+    const p = await ui.openColor();
+    p.commit("#00ff00");
+    p.commit("#ff3300");
+    const steps = t.history.length;
+    p.cancel();
+    expect(t.history).toHaveLength(steps);
+    expect(t.genNow().runs).toEqual([{ s: 6, e: 11, c: "#ff3300" }]);
+  });
+
+  it("after a whole-text pick on a text with a coloured part: the part's colour comes back", async () => {
+    const t = mount(gen({ runs: [{ s: 6, e: 11, c: "#ff3300" }] }));
+    const ui = t.build();
+    const p = await ui.openColor();
+    p.commit("#00aaff");
+    expect(t.genNow().color).toBe("#00aaff");
+    expect("runs" in t.genNow()).toBe(false);
+    p.cancel();
+    expect(t.genNow().color).toBe("#ffffff");
+    expect(t.genNow().runs).toEqual([{ s: 6, e: 11, c: "#ff3300" }]);
+    expect(t.history).toHaveLength(2);
+    // the button and the next change read the text's own colour again
+    expect(ui.caption()).toBe("#ffffff");
+    ui.size.value = "50";
+    ui.size.fire("change");
+    expect(t.genNow().color).toBe("#ffffff");
+  });
+
+  it("Done after a pick on a part adds no second step", async () => {
+    const t = mount(mixed());
+    const ui = t.build();
+    ui.select(0, 11);
+    const p = await ui.openColor();
+    p.commit("#00ff00");
+    p.done();
+    expect(t.history).toHaveLength(1);
+    expect(t.genNow().runs).toEqual([{ s: 0, e: 11, c: "#00ff00" }]);
+  });
+
+  it("a plain text keeps today's Escape: the pick, then the colour it opened on", async () => {
+    const t = mount(gen());
+    const p = await t.build().openColor();
+    p.commit("#00aaff");
+    p.cancel();
+    expect(JSON.stringify(t.genNow())).toBe(JSON.stringify(gen()));
+    expect(t.history).toHaveLength(2);
+  });
+});
+
+describe("a whole-text pick of the text's own colour", () => {
+  it("clears the parts' colours in one step and keeps their other styles", async () => {
+    const t = mount(gen({ runs: [{ s: 0, e: 5, size: 140 }, { s: 6, e: 11, c: "#ff3300" }] }));
+    const ui = t.build();
+    expect(ui.caption()).toBe("#ffffff");
+    const p = await ui.openColor();
+    p.commit("#ffffff");
+    expect(t.history).toHaveLength(1);
+    expect(t.genNow().color).toBe("#ffffff");
+    expect(t.genNow().runs).toEqual([{ s: 0, e: 5, size: 140 }]);
+    p.done();
+    expect(t.history).toHaveLength(1);
+  });
+
+  it("opening and closing without a pick lands nothing", async () => {
+    const t = mount(gen({ runs: [{ s: 6, e: 11, c: "#ff3300" }] }));
+    let p = await t.build().openColor();
+    p.done();
+    p = await t.build().openColor();
+    p.cancel();
+    expect(t.history).toHaveLength(0);
+    expect(t.genNow().runs).toEqual([{ s: 6, e: 11, c: "#ff3300" }]);
+  });
+
+  it("on a text whose parts carry no colour: nothing lands", async () => {
+    const t = mount(gen({ runs: [{ s: 6, e: 11, size: 140 }] }));
+    const p = await t.build().openColor();
+    p.commit("#ffffff");
+    p.done();
+    expect(t.history).toHaveLength(0);
   });
 });
 

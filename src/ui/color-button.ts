@@ -71,8 +71,10 @@ export interface ColorButtonOptions {
   presets?: () => readonly string[];
   /** The picker's contract (src/ui/color-picker.ts): every frame, repaint only. */
   onPreview(hex: string): void;
-  /** Once per finished gesture and once on close (Escape: the value it opened on). */
-  onCommit(hex: string): void;
+  /** Once per finished gesture and once on close (Escape: the value it opened
+   *  on). As the picker: a pick passes the colour alone, the closing call adds
+   *  `closing` ("cancel" for Escape, "done" for every other close). */
+  onCommit(hex: string, closing?: "done" | "cancel"): void;
   /** Escape, right before its closing commit (a row at "None" goes back to it). */
   onCancel?(): void;
   /** Right before the picker shows (a panel holds its rebuilds from here). */
@@ -170,11 +172,13 @@ export function mountColorButton(o: ColorButtonOptions): ColorButton {
           paint(normalizeHexColor(hex, opened));
           o.onPreview(hex);
         },
-        onCommit: (hex) => {
+        onCommit: (hex, closing) => {
           last = dropping ? committed : normalizeHexColor(hex, opened);
           committed = last;
           paint(last);
-          o.onCommit(last);
+          // a pick keeps its one argument (callers and tests count on it)
+          if (closing === undefined) o.onCommit(last);
+          else o.onCommit(last, closing);
         },
         onCancel: () => o.onCancel?.(),
         onClose: () => {

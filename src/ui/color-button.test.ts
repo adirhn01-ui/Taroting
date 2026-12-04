@@ -17,7 +17,7 @@ interface PickerOpts {
   label: string;
   presets?: readonly string[];
   onPreview(h: string): void;
-  onCommit(h: string): void;
+  onCommit(h: string, closing?: "done" | "cancel"): void;
   onCancel?(): void;
   onClose?(): void;
 }
@@ -42,7 +42,8 @@ vi.mock("./color-picker", () => ({
       if (!rec.open) return;
       rec.open = false;
       if (cancel) opts.onCancel?.();
-      opts.onCommit(cancel ? opts.value : cur);
+      // as the real picker: only the closing commit says how it closed
+      opts.onCommit(cancel ? opts.value : cur, cancel ? "cancel" : "done");
       opts.onClose?.();
     };
     const rec: Rec = {
@@ -310,6 +311,26 @@ describe("the colour button", () => {
     expect(order).not.toContain("cancel");
   });
 
+  it("the closing flag reaches onCommit for Done, Escape and dropPreview(); a pick passes one argument", async () => {
+    const calls: unknown[][] = [];
+    const { el, b } = mount({ onCommit: (...args: unknown[]) => void calls.push(args) } as Partial<Opts>);
+    let r = await openIt(el);
+    r.commit("#111111");
+    r.done();
+    expect(calls).toEqual([["#111111"], ["#111111", "done"]]);
+    calls.length = 0;
+    r = await openIt(el);
+    r.commit("#222222");
+    r.escape();
+    expect(calls).toEqual([["#222222"], ["#12ab34", "cancel"]]);
+    calls.length = 0;
+    r = await openIt(el);
+    r.commit("#333333");
+    r.preview("#444444");
+    b.dropPreview();
+    expect(calls).toEqual([["#333333"], ["#333333", "done"]]);
+  });
+
   it("setDisabled greys it out with a reason and closes an open picker; enabling restores the title", async () => {
     const { el, b } = mount();
     const r = await openIt(el);
@@ -391,5 +412,13 @@ describe("the picker it opens", () => {
     expect(opening).toContain("hex.focus({ preventScroll: true });");
     expect(opening).toContain("hex.select();");
     expect(opening).not.toContain("sv.focus(");
+  });
+  it("says how it closed on the closing commit only: a pick commits the colour alone", () => {
+    const dismiss = code.slice(code.indexOf("function dismiss(cancel: boolean)"));
+    expect(dismiss.slice(0, dismiss.indexOf("opts.onClose"))).toContain(
+      'opts.onCommit(cancel ? initial : current(), cancel ? "cancel" : "done");',
+    );
+    const commit = code.slice(code.indexOf("function commit(): void {"));
+    expect(commit.slice(0, commit.indexOf("}"))).toContain("opts.onCommit(current());");
   });
 });
