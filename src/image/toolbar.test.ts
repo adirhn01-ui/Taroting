@@ -12,6 +12,27 @@ vi.mock("./layers", () => ({
 }));
 vi.mock("./icons", () => ({ imgIcon: (n: string) => `<svg data-i="${n}"></svg>` }));
 
+/** Cut out's shape writes to Settings (the real one goes through ipc). */
+const settingsWrites = vi.hoisted(() => [] as unknown[]);
+vi.mock("../core/session", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../core/session")>()),
+  updateSettings: async (patch: unknown) => {
+    settingsWrites.push(patch);
+  },
+}));
+/** How many shape choosers were built: none until the pop-up opens for Cut out. */
+const chooser = vi.hoisted(() => ({ mounts: 0 }));
+vi.mock("./ink/cut-shape-panel", async (importOriginal) => {
+  const real = await importOriginal<typeof import("./ink/cut-shape-panel")>();
+  return {
+    ...real,
+    mountCutShapeChooser: (...a: Parameters<typeof real.mountCutShapeChooser>) => {
+      chooser.mounts++;
+      return real.mountCutShapeChooser(...a);
+    },
+  };
+});
+
 /** Every picker opened, with the options it was opened on and its close count. */
 type PickerOpts = { label: string; onPreview(h: string): void; onCommit(h: string): void; onClose(): void };
 const pickers = vi.hoisted(() => [] as { opts: PickerOpts; closes: number }[]);
@@ -166,6 +187,18 @@ class El {
   }
   blur(): void {}
   focus(): void {}
+  tabIndex = 0;
+  /** only a ".class" selector */
+  closest(sel: string): El | null {
+    const c = sel.startsWith(".") ? sel.slice(1) : null;
+    if (c === null) throw new Error(`unsupported selector ${sel}`);
+    let e: El | null = this;
+    while (e) {
+      if (e.classList.contains(c)) return e;
+      e = e.parentNode;
+    }
+    return null;
+  }
   /** canvas: no 2D context here (the sample painter then paints nothing) */
   getContext(): null {
     return null;
@@ -177,8 +210,9 @@ class El {
     c.remove();
     return c;
   }
-  /** only the one selector the pop-up asks for */
+  /** only the selectors the pop-up asks for */
   querySelector(sel: string): El | null {
+    if (sel === '[aria-checked="true"]') return this.find((e) => e.getAttribute("aria-checked") === "true") ?? null;
     if (sel !== 'input[type="range"]') throw new Error(`unsupported selector ${sel}`);
     return this.find((e) => e.tagName === "input" && e.type === "range") ?? null;
   }
@@ -381,7 +415,7 @@ describe("the Brush button (0.9.6)", () => {
   it("is the one button for the three presets", () => {
     const t = mount();
     const tools = (e: El): El[] => [...(e.dataset.tool ? [e] : []), ...e.children.flatMap(tools)];
-    expect(tools(t.host).map((e) => e.dataset.tool)).toEqual(["select", "brush", "eraser", "shape", "text"]);
+    expect(tools(t.host).map((e) => e.dataset.tool)).toEqual(["select", "brush", "eraser", "shape", "text", "cutout"]);
     expect(t.tool("brush").getAttribute("aria-label")).toBe("Brush");
     t.handle.dispose();
   });
@@ -767,5 +801,180 @@ describe("recent ink colours", () => {
     // #000000 is not offered twice
     expect(p.filter((c) => c === "#000000")).toHaveLength(1);
     expect(inkPresets([])).toEqual(BASE_INK_COLORS);
+  });
+});
+
+/** A click the way a browser delivers it: the element's own listeners, then
+ *  each parent's, every one seeing the element as the target. */
+function bubbleClick(e: El, detail: number): void {
+  const ev = { detail, target: e, preventDefault() {}, stopPropagation() {} };
+  for (let n: El | null = e; n; n = n.parentNode) n.fire("click", ev);
+}
+
+/** The first open waits for the chooser's chunk: a few turns, not one. */
+async function opened(flyout: El): Promise<void> {
+  for (let i = 0; i < 50 && flyout.hidden; i++) await flush();
+  expect(flyout.hidden).toBe(false);
+}
+
+describe("Cut out on the tool row (0.9.7)", () => {
+  beforeEach(() => {
+    settingsWrites.length = 0;
+    chooser.mounts = 0;
+  });
+
+  it("is the last button, titled with its live key, and has no size", async () => {
+    const t = mount();
+    const b = t.tool("cutout");
+    expect(t.host.find((e) => e.classList.contains("imged-toolbar"))!.children.filter((e) => e.dataset.tool).at(-1)).toBe(b);
+    expect(b.getAttribute("aria-label")).toBe("Cut out");
+    expect(b.innerHTML).toBe(`<svg data-i="cutout"></svg>`);
+    expect(b.title).toBe(`Cut out (${DEFAULT_SETTINGS.shortcuts.pdfCutOut})`);
+    settingsStore.set({ ...settingsStore.get(), shortcuts: { ...settingsStore.get().shortcuts, pdfCutOut: "Shift+X" } });
+    await flush();
+    expect(b.title).toBe("Cut out (Shift+X)");
+    // picked (the C key writes the store): pressed, no colour, no size button
+    t.tools.set({ ...t.tools.get(), tool: "cutout" });
+    await flush();
+    expect(b.getAttribute("aria-pressed")).toBe("true");
+    expect(t.tool("select").getAttribute("aria-pressed")).toBe("false");
+    expect(t.byClass("imged-swatch-btn").hidden).toBe(true);
+    expect(t.byClass("imged-brush__btn").style.display).toBe("none");
+    // the key opens nothing, and nothing of the chooser was built
+    expect(t.byClass("imged-brush__flyout").hidden).toBe(true);
+    expect(chooser.mounts).toBe(0);
+    // back to a tool with a size: its button shows again
+    t.tools.set({ ...t.tools.get(), tool: "pen" });
+    await flush();
+    expect(t.byClass("imged-brush__btn").style.display).toBe("");
+    t.handle.dispose();
+  });
+
+  it("a click picks the tool AND opens the four shapes; a second click closes, a third opens", async () => {
+    const t = mount();
+    const b = t.tool("cutout");
+    const flyout = t.byClass("imged-brush__flyout");
+    b.fire("click", { detail: 1 });
+    expect(t.tools.get().tool).toBe("cutout");
+    // the chooser arrives with the pop-up
+    await opened(flyout);
+    expect(flyout.hidden).toBe(false);
+    expect(chooser.mounts).toBe(1);
+    expect(shortcutsBlocked()).toBe(true);
+    const rows = flyout.find((e) => e.getAttribute("role") === "radiogroup")!;
+    expect(rows.children.map((r) => r.getAttribute("data-shape"))).toEqual(["rect", "ellipse", "lasso", "polygon"]);
+    expect(rows.children.map((r) => r.getAttribute("aria-checked"))).toEqual(["true", "false", "false", "false"]);
+    // the Text row stays out of the way
+    expect(t.byClass("imged-brush__text").hidden).toBe(true);
+    b.fire("click", { detail: 1 });
+    expect(flyout.hidden).toBe(true);
+    expect(flyout.find((e) => e.getAttribute("role") === "radiogroup")).toBeUndefined();
+    expect(shortcutsBlocked()).toBe(false);
+    expect(t.tools.get().tool).toBe("cutout");
+    b.fire("click", { detail: 1 });
+    expect(flyout.hidden).toBe(false);
+    t.handle.dispose();
+    expect(shortcutsBlocked()).toBe(false);
+  });
+
+  it("picking a shape stores it, remembers it in Settings and closes the pop-up", async () => {
+    const t = mount();
+    t.tool("cutout").fire("click", { detail: 1 });
+    const flyout = t.byClass("imged-brush__flyout");
+    await opened(flyout);
+    const rows = flyout.find((e) => e.getAttribute("role") === "radiogroup")!;
+    bubbleClick(rows.children[2]!, 1);
+    expect(t.tools.get().cutShape).toBe("lasso");
+    expect(settingsWrites).toEqual([{ cutShape: "lasso" }]);
+    expect(flyout.hidden).toBe(true);
+    expect(t.tools.get().tool).toBe("cutout");
+    // reopened on the shape in hand; the same shape again writes nothing new
+    t.tool("cutout").fire("click", { detail: 1 });
+    const rows2 = flyout.find((e) => e.getAttribute("role") === "radiogroup")!;
+    expect(rows2.children.map((r) => r.getAttribute("aria-checked"))).toEqual(["false", "false", "true", "false"]);
+    bubbleClick(rows2.children[2]!, 1);
+    expect(settingsWrites).toHaveLength(1);
+    expect(flyout.hidden).toBe(true);
+    t.handle.dispose();
+  });
+
+  it("arrow keys pick without closing; Escape closes and gives focus back to the Cut out button", async () => {
+    const t = mount();
+    const b = t.tool("cutout");
+    let focused = 0;
+    b.focus = () => {
+      focused++;
+    };
+    t.tool("cutout").fire("click", { detail: 0 });
+    const flyout = t.byClass("imged-brush__flyout");
+    await opened(flyout);
+    const rows = flyout.find((e) => e.getAttribute("role") === "radiogroup")!;
+    rows.fire("keydown", { key: "ArrowDown", preventDefault() {} });
+    expect(t.tools.get().cutShape).toBe("ellipse");
+    expect(flyout.hidden).toBe(false);
+    flyout.fire("keydown", { key: "Escape", target: rows.children[1], preventDefault() {}, stopPropagation() {} });
+    expect(flyout.hidden).toBe(true);
+    expect(focused).toBe(1);
+    t.handle.dispose();
+  });
+
+  it("a close (or another tool) while the chooser loads wins: nothing opens", async () => {
+    const t = mount();
+    const flyout = t.byClass("imged-brush__flyout");
+    t.tool("cutout").fire("click", { detail: 1 });
+    t.tool("cutout").fire("click", { detail: 1 });
+    // long enough for the chooser to have arrived
+    for (let i = 0; i < 20; i++) await flush();
+    expect(flyout.hidden).toBe(true);
+    // a fresh toolbar: the tool changes before the chooser arrives
+    t.handle.dispose();
+    const u = mount();
+    u.tool("cutout").fire("click", { detail: 1 });
+    u.tools.set({ ...u.tools.get(), tool: "select" });
+    for (let i = 0; i < 20; i++) await flush();
+    expect(u.byClass("imged-brush__flyout").hidden).toBe(true);
+    expect(shortcutsBlocked()).toBe(false);
+    u.handle.dispose();
+  });
+
+  it("leaving Cut out with its pop-up open closes it: a size panel never shows in its place", async () => {
+    const t = mount();
+    t.tool("cutout").fire("click", { detail: 1 });
+    const flyout = t.byClass("imged-brush__flyout");
+    await opened(flyout);
+    t.tools.set({ ...t.tools.get(), tool: "eraser" });
+    await flush();
+    expect(flyout.hidden).toBe(true);
+    expect(flyout.find((e) => e.classList.contains("ink-panel"))).toBeUndefined();
+    expect(shortcutsBlocked()).toBe(false);
+    // and a Brush pop-up does not turn into the shapes either
+    t.tools.set({ ...t.tools.get(), tool: "pen" });
+    await flush();
+    t.tool("brush").fire("click");
+    expect(flyout.hidden).toBe(false);
+    t.tools.set({ ...t.tools.get(), tool: "cutout" });
+    await flush();
+    expect(flyout.hidden).toBe(true);
+    expect(chooser.mounts).toBe(1);
+    t.handle.dispose();
+  });
+
+  it("a click on Cut out while another tool's pop-up is open swaps it for the shapes", async () => {
+    const t = mount();
+    const flyout = t.byClass("imged-brush__flyout");
+    t.tools.set({ ...t.tools.get(), tool: "pen" });
+    await flush();
+    t.tool("brush").fire("click");
+    expect(flyout.hidden).toBe(false);
+    // the press on the Cut out button is not "outside": the Brush pop-up is
+    // still open when the click arrives
+    t.tool("cutout").fire("click", { detail: 1 });
+    expect(t.tools.get().tool).toBe("cutout");
+    await opened(flyout);
+    for (let i = 0; i < 5; i++) await flush();
+    expect(flyout.hidden).toBe(false);
+    expect(flyout.find((e) => e.getAttribute("role") === "radiogroup")).toBeDefined();
+    expect(chooser.mounts).toBe(1);
+    t.handle.dispose();
   });
 });

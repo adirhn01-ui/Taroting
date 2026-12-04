@@ -13,6 +13,22 @@ describe("createToolStore", () => {
     expect(DEFAULT_TOOL_STATE.sizes.pen).toBe(4);
     expect(b.get().sizes.pen).toBe(4);
   });
+
+  it("seeds cutShape from its third argument, rect by default (0.9.7)", () => {
+    expect(DEFAULT_TOOL_STATE.cutShape).toBe("rect");
+    expect(createToolStore().get().cutShape).toBe("rect");
+    expect(createToolStore(4032, 3024, "lasso").get().cutShape).toBe("lasso");
+    expect(createToolStore(0, 0, "polygon").get().cutShape).toBe("polygon");
+    // the remembered shape never changes the sizes
+    expect(createToolStore(4032, 3024, "ellipse").get().sizes).toEqual(createToolStore(4032, 3024).get().sizes);
+  });
+
+  it("Cut out is a tool of its own and never touches the Brush preset", () => {
+    const s = withTool(createToolStore().get(), "marker");
+    const c = withTool(s, "cutout");
+    expect([c.tool, c.brush]).toEqual(["cutout", "marker"]);
+    expect(withTool(c, "cutout")).toBe(c);
+  });
 });
 
 describe("createToolStore(canvas) (0.9.6)", () => {

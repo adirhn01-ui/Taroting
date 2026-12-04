@@ -1,0 +1,59 @@
+/* Cut out in the image editor (0.9.7), loaded with the tool.
+   The surface is the ink surface's look (ink/ink.css .imged-ink): it fills
+   the stage under the selection chrome, so a piece's handles stay on top.
+   The outline being drawn is the PDF editor's marquee look (marks.css
+   .pdfmk-marquee / .pdfmk-cut-guide / .pdfmk-cut-first): a dashed accent
+   line, a 12 % accent fill, never scaled with the zoom. */
+
+.imged-cut {
+  position: absolute;
+  inset: 0;
+  z-index: var(--z-stage-overlay);
+  touch-action: none;
+  user-select: none;
+  cursor: crosshair;
+  overflow: hidden;
+}
+
+.imged-cut__svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+  pointer-events: none;
+}
+
+.imged-cut__path {
+  fill: color-mix(in srgb, var(--accent) 12%, transparent);
+  stroke: var(--accent);
+  stroke-width: 1;
+  stroke-dasharray: 4 3;
+  vector-effect: non-scaling-stroke;
+}
+
+.imged-cut__guide {
+  fill: none;
+  stroke: var(--accent);
+  stroke-width: 1;
+  stroke-dasharray: 2 3;
+  stroke-opacity: 0.8;
+  vector-effect: non-scaling-stroke;
+}
+
+.imged-cut__first {
+  fill: #fff;
+  stroke: var(--accent);
+  stroke-width: 1;
+  vector-effect: non-scaling-stroke;
+}
+.imged-cut__first--hot {
+  fill: var(--accent);
+}
+
+/* While a polygon is open, a corner placed on a piece's handle reaches the
+   surface instead of starting a resize. Four classes: it must beat the
+   handles' own pointer-events rule in layers-panel.css (three). */
+.imged-cut-drafting .imged-select .stage-overlay__selbox .stage-overlay__handle {
+  pointer-events: none;
+}

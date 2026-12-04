@@ -30,7 +30,8 @@ export type ImgIconName =
   | "drawing"
   | "image"
   | "text"
-  | "solid";
+  | "solid"
+  | "cutout";
 
 /** A Record over the union, so the compiler demands a path for every name the
  *  panels and tools may ask for: a missing glyph would render as an empty,
@@ -69,6 +70,9 @@ export const IMG_ICON_PATHS: Readonly<Record<ImgIconName, string>> = {
   image: '<rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="9" cy="10" r="2"/><path d="m21 17-5-5-9 8"/>',
   text: '<path d="M4 7V5h16v2"/><path d="M12 5v14"/><path d="M9 19h6"/>',
   solid: '<rect x="4" y="4" width="16" height="16" rx="2"/><path d="M4 14 14 4M4 20 20 4M10 20 20 10"/>',
+  // Cut out: the PDF editor's drawing, character for character (one tool, one
+  // picture in both editors; icons.test.ts pins the two together).
+  cutout: '<rect x="3" y="3" width="11" height="11" rx="1" stroke-dasharray="2 2.5"/><rect x="10" y="10" width="11" height="11" rx="1"/>',
 };
 
 /** `size` defaults to 16, as `icon()` does. */

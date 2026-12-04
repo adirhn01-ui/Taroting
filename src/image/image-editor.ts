@@ -48,6 +48,7 @@ import { mountImageInspector } from "./inspector";
 import {
   addPhotoLayer,
   findLayer,
+  hasCuts,
   layersOf,
   nextSelectionAfterRemove,
   removeLayer,
@@ -64,6 +65,8 @@ import type { RenderSources } from "./render/export";
 import { ensureFonts, missingFonts, onFontsChanged } from "../fonts";
 import { missingFontNotice } from "../core/font-id";
 import { saveBlob } from "./save";
+import { loadCutDraw } from "./render/cut-slot";
+import type { CutTool } from "./cut/cut-tool";
 import { mountSelectTool } from "./select-tool";
 import { SIZE_MAX, SIZE_MIN, createToolStore, withTool } from "./tool-state";
 import type { ToolId, ToolState } from "./tool-state";
@@ -94,9 +97,9 @@ export function stepSize(size: number, dir: 1 | -1): number {
   return Math.min(SIZE_MAX, Math.max(SIZE_MIN, next));
 }
 
-/** Which size a tool's `[` / `]` changes; the select tool has none. */
+/** Which size a tool's `[` / `]` changes; Select and Cut out have none. */
 function sizeKey(tool: ToolId): keyof ToolState["sizes"] | null {
-  return tool === "select" ? null : tool;
+  return tool === "select" || tool === "cutout" ? null : tool;
 }
 
 /** `s` with the active tool's size one rung up or down: picture px on the
@@ -278,12 +281,28 @@ export async function mountImageEditor(
 ): Promise<{ dispose(): Promise<void> }> {
   const noop = { dispose: async (): Promise<void> => {} };
   if (isStale()) return noop;
+  // A project holding cut-outs draws them with the Cut out drawing code, a
+  // chunk of its own: loaded before the first frame, so the stage never shows
+  // a piece as a rectangle. `hasCuts` reads raw keys, so it is safe before the
+  // project is validated. A failed load still opens the editor (the cuts
+  // draw the plain way) and says so; picking Cut out tries the load again.
+  let cutDrawFailed = false;
+  if (hasCuts(loaded.project)) {
+    try {
+      await loadCutDraw();
+    } catch {
+      cutDrawFailed = true;
+    }
+    if (isStale()) return noop;
+  }
   // Everything a half-built mount must undo if something below throws: the
   // shell must never be left holding a session nobody will dispose, or a
   // `currentSession` that points at a screen that is not there.
   const built: Built = { session: null, teardown: [], closeOverlays: null };
   try {
-    return mount(root, route, loaded, built);
+    const handle = mount(root, route, loaded, built);
+    if (cutDrawFailed) toast.error("Cut-outs can't be shown right now.");
+    return handle;
   } catch (e) {
     // Body-parked surfaces first, as dispose() does (a relink dialog opened
     // just before the throw): they hold keyboard tokens and callbacks into
@@ -437,7 +456,8 @@ function mount(
 
   // The start sizes follow the canvas: a big photo at "fit" gets a pen about
   // as wide on screen as a small one does.
-  const tools = createToolStore(session.project.timeline.width, session.project.timeline.height);
+  // Cut out starts on the shape it last cut with, in either editor.
+  const tools = createToolStore(session.project.timeline.width, session.project.timeline.height, settingsStore.get().cutShape);
   const selection = new Store<string | null>(layersOf(session.project)[0]?.trackId ?? null);
   const mode = new Store<"idle" | "crop-image" | "crop-layer">("idle");
   const textEdit = new Store<TextEditHandle | null>(null);
@@ -1034,6 +1054,15 @@ function mount(
   });
   mountChild(selectTool);
   mountChild(mountInk(ctx));
+  // Cut out: loaded and mounted the first time it becomes the tool (below),
+  // then kept; torn down here in the mount order.
+  let cutTool: CutTool | null = null;
+  let cutToolLoading = false;
+  undo.push(() => {
+    const c = cutTool;
+    cutTool = null;
+    c?.dispose();
+  });
   // Last, so it is torn down FIRST: an open text lands before anything else
   // goes, and before the session's final save.
   const textTool = mountTextTool(ctx, textEdit);
@@ -1107,6 +1136,8 @@ function mount(
   bind("imgEraser", () => setTool("eraser"));
   bind("imgShape", () => setTool("shape"));
   bind("imgText", () => setTool("text"));
+  // C: Cut out with the shape it last used (one action for both editors)
+  bind("pdfCutOut", () => setTool("cutout"));
   bind("imgRuler", toggleRuler);
   bind("imgSizeDown", () => nudgeSize(-1));
   bind("imgSizeUp", () => nudgeSize(1));
@@ -1135,6 +1166,9 @@ function mount(
   // keyboard and answers Escape itself.
   const onEscape = (e: KeyboardEvent): void => {
     if (e.key !== "Escape" || e.defaultPrevented || e.repeat) return;
+    // A cut being drawn takes Escape itself (its key listener is added on the
+    // press, after this one): it drops that cut and the tool stays Cut out.
+    if (cutTool?.busy()) return;
     if (isTypingTarget(e.target) || shortcutsBlocked() || modalOpen()) return;
     const m = mode.get();
     if (m !== "idle") {
@@ -1156,6 +1190,30 @@ function mount(
   };
   window.addEventListener("keydown", onEscape, true);
   undo.push(() => window.removeEventListener("keydown", onEscape, true));
+
+  // The Cut out tool's code arrives the first time it is picked.
+  const loadCutTool = (): void => {
+    if (cutTool || cutToolLoading || disposed) return;
+    cutToolLoading = true;
+    import("./cut/cut-tool").then(
+      (m) => {
+        cutToolLoading = false;
+        if (disposed || cutTool) return;
+        cutTool = m.mountCutTool(ctx, { select: selectTool });
+      },
+      (e: unknown) => {
+        cutToolLoading = false;
+        if (disposed) return;
+        toast.error("Cut out can't be used right now.", { detail: describeError(e), op: "Image editor" });
+        if (tools.get().tool === "cutout") setTool("select");
+      },
+    );
+  };
+  unsubs.push(
+    tools.subscribe((s) => {
+      if (s.tool === "cutout") loadCutTool();
+    }),
+  );
 
   /* ---------------- paste and drop ---------------- */
 

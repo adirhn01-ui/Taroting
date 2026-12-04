@@ -255,3 +255,64 @@ describe("off the boot path", () => {
     expect(src).not.toMatch(/["'](?:\.\.\/)+core\/pdf-open["']/);
   });
 });
+
+/** Every module `entry` loads STATICALLY, itself included, as "src/…" paths:
+ *  relative specifiers only (packages are not walked), `<p>.ts` then
+ *  `<p>/index.ts`, stylesheets and JSON counted but not read. */
+function staticClosure(entry: string): Set<string> {
+  const seen = new Set<string>();
+  const exists = (rel: string): boolean => {
+    try {
+      readFileSync(resolve(root, rel));
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const walk = (file: string): void => {
+    if (seen.has(file)) return;
+    seen.add(file);
+    if (file.endsWith(".css") || file.endsWith(".json")) return;
+    for (const spec of staticSpecifiers(read(file))) {
+      let target = resolveRel(file, spec);
+      if (target === null) continue;
+      if (!exists(target) && target.endsWith(".ts")) {
+        const index = `${target.slice(0, -3)}/index.ts`;
+        if (exists(index)) target = index;
+      }
+      if (exists(target)) walk(target);
+    }
+  };
+  walk(entry);
+  return seen;
+}
+
+/** Cut out (0.9.7): the drawing of pieces and spots, the cut model and the
+ *  tool are lazy chunks of their own. A project without a cut, in an editor
+ *  where Cut out is never picked, loads none of them. */
+describe("Cut out stays out of the image editor's start", () => {
+  const closure = staticClosure("src/image/image-editor.ts");
+
+  it("the walker sees the editor's own modules (and walks into an index)", () => {
+    // a walker that stopped at the entry would pass everything below
+    expect(closure).toContain("src/image/layers.ts");
+    expect(closure).toContain("src/image/render/cut-slot.ts");
+    expect(closure).toContain("src/image/toolbar.ts");
+    expect(closure).toContain("src/image/render/index.ts");
+    // and the lazy halves, walked on their own, do reach what they need
+    expect(staticClosure("src/image/render/cut-draw.ts")).toContain("src/core/cut-outline.ts");
+    expect(staticClosure("src/image/cut/cut-tool.ts")).toContain("src/image/cut/cut-model.ts");
+  });
+
+  it("the editor's static closure holds no cut drawing, cut model or cut tool", () => {
+    for (const lazy of ["src/image/render/cut-draw.ts", "src/image/cut/cut-model.ts", "src/image/cut/cut-tool.ts"]) {
+      expect(closure.has(lazy), lazy).toBe(false);
+    }
+  });
+
+  it("the editor reaches the tool only through its dynamic import", () => {
+    const src = read("src/image/image-editor.ts");
+    expect(src).toContain('import("./cut/cut-tool")');
+    expect(src).not.toMatch(/^\s*import\s+(?!type\b)[^;]*?from\s+["']\.\/cut\/cut-tool["']/m);
+  });
+});

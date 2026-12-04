@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createBlankImageProject } from "../core/image-project";
-import { blockShortcuts } from "../core/shortcuts";
+import { blockShortcuts, findConflicts } from "../core/shortcuts";
 import type { MediaInfo, MediaRef, ProjectFile } from "../core/types";
 import { addGeneratorLayer, addPhotoLayer, layersOf } from "./layers";
 
@@ -49,6 +49,34 @@ const h = vi.hoisted(() => ({
   fontsChanged: null as null | (() => void),
   /** times the shell told the select tool (its crop ghost) the fonts changed */
   ghostPokes: 0,
+  /** loadCutDraw calls, and how the pending one finishes (null: at once) */
+  cutLoads: 0,
+  cutLoad: null as null | { resolve(): void; reject(e: unknown): void },
+  cutLoadWaits: false,
+  /** Cut out tools mounted, what they were handed, and what busy() answers */
+  cutMounts: [] as { select: unknown }[],
+  cutBusy: false,
+  cutDisposed: 0,
+}));
+
+vi.mock("./render/cut-slot", () => ({
+  cutDrawer: () => null,
+  loadCutDraw: () => {
+    h.cutLoads++;
+    if (!h.cutLoadWaits) return Promise.resolve({});
+    return new Promise((resolve, reject) => {
+      h.cutLoad = { resolve: () => resolve({}), reject };
+    });
+  },
+}));
+vi.mock("./cut/cut-tool", () => ({
+  mountCutTool: (_ctx: unknown, deps: { select: unknown }) => {
+    h.cutMounts.push(deps);
+    return {
+      busy: () => h.cutBusy,
+      dispose: () => void h.cutDisposed++,
+    };
+  },
 }));
 
 vi.mock("../fonts", () => ({
@@ -167,6 +195,9 @@ vi.mock("./select-tool", () => ({
     cropLayer: () => {},
     revertCrop: () => {},
     fontsChanged: () => void h.ghostPokes++,
+    chrome: {},
+    grab: () => {},
+    hitTest: () => null,
   }),
 }));
 vi.mock("./ink/ink", () => ({
@@ -275,7 +306,7 @@ vi.mock("../core/session", async (importOriginal) => {
 });
 
 const { mountImageEditor, writeProjectThumb } = await import("./image-editor");
-const { currentSession } = await import("../core/session");
+const { currentSession, settingsStore } = await import("../core/session");
 
 /* ---------------- fake DOM ---------------- */
 
@@ -376,6 +407,12 @@ beforeEach(() => {
   h.fontMissing.clear();
   h.fontsChanged = null;
   h.ghostPokes = 0;
+  h.cutLoads = 0;
+  h.cutLoad = null;
+  h.cutLoadWaits = false;
+  h.cutMounts.length = 0;
+  h.cutBusy = false;
+  h.cutDisposed = 0;
   modal = false;
   win = Object.assign(new Target(), {
     requestAnimationFrame: () => 1,
@@ -429,18 +466,19 @@ function withPhotos(...paths: string[]): ProjectFile {
   return p;
 }
 
-async function mount(project: ProjectFile) {
+async function mount(project: ProjectFile, isStale: () => boolean = () => false) {
   const root = new Root();
   const handle = await mountImageEditor(
     root as unknown as HTMLElement,
     { view: "editor", projectPath: "C:/Users/Ana/Documents/Taroting/Holiday card.trt" } as never,
-    () => false,
+    isStale,
     { project, missing: [], recovered: false },
   );
   const ctx = h.ctx as unknown as {
     mode: { get(): string; set(m: string): void };
     selection: { get(): string | null; set(id: string | null): void };
     session: { project: ProjectFile; commit(fn: (p: ProjectFile) => ProjectFile): void };
+    tools: { get(): { tool: string; cutShape: string }; set(s: unknown): void };
   };
   const $ = (sel: string): El => root.querySelector(sel)!;
   const key = (k: string, extra: Record<string, unknown> = {}): void =>
@@ -944,5 +982,175 @@ describe("fonts on the image canvas", () => {
     await flush();
     expect(h.fontCalls).toEqual(["watch", "ensure:lib:Pasted/i"]);
     await m.handle.dispose();
+  });
+});
+
+/* ---------------- 0.9.7: Cut out ---------------- */
+
+/** A photo with a cut-out of itself above it, written the way a cut leaves it. */
+function withPiece(): ProjectFile {
+  const p = withPhotos("C:/p/harbour.jpg");
+  const [src] = p.timeline.tracks.filter((t) => t.kind === "video" && t.clips.length === 1);
+  const piece = addPhotoLayer(p, photo("C:/p/harbour.jpg"), { above: src!.id });
+  const tracks = piece.project.timeline.tracks.map((t) => {
+    const c = t.clips[0]!;
+    if (t.id === piece.trackId) {
+      return { ...t, name: "Cut-out 1", clips: [{ ...c, piece: { box: [10, 10, 40, 30] as [number, number, number, number] }, transform: { ...c.transform!, crop: { x: 10, y: 10, w: 40, h: 30 } } }] };
+    }
+    if (t.id === src!.id) return { ...t, clips: [{ ...c, holes: [{ of: piece.trackId, box: [10, 10, 40, 30] as [number, number, number, number] }] }] };
+    return t;
+  });
+  return { ...piece.project, timeline: { ...piece.project.timeline, tracks } };
+}
+
+/** Wait (a few turns of the event loop) until `ok` holds: a dynamic import
+ *  settles after more than a handful of microtasks. */
+async function until(ok: () => boolean): Promise<void> {
+  for (let i = 0; i < 50 && !ok(); i++) await new Promise((r) => setTimeout(r, 0));
+}
+
+describe("Cut out in the shell (0.9.7)", () => {
+  const C = { key: "c", code: "KeyC" };
+
+  it("a 0.9.6 project mounts without loading any cut code, and nothing loads until Cut out is picked", async () => {
+    const m = await mount(withPhotos("C:/p/harbour.jpg"));
+    await flush();
+    expect(h.cutLoads).toBe(0);
+    expect(h.cutMounts).toHaveLength(0);
+    // [ / ] and every other tool leave it alone
+    m.key("v", { code: "KeyV" });
+    m.key("e", { code: "KeyE" });
+    for (let i = 0; i < 5; i++) await new Promise((r) => setTimeout(r, 0));
+    expect(h.cutMounts).toHaveLength(0);
+    await m.handle.dispose();
+  });
+
+  it("a project with a cut-out waits for the drawing code before it mounts", async () => {
+    h.cutLoadWaits = true;
+    const p = withPiece();
+    let done = false;
+    const pending = mount(p).then((m) => {
+      done = true;
+      return m;
+    });
+    await flush();
+    expect(h.cutLoads).toBe(1);
+    // nothing of the editor exists yet: no panel, no session
+    expect(h.ctx).toBeNull();
+    expect(h.sessions).toHaveLength(0);
+    expect(done).toBe(false);
+    h.cutLoad!.resolve();
+    const m = await pending;
+    expect(h.ctx).not.toBeNull();
+    expect(h.toasts).toEqual([]);
+    // the cut-out survived the load's validation
+    expect(layersOf(m.ctx.session.project).map((l) => l.name)).toEqual(["Cut-out 1", "harbour"]);
+    await m.handle.dispose();
+  });
+
+  it("a mount made stale during that load returns the no-op handle and touches nothing", async () => {
+    h.cutLoadWaits = true;
+    let stale = false;
+    const pending = mount(withPiece(), () => stale);
+    await flush();
+    stale = true;
+    h.cutLoad!.resolve();
+    const m = await pending;
+    expect(h.ctx).toBeNull();
+    expect(h.sessions).toHaveLength(0);
+    expect(currentSession.get()).toBe(null);
+    expect(m.root.innerHTML).toBe("");
+    await m.handle.dispose();
+  });
+
+  it("a failed load still opens the editor and says the cut-outs can't be shown", async () => {
+    h.cutLoadWaits = true;
+    const pending = mount(withPiece());
+    await flush();
+    h.cutLoad!.reject(new Error("chunk gone"));
+    const m = await pending;
+    expect(h.ctx).not.toBeNull();
+    expect(h.toasts).toEqual(["error:Cut-outs can't be shown right now."]);
+    await m.handle.dispose();
+  });
+
+  it("C picks Cut out (the tool's code loads then) and Escape goes back to Select", async () => {
+    const m = await mount(withPhotos("C:/p/harbour.jpg"));
+    m.key("c", C);
+    expect(m.ctx.tools.get().tool).toBe("cutout");
+    await until(() => h.cutMounts.length > 0);
+    expect(h.cutMounts).toHaveLength(1);
+    // handed the Select tool's hooks it needs
+    expect(h.cutMounts[0]!.select).toMatchObject({ chrome: {}, grab: expect.any(Function), hitTest: expect.any(Function) });
+    m.key("Escape", { code: "Escape" });
+    expect(m.ctx.tools.get().tool).toBe("select");
+    // picked again: the same tool, not a second one
+    m.key("c", C);
+    for (let i = 0; i < 5; i++) await new Promise((r) => setTimeout(r, 0));
+    expect(h.cutMounts).toHaveLength(1);
+    await m.handle.dispose();
+    expect(h.cutDisposed).toBe(1);
+  });
+
+  it("Escape while a cut is being drawn is the cut's: the tool stays Cut out", async () => {
+    const m = await mount(withPhotos("C:/p/harbour.jpg"));
+    m.key("c", C);
+    await until(() => h.cutMounts.length > 0);
+    h.cutBusy = true;
+    m.key("Escape", { code: "Escape" });
+    expect(m.ctx.tools.get().tool).toBe("cutout");
+    h.cutBusy = false;
+    m.key("Escape", { code: "Escape" });
+    expect(m.ctx.tools.get().tool).toBe("select");
+    await m.handle.dispose();
+  });
+
+  it("[ and ] do nothing under Cut out", async () => {
+    const m = await mount(withPhotos("C:/p/harbour.jpg"));
+    m.key("c", C);
+    const before = m.ctx.tools.get();
+    m.key("]", { code: "BracketRight" });
+    m.key("[", { code: "BracketLeft" });
+    expect(m.ctx.tools.get()).toBe(before);
+    await m.handle.dispose();
+  });
+
+  it("Cut out starts on the shape Settings remembers", async () => {
+    const prev = settingsStore.get();
+    settingsStore.set({ ...prev, cutShape: "polygon" });
+    try {
+      const m = await mount(withPhotos("C:/p/harbour.jpg"));
+      expect(m.ctx.tools.get().cutShape).toBe("polygon");
+      await m.handle.dispose();
+    } finally {
+      settingsStore.set(prev);
+    }
+  });
+
+  it("an image action someone bound to C in 0.9.6 keeps C here; neither binding is lost", async () => {
+    // The first listed action with a handler wins a shared chord (setBindings
+    // walks DEFAULT_SHORTCUTS in order, and every image tool is listed before
+    // pdfCutOut): the Eraser, as before 0.9.7. Settings flags the clash and
+    // keeps both, so the person decides.
+    const prev = settingsStore.get();
+    settingsStore.set({ ...prev, shortcuts: { ...prev.shortcuts, imgEraser: "C" } });
+    try {
+      const m = await mount(withPhotos("C:/p/harbour.jpg"));
+      m.key("c", C);
+      expect(m.ctx.tools.get().tool).toBe("eraser");
+      for (let i = 0; i < 5; i++) await new Promise((r) => setTimeout(r, 0));
+      expect(h.cutMounts).toHaveLength(0);
+      expect(settingsStore.get().shortcuts.imgEraser).toBe("C");
+      expect(settingsStore.get().shortcuts.pdfCutOut).toBe("C");
+      // and Settings marks the pair in the image editor, so the person sees it
+      expect(findConflicts(settingsStore.get().shortcuts)).toContainEqual({ chord: "C", mode: "image", actions: ["imgEraser", "pdfCutOut"] });
+      // the toolbar's Cut out button still picks it (that path is the store)
+      m.ctx.tools.set({ ...m.ctx.tools.get(), tool: "cutout" });
+      await until(() => h.cutMounts.length > 0);
+      expect(h.cutMounts).toHaveLength(1);
+      await m.handle.dispose();
+    } finally {
+      settingsStore.set(prev);
+    }
   });
 });

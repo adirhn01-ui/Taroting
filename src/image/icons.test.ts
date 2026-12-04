@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { PDF_ICON_PATHS } from "../pdf/editor/marks/icons";
 import { icon } from "../ui/icons";
 import { IMG_ICON_PATHS, imgIcon } from "./icons";
 import type { ImgIconName } from "./icons";
@@ -38,7 +39,7 @@ describe("imgIcon", () => {
     const locked: ImgIconName[] = [
       "select", "pen", "pencil", "marker", "eraser", "shapes", "ruler", "undo", "redo", "copy",
       "eye", "eyeOff", "layers", "crop", "canvas", "rotateLeft", "rotateRight", "flipH", "flipV", "fit",
-      "drawing", "image", "text", "solid",
+      "drawing", "image", "text", "solid", "cutout",
     ];
     expect(NAMES.sort()).toEqual([...locked].sort());
     const seen = new Set<string>();
@@ -50,5 +51,9 @@ describe("imgIcon", () => {
       expect(seen.has(p), `${name} duplicates another glyph`).toBe(false);
       seen.add(p);
     }
+  });
+
+  it("draws Cut out exactly as the PDF editor does (0.9.7)", () => {
+    expect(IMG_ICON_PATHS.cutout).toBe(PDF_ICON_PATHS.cutout);
   });
 });

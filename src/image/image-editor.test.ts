@@ -87,6 +87,12 @@ describe("nudgeToolSize ([ and ], 0.9.6)", () => {
     const top = { ...base, tool: "pen" as const, sizes: { ...base.sizes, pen: 1000 } };
     expect(nudgeToolSize(top, 1)).toBe(top);
   });
+
+  it("does nothing under Cut out (0.9.7): it has no size", () => {
+    const cut = { ...base, tool: "cutout" as const };
+    expect(nudgeToolSize(cut, 1)).toBe(cut);
+    expect(nudgeToolSize(cut, -1)).toBe(cut);
+  });
 });
 
 describe("exportSourceHint", () => {

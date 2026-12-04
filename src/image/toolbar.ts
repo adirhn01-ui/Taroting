@@ -20,11 +20,18 @@
 // actually flipped — a colour-picker drag re-notifies the tool store every
 // frame, and that must not rewrite six buttons' attributes each time. The
 // titles carry the LIVE chord ("Brush: Pen (P)"), re-read when Settings change.
+//
+// CUT OUT (0.9.7). The last button. A click picks the tool AND opens the
+// pop-up with the four shapes (Rectangle, Ellipse, Lasso, Polygon); a second
+// click closes it. C picks the tool with the remembered shape and opens
+// nothing. Cut out has no size: the size button hides while it is the tool,
+// and the pop-up opens on its own. The chooser is imported the first time the
+// pop-up opens for it, never at start-up.
 
-import type { ActionId, InkKind, ShapeKind } from "../core/types";
+import type { ActionId, CutShapeKind, InkKind, ShapeKind } from "../core/types";
 import { describeError } from "../core/ipc";
 import { blockShortcuts } from "../core/shortcuts";
-import { normalizeHexColor, settingsStore } from "../core/session";
+import { normalizeHexColor, settingsStore, updateSettings } from "../core/session";
 import { fillable } from "../core/shape-look";
 import { BASE_INK_COLORS, inkPresets, pushRecentColor, withRecent } from "../ui/color-button";
 import type { ColorPickerHandle } from "../ui/color-picker";
@@ -60,7 +67,8 @@ type PickKey = ColorKey | "fill";
 /** A button on the row: a tool, or the Brush that stands for the presets. */
 type RowTool = ToolId | "brush";
 /** Which panel the size pop-up shows. */
-type Family = "brush" | "eraser" | "shape" | "text";
+type Family = "brush" | "eraser" | "shape" | "text" | "cutout";
+type ChooserModule = typeof import("./ink/cut-shape-panel");
 
 const TOOLS: readonly { id: RowTool; action: ActionId | null; label: string; icon: ImgIconName }[] = [
   { id: "select", action: "imgSelect", label: "Select", icon: "select" },
@@ -69,6 +77,8 @@ const TOOLS: readonly { id: RowTool; action: ActionId | null; label: string; ico
   { id: "eraser", action: "imgEraser", label: "Eraser", icon: "eraser" },
   { id: "shape", action: "imgShape", label: "Shapes", icon: "shapes" },
   { id: "text", action: "imgText", label: "Text", icon: "text" },
+  // last, as in the PDF editor's row; C is the one Cut out key of both editors
+  { id: "cutout", action: "pdfCutOut", label: "Cut out", icon: "cutout" },
 ];
 
 const PRESET_LABEL: Readonly<Record<InkKind, string>> = { pen: "Pen", pencil: "Pencil", marker: "Marker" };
@@ -81,7 +91,7 @@ export const FILL_NONE_LABEL = "None";
 /** What the fill picker opens on while there is no fill. */
 const FILL_DEFAULT = "#ffffff";
 
-const FAMILY_TITLE: Readonly<Record<Exclude<Family, "text">, string>> = {
+const FAMILY_TITLE: Readonly<Record<Exclude<Family, "text" | "cutout">, string>> = {
   brush: "Brush settings",
   eraser: "Eraser settings",
   shape: "Shape settings",
@@ -162,11 +172,11 @@ function colorKeyOf(tool: ToolId): ColorKey | null {
   return tool === "pen" || tool === "pencil" || tool === "marker" || tool === "shape" || tool === "text" ? tool : null;
 }
 function sizeKeyOf(tool: ToolId): SizeKey | null {
-  return tool === "select" ? null : tool;
+  return tool === "select" || tool === "cutout" ? null : tool;
 }
 function familyOf(tool: ToolId): Family | null {
   if (isInkKind(tool)) return "brush";
-  return tool === "eraser" || tool === "shape" || tool === "text" ? tool : null;
+  return tool === "eraser" || tool === "shape" || tool === "text" || tool === "cutout" ? tool : null;
 }
 /** Does the next shape take a fill? Rectangles and ellipses do. */
 const fillShown = (s: ToolState): boolean => s.tool === "shape" && fillable(s.shape);
@@ -210,7 +220,7 @@ export function mountToolbar(host: HTMLElement, ctx: ImageEditorCtx): { dispose(
     b.dataset.tool = t.id;
     toolBtns.set(t.id, b);
     row.appendChild(b);
-    if (t.id === "brush") continue;
+    if (t.id === "brush" || t.id === "cutout") continue;
     const id = t.id;
     on(b, "click", () => {
       ctx.tools.update((s) => withTool(s, id));
@@ -229,6 +239,23 @@ export function mountToolbar(host: HTMLElement, ctx: ImageEditorCtx): { dispose(
       return;
     }
     ctx.tools.update((st) => withTool(st, presetOf(st)));
+  });
+  const cutBtn = toolBtns.get("cutout")!;
+  on(cutBtn, "click", (e) => {
+    // detail 0: Enter or Space on the button, so the pop-up takes the focus
+    const keyboard = (e as MouseEvent).detail === 0;
+    cutBtn.blur();
+    // Already cutting: the click opens (or closes) the shapes.
+    if (ctx.tools.get().tool === "cutout") {
+      if (flyoutOpen || wantChooser) closeFlyout();
+      else openFlyout(keyboard);
+      return;
+    }
+    ctx.tools.update((st) => withTool(st, "cutout"));
+    // Another tool's pop-up may still be open (a press on this button is not
+    // "outside"): the shapes take its place.
+    closeFlyout();
+    openFlyout(keyboard);
   });
   row.appendChild(separator());
 
@@ -427,7 +454,45 @@ export function mountToolbar(host: HTMLElement, ctx: ImageEditorCtx): { dispose(
     return brushRead;
   };
 
+  /* Cut out's shapes: the shared chooser, loaded on the first open. */
+  let chooserMod: ChooserModule | null = null;
+  let chooserLoading = false;
+  /** an open was asked for while the chooser loads; a close clears it */
+  let wantChooser = false;
+  let wantFocus = false;
+
+  const writeCutShape = (k: CutShapeKind): void => {
+    ctx.tools.update((s) => (s.cutShape === k ? s : { ...s, cutShape: k }));
+    // one shape for both editors, remembered across restarts
+    void updateSettings({ cutShape: k }).catch((e: unknown) =>
+      toast.error("Couldn't remember the tool settings.", { detail: describeError(e), op: "Settings", title: "Save" }),
+    );
+  };
+
+  const buildChooser = (m: ChooserModule): InkControl => {
+    const c = m.mountCutShapeChooser({ read: () => ctx.tools.get().cutShape, write: writeCutShape });
+    // A pick closes the pop-up: a click on a row (the row has picked by the
+    // time the click reaches here). Arrow keys pick without closing.
+    const onClick = (e: Event): void => {
+      const t = e.target as Element | null;
+      if (!t || typeof t.closest !== "function" || !t.closest(".ink-preset")) return;
+      const keyboard = (e as MouseEvent).detail === 0;
+      closeFlyout();
+      if (keyboard) cutBtn.focus();
+    };
+    c.el.addEventListener("click", onClick);
+    return {
+      el: c.el,
+      sync: c.sync,
+      dispose: () => {
+        c.el.removeEventListener("click", onClick);
+        c.dispose();
+      },
+    };
+  };
+
   const buildPanel = (fam: Exclude<Family, "text">): InkControl => {
+    if (fam === "cutout") return buildChooser(chooserMod!);
     if (fam === "brush") {
       return mountBrushPanel({
         unit: "px",
@@ -486,8 +551,16 @@ export function mountToolbar(host: HTMLElement, ctx: ImageEditorCtx): { dispose(
 
   const onDocPointerDown = (e: Event): void => {
     const t = e.target as Node;
-    // The Brush button toggles the pop-up itself: a press on it is not "outside".
-    if (!sizeWrap.contains(t) && !brushBtn.contains(t)) closeFlyout();
+    // The Brush and Cut out buttons toggle the pop-up themselves: a press on
+    // one is not "outside".
+    if (!sizeWrap.contains(t) && !brushBtn.contains(t) && !cutBtn.contains(t)) closeFlyout();
+  };
+  /** Close by a key inside the pop-up; focus goes back to the button it
+   *  opened from (the size button is hidden under Cut out). */
+  const closeFromKey = (): void => {
+    const cut = flyoutFam === "cutout";
+    closeFlyout();
+    (cut ? cutBtn : sizeBtn).focus();
   };
   // A mouse click on a preset or on More blurs that button, so focus lands on
   // the page and the pop-up's own Escape never hears the key, while the
@@ -499,13 +572,40 @@ export function mountToolbar(host: HTMLElement, ctx: ImageEditorCtx): { dispose(
     k.preventDefault();
     const a = document.activeElement;
     const refocus = !a || a === document.body || sizeWrap.contains(a);
+    const cut = flyoutFam === "cutout";
     closeFlyout();
-    if (refocus) sizeBtn.focus();
+    // Cut out's button is never where focus was: only a key inside the
+    // pop-up sends it back there.
+    if (cut) {
+      if (a && sizeWrap.contains(a)) cutBtn.focus();
+    } else if (refocus) sizeBtn.focus();
   };
-  const openFlyout = (): void => {
+  const openFlyout = (focusChoice = false): void => {
     if (flyoutOpen) return;
     const fam = familyOf(ctx.tools.get().tool);
     if (!fam) return;
+    if (fam === "cutout" && !chooserMod) {
+      // Opens when the chooser arrives, if nothing closed it meanwhile.
+      wantChooser = true;
+      wantFocus = focusChoice;
+      if (chooserLoading) return;
+      chooserLoading = true;
+      import("./ink/cut-shape-panel").then(
+        (m) => {
+          chooserLoading = false;
+          chooserMod = m;
+          if (!wantChooser || disposed || ctx.tools.get().tool !== "cutout") return;
+          wantChooser = false;
+          openFlyout(wantFocus);
+        },
+        () => {
+          // the tool still cuts with the remembered shape
+          chooserLoading = false;
+          wantChooser = false;
+        },
+      );
+      return;
+    }
     flyoutOpen = true;
     showContent(fam);
     flyout.hidden = false;
@@ -516,11 +616,18 @@ export function mountToolbar(host: HTMLElement, ctx: ImageEditorCtx): { dispose(
     unregisterFlyout = ctx.registerOverlay(closeFlyout);
     document.addEventListener("pointerdown", onDocPointerDown, true);
     document.addEventListener("keydown", onDocKeyDown);
+    if (fam === "cutout") {
+      // a mouse click leaves focus alone (Space stays the pan key); a key
+      // press on the button lands on the shape in hand
+      if (focusChoice) panel?.el.querySelector<HTMLElement>('[aria-checked="true"]')?.focus();
+      return;
+    }
     // Straight to the size: arrows adjust it at once.
     const range = panel ? panel.el.querySelector<HTMLElement>('input[type="range"]') : slider;
     range?.focus();
   };
   const closeFlyout = (): void => {
+    wantChooser = false;
     if (!flyoutOpen) return;
     flyoutOpen = false;
     flyout.hidden = true;
@@ -553,16 +660,16 @@ export function mountToolbar(host: HTMLElement, ctx: ImageEditorCtx): { dispose(
     if (k.key === "Escape" || (k.key === "Enter" && field)) {
       k.preventDefault();
       k.stopPropagation();
-      closeFlyout();
-      sizeBtn.focus();
+      closeFromKey();
     }
   });
   on(sizeWrap, "focusout", (e) => {
     const next = (e as FocusEvent).relatedTarget as Node | null;
     // null = focus went nowhere in particular (a click on the stage, a blur()):
     // the outside-pointer rule closes those. Only focus moving to another
-    // control closes it here (the Brush button toggles it on its own click).
-    if (next && !sizeWrap.contains(next) && next !== brushBtn) closeFlyout();
+    // control closes it here (the Brush and Cut out buttons toggle it on their
+    // own click).
+    if (next && !sizeWrap.contains(next) && next !== brushBtn && next !== cutBtn) closeFlyout();
   });
   on(slider, "input", () => {
     const v = sliderToSize(Number(slider.value));
@@ -660,6 +767,7 @@ export function mountToolbar(host: HTMLElement, ctx: ImageEditorCtx): { dispose(
     /** undefined = never painted; null = no fill */
     fill: undefined as string | null | undefined,
     sizeVisible: null as boolean | null,
+    sizeBtnHidden: null as boolean | null,
     size: "",
     eraserVisible: null as boolean | null,
     eraserMode: "",
@@ -763,12 +871,22 @@ export function mountToolbar(host: HTMLElement, ctx: ImageEditorCtx): { dispose(
 
     const sk = sizeKeyOf(s.tool);
     const fam = familyOf(s.tool);
-    const sizeVisible = sk !== null && fam !== null;
+    // Cut out has no size, but its shapes open in the same pop-up.
+    const sizeVisible = fam !== null && (sk !== null || fam === "cutout");
     if (shown.sizeVisible !== sizeVisible) {
       shown.sizeVisible = sizeVisible;
       setHidden(sizeWrap, !sizeVisible);
     }
     if (!sizeVisible) closeFlyout();
+    const sizeBtnHidden = fam === "cutout";
+    if (shown.sizeBtnHidden !== sizeBtnHidden) {
+      shown.sizeBtnHidden = sizeBtnHidden;
+      // CSSOM, not `hidden`: .btn's own display would win over the attribute
+      sizeBtn.style.display = sizeBtnHidden ? "none" : "";
+    }
+    // Into or out of Cut out with the pop-up open: its shapes and a size
+    // panel are different pop-ups (each opens from its own button).
+    if (flyoutOpen && (fam === "cutout") !== (flyoutFam === "cutout")) closeFlyout();
     if (sk && fam) {
       const isText = fam === "text";
       const size = isText ? clampSize(s.sizes.text) : clampInkSize(s.sizes[sk]);
@@ -784,7 +902,7 @@ export function mountToolbar(host: HTMLElement, ctx: ImageEditorCtx): { dispose(
           if (document.activeElement !== num) num.value = String(size);
         }
       }
-      const title = isText ? `Size: ${size} px` : FAMILY_TITLE[fam];
+      const title = isText ? `Size: ${size} px` : FAMILY_TITLE[fam as Exclude<Family, "text" | "cutout">];
       setTitle(sizeBtn, title);
       setLabel(sizeBtn, title);
     }

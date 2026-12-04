@@ -3,11 +3,11 @@
 // it. Transient: never saved in the project (recent colours live in Settings).
 
 import { Store } from "../core/store";
-import type { FontFamily, FontId, InkEraseMode, InkKind, PressureMode, ShapeKind, SmoothingLevel } from "../core/types";
+import type { CutShapeKind, FontFamily, FontId, InkEraseMode, InkKind, PressureMode, ShapeKind, SmoothingLevel } from "../core/types";
 import { isInkKind } from "./ink/brush";
 import { defaultInkScale } from "./ink/sizes";
 
-export type ToolId = "select" | "pen" | "pencil" | "marker" | "eraser" | "shape" | "text";
+export type ToolId = "select" | "pen" | "pencil" | "marker" | "eraser" | "shape" | "text" | "cutout";
 export type EraserMode = InkEraseMode;
 
 /** canvas px, degrees (−180, 180] */
@@ -40,6 +40,9 @@ export interface ToolState {
   shapeRounded: boolean;
   /** null = hidden */
   ruler: RulerState | null;
+  /** the outline Cut out draws next; remembered in Settings.cutShape (shared
+   *  with the PDF editor), seeded once per mount */
+  cutShape: CutShapeKind;
 }
 
 /** the Text tool's size, screen px */
@@ -62,12 +65,14 @@ export const DEFAULT_TOOL_STATE: ToolState = {
   shapeDashed: false,
   shapeRounded: false,
   ruler: null,
+  cutShape: "rect",
 };
 
 /** A fresh store per mount. Ink, eraser and shape sizes are the defaults times
  *  defaultInkScale(canvas), so the first mark on a big photo at "fit" is about
- *  as wide on screen as 0.9.5's was. Nested objects are copied. */
-export function createToolStore(canvasW = 0, canvasH = 0): Store<ToolState> {
+ *  as wide on screen as 0.9.5's was. Nested objects are copied. `cutShape` is
+ *  the remembered Cut out shape (Settings.cutShape, already sanitized). */
+export function createToolStore(canvasW = 0, canvasH = 0, cutShape: CutShapeKind = "rect"): Store<ToolState> {
   const k = defaultInkScale(canvasW, canvasH);
   const d = DEFAULT_TOOL_STATE.sizes;
   return new Store({
@@ -77,6 +82,7 @@ export function createToolStore(canvasW = 0, canvasH = 0): Store<ToolState> {
     opacity: { ...DEFAULT_TOOL_STATE.opacity },
     pressure: { ...DEFAULT_TOOL_STATE.pressure },
     font: { ...DEFAULT_TOOL_STATE.font },
+    cutShape,
   });
 }
 
