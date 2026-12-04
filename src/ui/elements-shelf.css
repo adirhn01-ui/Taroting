@@ -1,0 +1,108 @@
+/* The Elements shelf (elements-shelf.ts): the last section of the right-hand
+   panel while Cut out is the tool, in the image and the PDF editor. The
+   section itself is a panel section (.insp-section, .insp-section__title);
+   the drag ghost is the video editor's media drag ghost (editor.css). Only
+   what is new is here. Tokens only; no z-index of its own. */
+
+.elem-shelf__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  min-height: 26px;
+}
+
+.elem-shelf__empty {
+  margin: 0;
+  color: var(--text-3);
+  font-size: var(--fs-12);
+}
+
+.elem-shelf__grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: var(--sp-2);
+}
+
+.elem-shelf__tile {
+  position: relative;
+  aspect-ratio: 1;
+  min-width: 0;
+  /* a mouse drag starting on a tile must not select text in the panel */
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+/* Fills the tile and centres the thumbnail in it; transparent parts of the
+   piece show this background, the media rows' thumbnail background. */
+.elem-shelf__place {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  padding: var(--sp-1);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-s);
+  background: var(--bg-active);
+  color: var(--text-3);
+  cursor: grab;
+  overflow: hidden;
+  transition: border-color var(--dur) var(--ease);
+}
+.elem-shelf__place:hover {
+  border-color: var(--border-strong);
+}
+.elem-shelf__place:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+.elem-shelf__place canvas {
+  display: block;
+  max-width: 100%;
+  max-height: 100%;
+  pointer-events: none;
+}
+.elem-shelf__place--blocked {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+/* The remove x: on hover or keyboard focus of its tile, always on a touch
+   screen (no hover there). Hidden by opacity, not visibility, so Tab still
+   reaches it. */
+.elem-shelf__remove {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  opacity: 0;
+  transition: opacity var(--dur) var(--ease);
+}
+.elem-shelf__remove.btn--icon.btn--sm {
+  width: 20px;
+  height: 20px;
+  background: var(--bg-raised);
+  box-shadow: var(--shadow-1);
+}
+.elem-shelf__remove.btn--icon.btn--sm:hover {
+  background: var(--bg-hover);
+}
+.elem-shelf__remove svg {
+  width: 12px;
+  height: 12px;
+}
+.elem-shelf__tile:hover .elem-shelf__remove,
+.elem-shelf__tile:focus-within .elem-shelf__remove {
+  opacity: 1;
+}
+@media (hover: none) {
+  .elem-shelf__remove {
+    opacity: 1;
+  }
+}
+
+/* The drag ghost's thumbnail is a canvas copy of the tile's. */
+.media-drag-ghost__thumb canvas {
+  display: block;
+  max-width: 100%;
+  max-height: 100%;
+}
