@@ -236,6 +236,13 @@ describe("the tool's defaults and style patches", () => {
     expect(applyTextStyle(g, { color: "nope" })).toBe(g);
   });
 
+  it("a hand-edited upper-case colour is the same colour: kept as stored until a real change", () => {
+    const g = gen({ color: "#ABCDEF", bold: false });
+    expect(applyTextStyle(g, { color: "#abcdef" })).toBe(g);
+    expect(applyTextStyle(g, { color: "#ABCDEF" })).toBe(g);
+    expect(applyTextStyle(g, { color: "#123456" })).toEqual(gen({ bold: false, color: "#123456" }));
+  });
+
   it("Impact has no bold or italic face: both go off", () => {
     const out = applyTextStyle(gen({ bold: true, italic: true }), { font: { legacy: "Impact" } });
     expect(out).toEqual(gen({ fontFamily: "Impact", bold: false, italic: false }));

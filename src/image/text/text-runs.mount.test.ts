@@ -49,7 +49,8 @@ interface PickerOpts {
   value: string;
   label: string;
   onPreview(h: string): void;
-  onCommit(h: string): void;
+  onCommit(h: string, closing?: "done" | "cancel"): void;
+  onCancel?(): void;
   onClose?(): void;
 }
 interface PickerRec {
@@ -68,7 +69,9 @@ vi.mock("../../ui/color-picker", () => ({
     const dismiss = (cancel: boolean): void => {
       if (!rec.open) return;
       rec.open = false;
-      opts.onCommit(cancel ? opts.value : cur);
+      // as the real picker: only the closing commit says how it closed
+      if (cancel) opts.onCancel?.();
+      opts.onCommit(cancel ? opts.value : cur, cancel ? "cancel" : "done");
       opts.onClose?.();
     };
     const rec: PickerRec = {
@@ -626,8 +629,8 @@ describe("the text section's colour button (0.9.6)", () => {
       },
     };
   }
-  const closedText = () => {
-    const t = setup();
+  const closedText = (g?: TextGen) => {
+    const t = setup(g);
     t.ed.commit();
     // the shell clears the handle it published itself (setup published it)
     t.textEdit.set(null);
@@ -661,7 +664,8 @@ describe("the text section's colour button (0.9.6)", () => {
   });
 
   it("previews that end back on the starting colour record nothing: the very project is back", async () => {
-    const t = closedText();
+    // parts without a colour of their own: a pick of the text's colour is then no change
+    const t = closedText(gen({ runs: [{ s: 6, e: 11, size: 64 }] }));
     const g = gestures(t.session);
     const s = section(t, { gesture: g.gesture });
     const start = t.session.project;
@@ -777,6 +781,70 @@ describe("the text section's colour button (0.9.6)", () => {
     const refocusNow = now === h ? refocus : vi.spyOn(now, "refocus");
     p.done();
     expect(refocusNow).toHaveBeenCalledTimes(1);
+  });
+
+  it("a pick of the text's own colour takes the parts' colours away, as one step; Done adds none", async () => {
+    const t = closedText();
+    const s = section(t, { gesture: gestures(t.session).gesture });
+    const start = t.session.project;
+    const p = await openPicker(s.color);
+    p.preview("#abcdef");
+    p.commit("#abcdef");
+    expect(t.genNow().color).toBe("#abcdef");
+    expect(t.genNow().runs).toEqual([{ s: 6, e: 11, size: 64 }]);
+    expect(t.session.past).toEqual([start]);
+    // the box is kept
+    const was = findLayer(start, t.ctx.selection.get()!)!.media;
+    const now = findLayer(t.session.project, t.ctx.selection.get()!)!.media;
+    expect([now.width, now.height]).toEqual([was.width, was.height]);
+    p.done();
+    expect(t.session.past).toHaveLength(1);
+  });
+
+  it("the same without a gesture hook; opening and closing without a pick lands nothing", async () => {
+    const t = closedText();
+    const s = section(t);
+    let p = await openPicker(s.color);
+    p.done();
+    p = await openPicker(s.color);
+    p.escape();
+    expect(t.session.past).toHaveLength(0);
+    expect(t.genNow().runs).toEqual([RUN]);
+    const start = t.session.project;
+    p = await openPicker(s.color);
+    p.commit("#abcdef");
+    p.done();
+    expect(t.session.past).toEqual([start]);
+    expect(t.genNow().runs).toEqual([{ s: 6, e: 11, size: 64 }]);
+  });
+
+  it("a hand-edited upper-case colour: Escape and a pick of the same colour land no step; another colour lands one, lower-case", async () => {
+    for (const hook of [true, false]) {
+      const t = closedText(gen({ color: "#ABCDEF", runs: undefined }));
+      expect(t.genNow().color).toBe("#ABCDEF");
+      const s = section(t, hook ? { gesture: gestures(t.session).gesture } : {});
+      let p = await openPicker(s.color);
+      expect(p.opts.value).toBe("#abcdef");
+      p.escape();
+      expect(t.session.past).toHaveLength(0);
+      // a preview elsewhere, then Escape: back on the colour it opened on
+      p = await openPicker(s.color);
+      p.preview("#123456");
+      p.escape();
+      expect(t.session.past).toHaveLength(0);
+      p = await openPicker(s.color);
+      p.preview("#abcdef");
+      p.commit("#abcdef");
+      p.done();
+      expect(t.session.past).toHaveLength(0);
+      expect(t.genNow().color).toBe("#ABCDEF");
+      p = await openPicker(s.color);
+      p.preview("#123456");
+      p.commit("#123456");
+      p.done();
+      expect(t.session.past).toHaveLength(1);
+      expect(t.genNow().color).toBe("#123456");
+    }
   });
 
   it("tells the panel when its picker opens, with the button, and releases once on close", async () => {

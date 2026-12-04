@@ -55,7 +55,9 @@ export function applyTextStyle(g: TextGen, patch: TextStylePatch): TextGen {
   }
   if (patch.color !== undefined) {
     const c = normalizeHexColor(patch.color, "");
-    if (c !== "" && c !== next.color) next = { ...next, color: c };
+    // Compared as the colour button shows it: a hand-edited "#ABCDEF" is the
+    // same colour, and is left as stored until a real change.
+    if (c !== "" && c !== normalizeHexColor(next.color, "")) next = { ...next, color: c };
   }
   if (patch.bold !== undefined && patch.bold !== next.bold) next = { ...next, bold: patch.bold };
   if (patch.italic !== undefined && patch.italic !== next.italic) next = { ...next, italic: patch.italic };

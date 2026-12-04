@@ -13,7 +13,7 @@
 
 import { measureText, measureTextWhenReady, styleAvailability } from "../../editor/media/generators";
 import { mountFontPicker } from "../../fonts";
-import { hasStrongRtl } from "../../core/gen-text-runs";
+import { clearGenRunFields, hasStrongRtl } from "../../core/gen-text-runs";
 import { normalizeHexColor, settingsStore } from "../../core/session";
 import type { ProjectFile } from "../../core/types";
 import { inkPresets, mountColorButton, type ColorButton } from "../../ui/color-button";
@@ -230,7 +230,8 @@ export function buildTextSection(ctx: ImageEditorCtx, trackId: string, hooks: Te
     if (c === "") return;
     const cur = session.project;
     if (gBase === null || gLast !== cur) gBase = cur;
-    if (genOf(gBase)?.color === c && gBase !== cur) {
+    // the stored colour as the button shows it (a hand-edited "#ABCDEF")
+    if (normalizeHexColor(genOf(gBase)?.color ?? "", "") === c && gBase !== cur) {
       session.replace(gBase);
     } else {
       const now = genNow();
@@ -264,7 +265,7 @@ export function buildTextSection(ctx: ImageEditorCtx, trackId: string, hooks: Te
       if (!hooks.gesture) return;
       (g ??= hooks.gesture()).write(() => writeColor(hex));
     },
-    onCommit: (hex) => {
+    onCommit: (hex, closing) => {
       const h = openHere();
       if (h) {
         // restyle() itself sends a selected part to applyRange; both are
@@ -276,10 +277,34 @@ export function buildTextSection(ctx: ImageEditorCtx, trackId: string, hooks: Te
       // closes it BEFORE the picker dismisses): what was picked landed with
       // the text. Falling through would colour the whole layer.
       if (openedOnText) return;
+      // A PICK of the colour the text already has still makes the whole
+      // text that colour: the parts' own colours go. The closing re-commit
+      // of the same colour (Done, Escape) lands nothing.
+      const samePick = (): TextGen | null => {
+        if (closing !== undefined) return null;
+        const now = genNow();
+        if (!now || normalizeHexColor(now.color, "") !== normalizeHexColor(hex, "")) return null;
+        const next = clearGenRunFields(now, ["c"]);
+        return next === now ? null : next;
+      };
+      // a colour never changes the box: the stored size stays
+      const withGen = (p: ProjectFile, next: TextGen): ProjectFile => {
+        const l = findLayer(p, trackId);
+        return l ? setTextGen(p, trackId, next, l.media.width ?? 0, l.media.height ?? 0) : p;
+      };
       if (g) {
-        g.write(() => writeColor(hex));
+        g.write(() => {
+          writeColor(hex);
+          const next = samePick();
+          if (next) session.replace(withGen(session.project, next));
+        });
         g.commit();
         gBase = gLast = null;
+        return;
+      }
+      const next = samePick();
+      if (next) {
+        session.commit((p) => withGen(p, next));
         return;
       }
       style({ color: hex }, false);
