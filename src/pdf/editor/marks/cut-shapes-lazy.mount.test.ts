@@ -46,6 +46,9 @@ const { toolsPart } = await import("../tools");
 const { inspectorPart } = await import("../inspector");
 const { setCutIo } = await import("./cut-render");
 const { setOutlineKit } = await import("./geom");
+// Elements loads with the Cut out code: imported here first, so that load
+// resolves inside settle()
+await import("./elements");
 
 /** pdf.js for pieces: every render resolves at once; samples read white */
 function quietCutIo(): Parameters<typeof setCutIo>[0] {

@@ -18,8 +18,10 @@
 // here: the piece's node clips it (render.ts). The outline code is read
 // through geom.ts's kit, never imported: a project whose pieces are all
 // rectangles loads this chunk and must not load the outline code with it.
+// It also draws the Elements shelf's thumbnails (thumb), one when asked: the
+// shelf asks only for tiles on screen, one at a time.
 
-import type { CutShape, PdfCutout } from "../../../core/types";
+import type { CutShape, PdfCutout, PdfElement } from "../../../core/types";
 import type { Box } from "../../model";
 import type { PdfDoc, PdfEditorCtx } from "../../types";
 import { CANVAS_MAX_AREA, backingSize } from "../../view/math";
@@ -79,6 +81,11 @@ export interface CutRenderer {
    *  With `shape` (0.9.7) only the outline is left out of the count, so the
    *  box's corners outside an ellipse or a lasso count too. */
   sampleFill(doc: PdfDoc, index: number, region: Box, shape?: CutShape): Promise<string | null>;
+  /** (0.9.7) element `e`'s picture fitted in side × side device px: the cut
+   *  part of its page, clipped to its outline and turned as its page was
+   *  shown. Null when its source is not open, its page is outside the
+   *  document, pdf.js fails, or the renderer was disposed meanwhile. */
+  thumb(e: PdfElement, side: number): Promise<HTMLCanvasElement | null>;
   /** can `a` be drawn now: its source open, its page inside the document,
    *  and that page not known to fail with this very document (a failure is
    *  not retried until the source is opened again, e.g. after Locate). The
@@ -414,22 +421,33 @@ export function createCutRenderer(ctx: PdfEditorCtx, refresh: (key: string, a: P
     void pump();
   }
 
-  /** The entry's page as `src|page`: drop its proxy's operator lists when no
-   *  piece uses it any more and the strip does not show that page itself. */
-  function release(a: PdfCutout): void {
-    const k = `${a.src}|${a.page}`;
-    const page = pages.get(k);
-    if (!page) return;
-    for (const e of entries.values()) if (e.a.src === a.src && e.a.page === a.page) return;
-    for (const p of primed.values()) if (p.a.src === a.src && p.a.page === a.page) return;
-    pages.delete(k);
-    const shown = ctx.session.project.pdf?.pages.some((pg) => pg.src === a.src && pg.page === a.page && ctx.view.overlay(pg.id) !== null);
+  /** Is page `index` of `src` still read by a piece (shown or primed)? */
+  function inUse(src: string, index: number): boolean {
+    for (const e of entries.values()) if (e.a.src === src && e.a.page === index) return true;
+    for (const p of primed.values()) if (p.a.src === src && p.a.page === index) return true;
+    return false;
+  }
+
+  /** Drop a page proxy's operator lists unless the strip shows that page itself. */
+  function cleanPage(page: PageLike, src: string, index: number): void {
+    const shown = ctx.session.project.pdf?.pages.some((pg) => pg.src === src && pg.page === index && ctx.view.overlay(pg.id) !== null);
     if (shown) return;
     try {
       page.cleanup();
     } catch {
       // a document destroyed meanwhile (Locate): nothing left to free
     }
+  }
+
+  /** The entry's page as `src|page`: drop its proxy's operator lists when no
+   *  piece uses it any more and the strip does not show that page itself. */
+  function release(a: PdfCutout): void {
+    const k = `${a.src}|${a.page}`;
+    const page = pages.get(k);
+    if (!page) return;
+    if (inUse(a.src, a.page)) return;
+    pages.delete(k);
+    cleanPage(page, a.src, a.page);
   }
 
   function removeEntry(e: Entry): void {
@@ -452,7 +470,7 @@ export function createCutRenderer(ctx: PdfEditorCtx, refresh: (key: string, a: P
     maybeQuiet();
   }
 
-  async function renderInto(page: PageLike, a: PdfCutout, bw: number, bh: number, mode: number, onTask: (t: { cancel(): void }) => void): Promise<HTMLCanvasElement> {
+  async function renderInto(page: PageLike, cut: Box, bw: number, bh: number, mode: number, onTask: (t: { cancel(): void }) => void): Promise<HTMLCanvasElement> {
     const canvas = ioNow().canvas();
     canvas.className = "pdfmk-cutout__canvas";
     canvas.width = bw;
@@ -466,7 +484,7 @@ export function createCutRenderer(ctx: PdfEditorCtx, refresh: (key: string, a: P
       const task = page.render({
         canvas,
         viewport: page.getViewport({ scale: 1 / (page.userUnit || 1), rotation: 0 }),
-        transform: pieceRenderTransform(a.cut, bw, bh),
+        transform: pieceRenderTransform(cut, bw, bh),
         annotationMode: mode,
         background: "rgba(0,0,0,0)",
       });
@@ -496,7 +514,7 @@ export function createCutRenderer(ctx: PdfEditorCtx, refresh: (key: string, a: P
       if (stale()) return;
       // the newest mark object: it may have been resized while pdf.js answered
       const { bw, bh } = wanted(e.a);
-      const canvas = await renderInto(page, e.a, bw, bh, mode, (t) => (e.task = t));
+      const canvas = await renderInto(page, e.a.cut, bw, bh, mode, (t) => (e.task = t));
       e.task = null;
       if (stale()) {
         freeCanvas(canvas);
@@ -583,7 +601,7 @@ export function createCutRenderer(ctx: PdfEditorCtx, refresh: (key: string, a: P
         const mode = await io.disabled();
         if (disposed) return;
         const { bw, bh } = wanted(a, page);
-        const canvas = await renderInto(page, a, bw, bh, mode, () => {});
+        const canvas = await renderInto(page, a.cut, bw, bh, mode, () => {});
         if (disposed || entries.has(a.id)) {
           freeCanvas(canvas);
           return;
@@ -634,6 +652,68 @@ export function createCutRenderer(ctx: PdfEditorCtx, refresh: (key: string, a: P
         return null;
       } finally {
         freeCanvas(canvas);
+      }
+    },
+
+    async thumb(e, side) {
+      const doc = ctx.docs.get(e.src);
+      if (disposed || !doc || !(Number.isInteger(e.page) && e.page >= 0 && e.page < doc.numPages)) return null;
+      if (!(side >= 1)) return null;
+      const io = ioNow();
+      let page: PageLike | null = null;
+      let drawn: HTMLCanvasElement | null = null;
+      let turned: HTMLCanvasElement | null = null;
+      try {
+        page = await io.page(doc, e.page);
+        const mode = await io.disabled();
+        if (disposed) return null;
+        // the longer side fills the tile, whichever way the page was turned
+        const quarter = e.rot === 90 || e.rot === 270;
+        const k = side / Math.max(e.cut[2], e.cut[3]);
+        const vp = page.getViewport({ scale: 1 / (page.userUnit || 1), rotation: 0 });
+        // a tiny cut of a big page must not ask pdf.js for a huge page raster
+        const { bw, bh } = capPieceScale(Math.max(1, Math.round(e.cut[2] * k)), Math.max(1, Math.round(e.cut[3] * k)), e.cut, vp.width, vp.height);
+        drawn = await renderInto(page, e.cut, bw, bh, mode, () => {});
+        drawn.className = "";
+        if (disposed) return null;
+        const kit = e.shape ? outlineKit() : null;
+        if (kit && e.shape && typeof Path2D === "function") {
+          // keep only what lies inside the outline, as the piece's clip does
+          const g = drawn.getContext("2d") as CanvasRenderingContext2D | null;
+          if (g) {
+            g.save();
+            g.setTransform(1, 0, 0, 1, 0, 0);
+            g.globalCompositeOperation = "destination-in";
+            const path = new Path2D();
+            kit.traceOutline(path, e.shape, 0, 0, bw, bh);
+            g.fill(path, kit.CUT_FILL_RULE);
+            g.restore();
+          }
+        }
+        if (!e.rot) {
+          const out = drawn;
+          drawn = null;
+          return out;
+        }
+        turned = io.canvas();
+        turned.width = quarter ? bh : bw;
+        turned.height = quarter ? bw : bh;
+        const g2 = turned.getContext("2d") as CanvasRenderingContext2D | null;
+        if (!g2) return null;
+        g2.translate(turned.width / 2, turned.height / 2);
+        g2.rotate((e.rot * Math.PI) / 180);
+        g2.drawImage(drawn, -bw / 2, -bh / 2);
+        const out = turned;
+        turned = null;
+        return out;
+      } catch {
+        return null;
+      } finally {
+        freeCanvas(drawn);
+        freeCanvas(turned);
+        // the proxy is not kept for a thumbnail: its lists go unless a piece
+        // or the strip still reads that page
+        if (page && !pages.has(`${e.src}|${e.page}`) && !inUse(e.src, e.page)) cleanPage(page, e.src, e.page);
       }
     },
 

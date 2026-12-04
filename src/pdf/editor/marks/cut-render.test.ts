@@ -1,8 +1,10 @@
+/* eslint-disable @typescript-eslint/no-explicit-any */
+
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, resolve } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { CutShape } from "../../../core/types";
+import type { CutShape, PdfElement } from "../../../core/types";
 import * as cutOutline from "../../../core/cut-outline";
 import type { PdfDoc, PdfEditorCtx } from "../../types";
 import { CANVAS_MAX_AREA, CANVAS_MAX_SIDE } from "../../view/math";
@@ -290,6 +292,144 @@ describe("the page's own colour around a shaped cut (0.9.7)", () => {
     expect(await r.sampleFill(doc, 0, region, { k: "ellipse" })).toBe("#0000ff");
     expect(made).toBe(2);
     r.dispose();
+  });
+});
+
+describe("an element's thumbnail (0.9.7)", () => {
+  afterEach(() => {
+    setOutlineKit(null);
+    setCutIo(null);
+    vi.unstubAllGlobals();
+  });
+
+  /** a canvas whose 2D context records every call made on it */
+  function recCanvas() {
+    const calls: unknown[][] = [];
+    const g: Record<string, unknown> = { globalCompositeOperation: "source-over" };
+    for (const m of ["save", "restore", "setTransform", "translate", "rotate", "drawImage"]) g[m] = (...a: unknown[]) => calls.push([m, ...a]);
+    g.fill = (...a: unknown[]) => calls.push(["fill", g.globalCompositeOperation, ...a]);
+    const canvas = { width: 0, height: 0, className: "", removed: false, calls, getContext: () => g, remove() { canvas.removed = true; } };
+    return canvas;
+  }
+  type Rec = ReturnType<typeof recCanvas>;
+  class FakePath {
+    ops: unknown[][] = [];
+    moveTo(...a: number[]): void { this.ops.push(["M", ...a]); }
+    lineTo(...a: number[]): void { this.ops.push(["L", ...a]); }
+    bezierCurveTo(...a: number[]): void { this.ops.push(["C", ...a]); }
+    closePath(): void { this.ops.push(["Z"]); }
+  }
+
+  /** pdf.js and canvases for a pageW × pageH page; every render is recorded */
+  function rig(pageW = 600, pageH = 800, gate: Promise<void> | null = null) {
+    const made: Rec[] = [];
+    const renders: Record<string, any>[] = [];
+    let cleaned = 0;
+    const io: CutIo = {
+      page: async () => ({
+        getViewport: (o) => ({ width: pageW * o.scale, height: pageH * o.scale }),
+        render: (o) => {
+          renders.push(o);
+          return { promise: gate ?? Promise.resolve(), cancel() {} };
+        },
+        cleanup: () => cleaned++,
+      }),
+      disabled: async () => 7,
+      dpr: () => 1,
+      canvas: () => {
+        const c = recCanvas();
+        made.push(c);
+        return c as unknown as HTMLCanvasElement;
+      },
+    };
+    setCutIo(io);
+    const doc = { numPages: 3 } as PdfDoc;
+    const docs = new Map([["S", doc]]);
+    const ctx = { docs, session: { project: { pdf: { pages: [] } } }, view: { overlay: () => null, state: { get: () => ({ zoom: 1 }) } } } as unknown as PdfEditorCtx;
+    return { r: createCutRenderer(ctx, () => {}), made, renders, docs, cleaned: () => cleaned };
+  }
+  const el = (extra: Partial<PdfElement> = {}): PdfElement => ({ id: "E", t: "pdf", src: "S", page: 2, cut: [30, 50, 120, 40], ...extra });
+
+  it("thumb renders the cut through pieceRenderTransform at the fitted size", async () => {
+    const { r, made, renders, cleaned } = rig();
+    const c = (await r.thumb(el(), 160)) as unknown as Rec;
+    // the longer side (120 pt) fills 160 px: 160 × 53
+    expect([c.width, c.height]).toEqual([160, 53]);
+    expect(renders).toHaveLength(1);
+    expect(renders[0]!.transform).toEqual(pieceRenderTransform([30, 50, 120, 40], 160, 53));
+    expect(renders[0]!.annotationMode).toBe(7);
+    expect(renders[0]!.background).toBe("rgba(0,0,0,0)");
+    expect(renders[0]!.canvas).toBe(c);
+    expect(c.removed).toBe(false);
+    // its page proxy is let go: no piece reads that page
+    expect(cleaned()).toBe(1);
+    expect(made).toHaveLength(1);
+    r.dispose();
+  });
+
+  it("thumb clips a shaped element to its outline and turns it as its page was shown", async () => {
+    vi.stubGlobal("Path2D", FakePath);
+    setOutlineKit(cutOutline);
+    const { r, made, renders } = rig();
+    const tri: CutShape = { k: "polygon", p: cutOutline.encodeOutline(new Float64Array([0, 0, 1, 0, 0, 1]), 3) };
+    // a tall cut (40 × 120 pt) on a page shown turned a quarter: drawn
+    // upright at 33 × 100, then turned to 100 × 33
+    const c = (await r.thumb(el({ cut: [30, 50, 40, 120], shape: tri, rot: 90 }), 100)) as unknown as Rec;
+    const [drawn, turned] = made;
+    expect(c).toBe(turned);
+    expect(renders[0]!.canvas).toBe(drawn);
+    expect(renders[0]!.transform).toEqual(pieceRenderTransform([30, 50, 40, 120], 33, 100));
+    expect([turned!.width, turned!.height]).toEqual([100, 33]);
+    const fill = drawn!.calls.find((x) => x[0] === "fill")!;
+    expect(fill[1]).toBe("destination-in");
+    expect((fill[2] as FakePath).ops).toEqual([["M", 0, 0], ["L", 33, 0], ["L", 0, 100], ["Z"]]);
+    expect(fill[3]).toBe("nonzero");
+    expect(turned!.calls).toEqual([
+      ["translate", 50, 16.5],
+      ["rotate", Math.PI / 2],
+      ["drawImage", drawn, -16.5, -50],
+    ]);
+    // the first canvas is freed: only the turned one is handed out
+    expect(drawn!.removed).toBe(true);
+    expect(drawn!.width).toBe(0);
+    r.dispose();
+  });
+
+  it("thumb caps the scale of a tiny cut on a big page", async () => {
+    const { r, renders } = rig(14_400, 14_400);
+    const cut: [number, number, number, number] = [10, 10, 2, 1];
+    const c = (await r.thumb(el({ cut }), 160)) as unknown as Rec;
+    const want = capPieceScale(160, 80, cut, 14_400, 14_400);
+    expect(want.bw).toBeLessThan(160);
+    expect([c.width, c.height]).toEqual([want.bw, want.bh]);
+    expect(renders[0]!.transform).toEqual(pieceRenderTransform(cut, want.bw, want.bh));
+    r.dispose();
+  });
+
+  it("thumb resolves null for a closed source, a page past the end, and after dispose", async () => {
+    const { r, renders, docs } = rig();
+    expect(await r.thumb(el({ src: "X" }), 160)).toBeNull();
+    expect(await r.thumb(el({ page: 3 }), 160)).toBeNull();
+    expect(renders).toHaveLength(0);
+    // disposed while pdf.js answered: nothing handed out
+    const late = r.thumb(el(), 160);
+    r.dispose();
+    expect(await late).toBeNull();
+    expect(await r.thumb(el(), 160)).toBeNull();
+    docs.clear();
+  });
+
+  it("thumb disposed while its page draws hands out nothing and frees the canvas", async () => {
+    let open!: () => void;
+    const { r, made, renders } = rig(600, 800, new Promise<void>((go) => (open = go)));
+    const late = r.thumb(el(), 160);
+    for (let i = 0; i < 4; i++) await Promise.resolve();
+    expect(renders).toHaveLength(1);
+    r.dispose();
+    open();
+    expect(await late).toBeNull();
+    expect(made[0]!.removed).toBe(true);
+    expect(made[0]!.width).toBe(0);
   });
 });
 

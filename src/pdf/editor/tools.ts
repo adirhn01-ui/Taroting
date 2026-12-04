@@ -128,7 +128,7 @@ export const toolsPart: PdfEditorPart = (ctx, hosts) => {
   };
 
   const layer = createMarkLayer(ctx);
-  const marks = mountMarkTools(ctx, layer);
+  const marks = mountMarkTools(ctx, layer, hosts.inspector);
 
   const row = document.createElement("div");
   row.className = "pdfmk-toolbar";

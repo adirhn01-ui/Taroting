@@ -20,7 +20,7 @@
 // The text layer follows the tool: ON for Select and Highlight (and in Fill
 // forms mode), OFF while any other tool owns the pointer.
 
-import type { PdfAnnot, PdfRotation, PdfSignature } from "../../../core/types";
+import type { PdfAnnot, PdfCutout, PdfRotation, PdfSignature, ProjectFile } from "../../../core/types";
 import type { PdfToolId } from "../../types";
 import { normalizeHexColor } from "../../../core/session";
 import { shortcutsBlocked } from "../../../core/shortcuts";
@@ -52,6 +52,7 @@ import type { MarkLayer, PageInfo } from "./layer";
 import { openTextEditor, type CaretAt, type TextEditor } from "./text";
 import { copyMarks, duplicateMarks, pasteMarks } from "./clipboard";
 import { cutTarget } from "./cutout";
+import { toast } from "../../../ui/toast";
 import type { CutGesture, CutTarget } from "../../../image/ink/cut-gesture";
 
 /** A placed signature's default width, points (aspect kept). */
@@ -190,7 +191,10 @@ export interface MarkTools {
   dispose(): void;
 }
 
-export function mountMarkTools(ctx: PdfEditorCtx, layer: MarkLayer): MarkTools {
+/** `panel` is the right-hand panel: while Cut out is the tool the Elements
+ *  shelf is its last section. Without it there is no shelf (cuts still keep
+ *  their elements). */
+export function mountMarkTools(ctx: PdfEditorCtx, layer: MarkLayer, panel?: HTMLElement): MarkTools {
   const { view, session } = ctx;
   let disposed = false;
   const cleanup: (() => void)[] = [];
@@ -211,6 +215,12 @@ export function mountMarkTools(ctx: PdfEditorCtx, layer: MarkLayer): MarkTools {
   let cutLoad: Promise<void> | null = null;
   let cutAt: { key: string; target: CutTarget } | null = null;
   let lastCutShape = ctx.tools.get().cutShape;
+  // Elements (0.9.7): loaded with the Cut out code. `keep` puts a landed
+  // cut's element in the cut's own history step; the shelf exists only
+  // while Cut out is the tool (outside Fill forms mode).
+  let elems: typeof import("./elements") | null = null;
+  let keep: ((p: ProjectFile, piece: PdfCutout, rot: PdfRotation) => ProjectFile) | undefined;
+  let shelf: { dispose(): void } | null = null;
 
   /* ---------- frame coalescing ---------- */
   const queue = new Set<() => void>();
@@ -460,6 +470,7 @@ export function mountMarkTools(ctx: PdfEditorCtx, layer: MarkLayer): MarkTools {
               if (cutAt?.target === t) cutAt = null;
             },
             ring,
+            keep,
           );
           if (!t) return;
           g = cut.press(e, ctx.tools.get().cutShape, t);
@@ -611,12 +622,15 @@ export function mountMarkTools(ctx: PdfEditorCtx, layer: MarkLayer): MarkTools {
 
   /* ---------- tool / mode side effects ---------- */
 
-  /** The Cut out gesture and the outline code, loaded once (Cut out picked).
-   *  The crosshair appears only when they are here: a press can then cut. */
+  /** The Cut out gesture, the outline code and the Elements code, loaded once
+   *  (Cut out picked). The crosshair appears only when they are here: a press
+   *  can then cut, and every cut keeps its element. */
   function loadCut(): void {
-    cutLoad ??= Promise.all([import("../../../image/ink/cut-gesture"), layer.outline()]).then(
-      ([m]) => {
+    cutLoad ??= Promise.all([import("../../../image/ink/cut-gesture"), layer.outline(), import("./elements")]).then(
+      ([m, , e]) => {
         if (disposed) return;
+        elems = e;
+        keep = e.makeKeep(() => toast.info(e.ELEMENTS_FULL_NOTICE));
         ring = [m.FIRST_RING_CSS, m.FIRST_RING_HOT_CSS];
         cut = m.createCutGesture({
           surface: view.el,
@@ -666,6 +680,12 @@ export function mountMarkTools(ctx: PdfEditorCtx, layer: MarkLayer): MarkTools {
       cut?.cancel();
     }
     if (s.tool === "cutout" && mode !== "forms") loadCut();
+    const wantShelf = !!panel && !!elems && s.tool === "cutout" && mode !== "forms";
+    if (wantShelf && !shelf) shelf = elems!.mountPdfShelf(ctx, layer, panel!, () => cut?.cancel());
+    else if (!wantShelf && shelf) {
+      shelf.dispose();
+      shelf = null;
+    }
     const brushOn = BRUSH_TOOLS.has(s.tool) && mode !== "forms";
     hoverCursor(brushOn);
     if (brushOn) replaceCursor();
@@ -899,6 +919,8 @@ export function mountMarkTools(ctx: PdfEditorCtx, layer: MarkLayer): MarkTools {
     dispose() {
       if (disposed) return;
       cancelGesture();
+      shelf?.dispose();
+      shelf = null;
       cut?.dispose();
       cut = null;
       cutAt = null;

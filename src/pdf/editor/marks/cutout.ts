@@ -87,8 +87,19 @@ export function cutMarks(
  *  cut that settles after it closed lands nothing); `onEnd` runs once when
  *  the cut ends, landed or dropped; `ring` is the first corner's ring radii
  *  in CSS px [normal, while a release there would close], handed in by the
- *  controller, which has the gesture module loaded. */
-export function cutTarget(env: Env, key: string, alive: () => boolean, onEnd: () => void, ring: readonly [number, number]): CutTarget | null {
+ *  controller, which has the gesture module loaded. `keep` (0.9.7, the
+ *  Elements shelf) adds the landed piece's element to the project in the
+ *  same step as the cut, so one Undo takes back the piece, its fill and its
+ *  element together; without it a cut lands with nothing else. It is handed
+ *  in, not imported, so this file stays free of the shelf's code. */
+export function cutTarget(
+  env: Env,
+  key: string,
+  alive: () => boolean,
+  onEnd: () => void,
+  ring: readonly [number, number],
+  keep?: (p: ProjectFile, piece: PdfCutout, rot: PdfRotation) => ProjectFile,
+): CutTarget | null {
   const { ctx } = env;
   const project = ctx.session.project;
   const pg = project.pdf?.pages.find((x) => x.id === key);
@@ -110,6 +121,9 @@ export function cutTarget(env: Env, key: string, alive: () => boolean, onEnd: ()
   }
   const info = env.layer.info(key);
   if (!info) return null;
+  // the page's display turn at the press: an element placed later on a page
+  // turned another way is turned by the difference
+  const rot = info.rot;
 
   // This target's own preview nodes: two cuts (one settling, one being made)
   // never share them.
@@ -204,7 +218,11 @@ export function cutTarget(env: Env, key: string, alive: () => boolean, onEnd: ()
       return;
     }
     const before = ctx.session.project;
-    ctx.session.commit((p) => addCutout(p, key, m.piece, m.fill));
+    // the element only for a cut that landed (a refused one keeps nothing)
+    ctx.session.commit((p) => {
+      const q = addCutout(p, key, m.piece, m.fill);
+      return q === p || !keep ? q : keep(q, m.piece, rot);
+    });
     if (ctx.session.project === before) {
       r?.forget(ids.piece);
       toast.refuse(PAGE_FULL);
