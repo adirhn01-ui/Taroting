@@ -12,6 +12,7 @@
 // with a test pinning each copy to its original.
 
 import type {
+  CutShape,
   FontFamily,
   MediaRef,
   PdfAnnot,
@@ -30,6 +31,7 @@ import { PDF_MAX_ANNOTS_PER_PAGE, PDF_MAX_PAGES, PDF_TEXT_MAX_RUNS } from "./typ
 import { isFontId } from "./font-id";
 import { normalizeRuns, type PdfRunBase } from "./pdf-runs";
 import { cleanShapeLook, optOpacity } from "./shape-look";
+import { CUT_SHAPE_TOTAL_POINTS, cleanCutShape, cutShapePoints, sameCutShape } from "./cut-shape";
 import { MAX_CANVAS, MIN_CANVAS, ProjectFileError, registerPdfProjectHooks, sanitizeFps, sanitizeMediaRef, uid } from "./project";
 
 /** Blank page side, points (PDF's own user-space limit is 14400). */
@@ -308,6 +310,9 @@ const NO_SOURCES: ReadonlyMap<string, PdfSource> = new Map();
  *    90/180/270 else absent
  *  - cutfill (0.9.6): a box, `of` a valid id (sanitizePdfMeta then drops a
  *    fill whose cut-out is not kept), `c` a colour else absent
+ *  - cutout and cutfill: `shape` (0.9.7) per `cleanCutShape` with at most
+ *    `shapeBudget` points (the caller's remaining document budget); a bad
+ *    or over-budget outline is left out and the mark kept as its box
  *  - ink: kind pen/pencil/marker, `p` decodes (`decodePdfPoints`)
  *  - highlight: 1..1000 rects of [x, y, w, h]
  *  - text: string <= 20k chars, font on the whitelist, size 4..288, bold and
@@ -329,6 +334,7 @@ export function sanitizePdfAnnot(
   imageMedia: ReadonlySet<string>,
   maxPoints: number = PDF_STROKE_MAX_POINTS,
   sources: ReadonlyMap<string, PdfSource> = NO_SOURCES,
+  shapeBudget: number = CUT_SHAPE_TOTAL_POINTS,
 ): PdfAnnot | null {
   if (!isRecord(raw)) return null;
   const id = raw.id;
@@ -346,14 +352,18 @@ export function sanitizePdfAnnot(
     const cut = cutRectOf(raw.cut);
     if (!cut) return null;
     const r = markTurnOf(raw.r);
-    return { id, t, ...b, src, page: raw.page, cut, ...(r === null ? {} : { r }) };
+    // the outline (0.9.7): a bad one leaves the key out and the piece shows
+    // its whole box, as 0.9.6 does for the same file; never drops the cut
+    const shape = cleanCutShape(raw.shape, shapeBudget);
+    return { id, t, ...b, src, page: raw.page, cut, ...(r === null ? {} : { r }), ...(shape === undefined ? {} : { shape }) };
   }
   if (t === "cutfill") {
     const b = boxOf(raw);
     if (!b || !isPdfId(raw.of)) return null;
     // a bad colour is left out and the fill kept (= None), as a text box's bg
     const c = pdfHexColor(raw.c);
-    return { id, t, ...b, of: raw.of, ...(c === null ? {} : { c }) };
+    const shape = cleanCutShape(raw.shape, shapeBudget);
+    return { id, t, ...b, of: raw.of, ...(c === null ? {} : { c }), ...(shape === undefined ? {} : { shape }) };
   }
 
   if (t === "whiteout" || t === "image" || t === "signature" || t === "text") {
@@ -556,6 +566,10 @@ function dropOrphanFills(annots: Record<string, PdfAnnot[]>): void {
  *  - cutfill (0.9.6): `of` a valid id naming a KEPT cut-out (else the fill
  *    is dropped, and a list left empty loses its key), `c` a colour else
  *    absent
+ *  - cut outlines (0.9.7): at most CUT_SHAPE_TOTAL_POINTS across the
+ *    document, spent in document order (pages in order, marks in list order;
+ *    a piece and its fill each count their own copy); an outline past it is
+ *    left out and its mark kept as the box
  *  - forms: only under kept source ids, field ids pdf.js widget ids
  *    (`isPdfFieldId`), values per
  *    `sanitizePdfFormValue`, at most PDF_FORM_MAX_FIELDS per source
@@ -606,6 +620,7 @@ export function sanitizePdfMeta(raw: unknown, media: readonly MediaRef[] = []): 
   if (rawAnnots) {
     const annotIds = new Set<string>();
     let points = 0;
+    let shapePoints = 0;
     for (const page of pages) {
       if (!hasOwn(rawAnnots, page.id)) continue;
       const list = rawAnnots[page.id];
@@ -613,9 +628,10 @@ export function sanitizePdfMeta(raw: unknown, media: readonly MediaRef[] = []): 
       const kept: PdfAnnot[] = [];
       for (const r of list as unknown[]) {
         if (kept.length >= PDF_MAX_ANNOTS_PER_PAGE) break;
-        const a = sanitizePdfAnnot(r, imageMedia, PDF_TOTAL_MAX_POINTS - points, byId);
+        const a = sanitizePdfAnnot(r, imageMedia, PDF_TOTAL_MAX_POINTS - points, byId, CUT_SHAPE_TOTAL_POINTS - shapePoints);
         if (!a || annotIds.has(a.id)) continue;
         points += pdfAnnotPointCount(a);
+        if (a.t === "cutout" || a.t === "cutfill") shapePoints += cutShapePoints(a.shape);
         annotIds.add(a.id);
         kept.push(a);
       }
@@ -786,13 +802,16 @@ export function checkPdfInvariants(p: ProjectFile): string[] {
         const now = clean as unknown as Record<string, unknown>;
         const lostOf = (keys: readonly string[]) => keys.filter((k) => k in was && !(k in now));
         const changedOf = (keys: readonly string[]) => keys.filter((k) => k in was && (!(k in now) || now[k] !== was[k]));
+        // an outline is a fresh object after cleaning: compared by value; an
+        // explicit undefined is the rectangle, as an absent key is
+        const shapeChanged = () => "shape" in was && !sameCutShape(was.shape as CutShape | undefined, now.shape as CutShape | undefined);
         let lost: string[] = [];
         if (a.t === "text" && clean.t === "text") lost = [...lostOf(["bg", "border", "fontId", "runs"]), ...changedOf(["o"])];
         else if (a.t === "image" && clean.t === "image") lost = [...lostOf(["bg"]), ...changedOf(["o"])];
         else if (a.t === "signature" || a.t === "whiteout") lost = changedOf(["o"]);
         else if (a.t === "line" || a.t === "arrow" || a.t === "rect" || a.t === "ellipse") lost = changedOf(["o", "f", "d", "r"]);
-        else if (a.t === "cutout") lost = changedOf(["r"]);
-        else if (a.t === "cutfill") lost = changedOf(["c"]);
+        else if (a.t === "cutout") lost = [...changedOf(["r"]), ...(shapeChanged() ? ["shape"] : [])];
+        else if (a.t === "cutfill") lost = [...changedOf(["c"]), ...(shapeChanged() ? ["shape"] : [])];
         if (lost.length) errors.push(`mark ${String(a.id)}: invalid ${lost.join(", ")}`);
         if (a.t === "cutfill" && !pieces.has(a.of)) errors.push(`mark ${String(a.id)}: fill of unknown cut-out ${String(a.of)}`);
       }

@@ -1,11 +1,13 @@
 // A PDF text mark's optional `fontId` (0.9.4 font library) through load-time
 // sanitation: kept when well-shaped, removed alone when not, never invented;
-// the rule on the legacy `font` is unchanged.
+// the rule on the legacy `font` is unchanged. Below them, the later optional
+// parts (opacity, shape looks, cut-outs, cut outlines) the same way.
 
 import { describe, expect, it } from "vitest";
 import { createPdfProject } from "./pdf-project";
 import { PDF_CUT_MIN_SIDE, checkPdfInvariants, sanitizePdfAnnot, sanitizePdfMeta } from "./pdf-sanitize";
-import type { MediaRef, PdfAnnot, PdfSource, ProjectFile } from "./types";
+import { CUT_SHAPE_MAX_CHARS, CUT_SHAPE_MAX_POINTS, CUT_SHAPE_TOTAL_POINTS, sameCutShape } from "./cut-shape";
+import type { CutShape, MediaRef, PdfAnnot, PdfSource, ProjectFile } from "./types";
 import { PDF_TEXT_MAX_RUNS } from "./types";
 
 /** A 0.9.3 text mark: every field differs from the defaults a sanitizer
@@ -342,3 +344,198 @@ describe("cut-outs on load (0.9.6)", () => {
     expect(checkPdfInvariants(at({ P1: [fill], P2: [{ ...piece, page: 3 }] }))).toContain("mark c1: invalid");
   });
 });
+
+/* ---------------- 0.9.7 ---------------- */
+
+/** Standard padded base64 of `n` outline points [u, v] (Uint16LE pairs), the
+ *  values spread so no two points coincide. */
+function outlineP(n: number): string {
+  const v = new Uint16Array(2 * n);
+  for (let i = 0; i < n; i++) {
+    v[2 * i] = (i * 7919) % 65536;
+    v[2 * i + 1] = (i * 104729 + 13) % 65536;
+  }
+  const b = new Uint8Array(v.buffer);
+  let s = "";
+  for (let i = 0; i < b.length; i++) s += String.fromCharCode(b[i]!);
+  return btoa(s);
+}
+
+describe("a 0.9.6 PDF project loads to exactly the graph it always did (0.9.7)", () => {
+  // every kind a 0.9.6 file can hold, on two pages of a source that is not at
+  // page 0, a turned piece, a fill with a colour, nothing with a `shape` key
+  const raw = () => ({
+    sources: [{ id: "s1", path: "D:/docs/a.pdf", size: 9123, mtimeMs: 81, pages: 3 }],
+    pages: [
+      { id: "P1", src: "s1", page: 1, rotate: 0 },
+      { id: "P2", src: "s1", page: 2, rotate: 90 },
+      { id: "P3", src: null, page: 0, rotate: 0, w: 595, h: 842 },
+    ],
+    annots: {
+      P1: [
+        { id: "f1", t: "cutfill", x: 12, y: 21, w: 130, h: 64, of: "c1", c: "#f0e0d0" },
+        { id: "f2", t: "cutfill", x: 200, y: 300, w: 40, h: 90, of: "c2" },
+        { id: "w1", t: "whiteout", x: 1, y: 2, w: 3, h: 4, c: "#ffffff" },
+        { id: "k1", t: "ink", kind: "pen", c: "#000000", w: 2, o: 0.7, p: STROKE },
+        { ...mark(), runs: [{ s: 1, e: 3, c: "#aa0000" }], o: 0.5 },
+        { id: "s3", t: "rect", c: "#112233", w: 5, a: [9, 8], b: [60, 50], f: "#00ff00", d: true, r: 0.2 },
+      ],
+      P2: [
+        { id: "c1", t: "cutout", x: 300, y: 40, w: 64, h: 130, src: "s1", page: 1, cut: [12, 21, 130, 64], r: 90 },
+        { id: "h1", t: "highlight", c: "#ffee00", o: 0.4, rects: [[1, 2, 30, 4]] },
+        { id: "i1", t: "image", x: 7, y: 8, w: 40, h: 30, media: "m1", o: 0.25 },
+      ],
+      P3: [{ id: "c2", t: "cutout", x: 50, y: 60, w: 80, h: 180, src: "s1", page: 1, cut: [200, 300, 40, 90] }],
+    },
+    forms: { s1: { "12R": "typed" } },
+    export: { flattenMarks: true, flattenForms: false },
+  });
+  const media = [{ id: "m1", kind: "image" }] as unknown as MediaRef[];
+
+  it("every mark comes back deep-equal, with no shape key, in the same JSON", () => {
+    const want = raw();
+    const out = sanitizePdfMeta(raw(), media);
+    expect({ ...out.annots }).toStrictEqual(want.annots);
+    for (const list of Object.values(out.annots)) for (const a of list) expect("shape" in a).toBe(false);
+    // the file written back is the same text as 0.9.6 wrote (captured on 0.9.6)
+    expect(JSON.stringify(out)).toBe(SAVED_096);
+  });
+});
+
+describe("a cut's outline on load (0.9.7)", () => {
+  const src: PdfSource = { id: "s1", path: "C:\\a.pdf", size: 9, mtimeMs: 8, pages: 3 };
+  const sources = new Map([[src.id, src]]);
+  // a cut that is not square, from a page that is not 0, turned, moved away
+  const piece = { id: "c1", t: "cutout", x: 300, y: 40, w: 64, h: 130, src: "s1", page: 2, cut: [10, 20, 130, 64], r: 90 };
+  const fill = { id: "f1", t: "cutfill", x: 10, y: 20, w: 130, h: 64, of: "c1", c: "#f0e0d0" };
+  const cleanC = (raw: Record<string, unknown>, budget?: number) => sanitizePdfAnnot(raw, MEDIA, undefined, sources, budget);
+  const POLY: CutShape = { k: "polygon", p: outlineP(20) };
+  const LASSO_MAX: CutShape = { k: "lasso", p: outlineP(CUT_SHAPE_MAX_POINTS) };
+  const meta = (annots: Record<string, unknown>) =>
+    sanitizePdfMeta({
+      sources: [src],
+      pages: [
+        { id: "P1", src: "s1", page: 0, rotate: 0 },
+        { id: "P2", src: "s1", page: 1, rotate: 0 },
+      ],
+      annots,
+    }, [] as MediaRef[]);
+  const shapeOf = (a: PdfAnnot | null | undefined): CutShape | undefined => (a as { shape?: CutShape } | null | undefined)?.shape;
+
+  it("keeps a cut-out's and its fill's outline through loading", () => {
+    expect(LASSO_MAX.p.length).toBe(CUT_SHAPE_MAX_CHARS);
+    for (const shape of [{ k: "ellipse" } as CutShape, POLY, LASSO_MAX]) {
+      const p = cleanC({ ...piece, shape });
+      const f = cleanC({ ...fill, shape });
+      expect(p).toStrictEqual({ ...piece, shape });
+      expect(f).toStrictEqual({ ...fill, shape });
+      expect(sameCutShape(shapeOf(p), shape)).toBe(true);
+      expect(sameCutShape(shapeOf(f), shape)).toBe(true);
+      // a fresh object, never the file's own
+      expect(shapeOf(p)).not.toBe(shape);
+      const m = meta({ P1: [{ ...fill, shape }], P2: [{ ...piece, shape }] });
+      expect(shapeOf(m.annots.P1![0])).toStrictEqual(shape);
+      expect(shapeOf(m.annots.P2![0])).toStrictEqual(shape);
+    }
+  });
+
+  it("an outline's unknown keys are not copied", () => {
+    expect(shapeOf(cleanC({ ...piece, shape: { k: "ellipse", p: POLY.p, evil: 1 } }))).toStrictEqual({ k: "ellipse" });
+    expect(shapeOf(cleanC({ ...fill, shape: { ...POLY, evil: 1 } }))).toStrictEqual(POLY);
+  });
+
+  it.each([
+    ["a bad alphabet", { k: "lasso", p: "ab!d" + outlineP(20).slice(4) }],
+    ["two points", { k: "polygon", p: outlineP(2) }],
+    ["one point too many", { k: "lasso", p: outlineP(CUT_SHAPE_MAX_POINTS + 1) }],
+    ["a 10 MB p", { k: "lasso", p: "A".repeat(10_000_000) }],
+    ["a p that is not a whole number of points", { k: "polygon", p: btoa("abcdefghijklmn") }],
+    ["no p", { k: "lasso" }],
+    ["a p that is a number", { k: "polygon", p: 12 }],
+    ["k rect (never stored)", { k: "rect" }],
+    ["an unknown kind", { k: "star", p: outlineP(20) }],
+    ["a string", "ellipse"],
+    ["an array", [POLY]],
+    ["null", null],
+  ])("a bad outline (%s) leaves the cut as its rectangle, never drops it", (_why, shape) => {
+    const p = cleanC({ ...piece, shape });
+    const f = cleanC({ ...fill, shape });
+    expect(p).toStrictEqual(piece);
+    expect(f).toStrictEqual(fill);
+    expect("shape" in p!).toBe(false);
+    expect("shape" in f!).toBe(false);
+    const m = meta({ P1: [{ ...fill, shape }], P2: [{ ...piece, shape }] });
+    expect(m.annots.P1).toStrictEqual([fill]);
+    expect(m.annots.P2).toStrictEqual([{ ...piece }]);
+  });
+
+  it("a mark's own budget: an outline over what is left becomes the rectangle; an ellipse costs nothing", () => {
+    const shape = { k: "lasso", p: outlineP(300) };
+    expect(shapeOf(cleanC({ ...piece, shape }, 300))).toStrictEqual(shape);
+    expect(shapeOf(cleanC({ ...piece, shape }, 299))).toBeUndefined();
+    expect(shapeOf(cleanC({ ...fill, shape }, 299))).toBeUndefined();
+    expect(shapeOf(cleanC({ ...piece, shape: { k: "ellipse" } }, 0))).toStrictEqual({ k: "ellipse" });
+  });
+
+  it("outlines past CUT_SHAPE_TOTAL_POINTS, in document order, become rectangles", () => {
+    // 101 cuts of 1000-point lassos on piece AND fill: 2000 points a cut, so
+    // the first 100 spend the whole 200,000; 60 cuts on P1 and 41 on P2
+    expect(CUT_SHAPE_TOTAL_POINTS).toBe(100 * 2 * CUT_SHAPE_MAX_POINTS);
+    const cut = (i: number) => [
+      { ...piece, id: `c${i}`, shape: LASSO_MAX },
+      { ...fill, id: `f${i}`, of: `c${i}`, shape: LASSO_MAX },
+    ];
+    const P1 = Array.from({ length: 60 }, (_, i) => cut(i)).flat();
+    const P2 = [...Array.from({ length: 41 }, (_, i) => cut(60 + i)).flat(), { ...piece, id: "e1", shape: { k: "ellipse" } }];
+    const m = meta({ P1, P2 });
+    const all = [...m.annots.P1!, ...m.annots.P2!];
+    // every mark kept
+    expect(all.map((a) => a.id)).toEqual([...P1, ...P2].map((a) => a.id));
+    const shaped = all.filter((a) => shapeOf(a)?.k === "lasso").map((a) => a.id);
+    expect(shaped).toHaveLength(200);
+    expect(shaped.includes("c99") && shaped.includes("f99")).toBe(true);
+    // the 101st cut is the last on P2: its piece and its fill are rectangles
+    const last = m.annots.P2!.slice(-3, -1);
+    expect(last.map((a) => a.id)).toEqual(["c100", "f100"]);
+    expect(last).toStrictEqual([
+      { ...piece, id: "c100" },
+      { ...fill, id: "f100", of: "c100" },
+    ]);
+    // an ellipse holds no points: kept with the budget spent
+    expect(shapeOf(m.annots.P2!.at(-1))).toStrictEqual({ k: "ellipse" });
+  });
+
+  it("a cut-out or fill dropped for another reason spends none of the budget", () => {
+    // 100 good cuts after one piece that names an unknown source: all keep
+    // their outlines, because the dropped piece counted nothing
+    const bad = { ...piece, id: "cx", src: "s9", shape: LASSO_MAX };
+    const P1 = [bad, ...Array.from({ length: 100 }, (_, i) => [
+      { ...piece, id: `c${i}`, shape: LASSO_MAX },
+      { ...fill, id: `f${i}`, of: `c${i}`, shape: LASSO_MAX },
+    ]).flat()];
+    const m = meta({ P1 });
+    expect(m.annots.P1).toHaveLength(200);
+    expect(m.annots.P1!.every((a) => shapeOf(a)?.k === "lasso")).toBe(true);
+  });
+
+  it("checkPdfInvariants passes a kept outline and reports one loading changes", () => {
+    const p = createPdfProject("x", { path: "C:\\a.pdf", size: 1, mtimeMs: 1, pages: 3 }, { id: (() => { let n = 0; return () => ["s1", "P1", "P2", "P3", "proj", "trk"][n++]!; })() });
+    const at = (annots: Record<string, unknown[]>) => ({ ...p, pdf: { ...p.pdf!, annots: annots as unknown as Record<string, PdfAnnot[]> } });
+    // kept outlines pass (the cleaner returns fresh objects: compared by value)
+    expect(checkPdfInvariants(at({ P1: [{ ...fill, shape: POLY }], P2: [{ ...piece, shape: POLY }] }))).toEqual([]);
+    expect(checkPdfInvariants(at({ P1: [{ ...fill, shape: { k: "ellipse" } }], P2: [{ ...piece, shape: { k: "ellipse" } }] }))).toEqual([]);
+    // an absent outline is a rectangle, as is an explicit undefined
+    expect(checkPdfInvariants(at({ P1: [fill], P2: [{ ...piece, shape: undefined }] }))).toEqual([]);
+    // outlines loading would remove or change
+    expect(checkPdfInvariants(at({ P1: [fill], P2: [{ ...piece, shape: { k: "polygon", p: outlineP(2) } }] }))).toContain("mark c1: invalid shape");
+    expect(checkPdfInvariants(at({ P1: [{ ...fill, shape: { k: "rect" } }], P2: [piece] }))).toContain("mark f1: invalid shape");
+    expect(checkPdfInvariants(at({ P1: [fill], P2: [{ ...piece, shape: { k: "lasso", p: "!!!!" } }] }))).toContain("mark c1: invalid shape");
+    // the existing checks still run beside it
+    expect(checkPdfInvariants(at({ P1: [{ ...fill, c: "#F0E0D0", shape: POLY }], P2: [{ ...piece, shape: POLY }] }))).toEqual(["mark f1: invalid c"]);
+    expect(checkPdfInvariants(at({ P1: [fill], P2: [{ ...piece, r: 45, shape: { k: "star" } }] }))).toContain("mark c1: invalid r, shape");
+  });
+});
+
+/** What 0.9.6's sanitizer made of the project above, as JSON. */
+const SAVED_096 =
+  '{"sources":[{"id":"s1","path":"D:/docs/a.pdf","size":9123,"mtimeMs":81,"pages":3}],"pages":[{"id":"P1","src":"s1","page":1,"rotate":0},{"id":"P2","src":"s1","page":2,"rotate":90},{"id":"P3","src":null,"page":0,"rotate":0,"w":595,"h":842}],"annots":{"P1":[{"id":"f1","t":"cutfill","x":12,"y":21,"w":130,"h":64,"of":"c1","c":"#f0e0d0"},{"id":"f2","t":"cutfill","x":200,"y":300,"w":40,"h":90,"of":"c2"},{"id":"w1","t":"whiteout","x":1,"y":2,"w":3,"h":4,"c":"#ffffff"},{"id":"k1","t":"ink","kind":"pen","c":"#000000","w":2,"o":0.7,"p":"AAAAPwAAAD8AAIA/"},{"id":"t1","t":"text","x":11,"y":22,"w":133,"h":44,"text":"Hello","font":"Georgia","size":17,"c":"#123456","bold":true,"italic":false,"align":"center","runs":[{"s":1,"e":3,"c":"#aa0000"}],"o":0.5},{"id":"s3","t":"rect","c":"#112233","w":5,"a":[9,8],"b":[60,50],"f":"#00ff00","d":true,"r":0.2}],"P2":[{"id":"c1","t":"cutout","x":300,"y":40,"w":64,"h":130,"src":"s1","page":1,"cut":[12,21,130,64],"r":90},{"id":"h1","t":"highlight","c":"#ffee00","o":0.4,"rects":[[1,2,30,4]]},{"id":"i1","t":"image","x":7,"y":8,"w":40,"h":30,"media":"m1","o":0.25}],"P3":[{"id":"c2","t":"cutout","x":50,"y":60,"w":80,"h":180,"src":"s1","page":1,"cut":[200,300,40,90]}]},"forms":{"s1":{"12R":"typed"}},"export":{"flattenMarks":true,"flattenForms":false}}';
