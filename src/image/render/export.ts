@@ -9,21 +9,24 @@
 // layer scratch, never every photo at once. A drawing layer's scratch covers
 // only the box its strokes reach (see `openDrawingLayer`), not the output.
 
-import type { ImageExportFormat, ImageExportPreset, MediaRef, ProjectFile } from "../../core/types";
+import type { ClipAdjust, ImageExportFormat, ImageExportPreset, MediaRef, ProjectFile } from "../../core/types";
 import { RENDER_MAX_AREA, RENDER_MAX_SIDE, WEBP_MAX_SIDE } from "../../core/types";
 import { buildAdjustPlan, isIdentityAdjust } from "../adjust/plan";
 import { createScratch, type ReleasableScratch } from "../ink/paint";
+import { layerDensity } from "../geom";
 import { layersOf, opacityOf, type Layer } from "../layers";
 import {
   clearTarget,
   drawBackground,
   drawLayer,
   drawUnderlay,
+  grownScratch,
   openDrawingLayer,
   textFontRequests,
   type ScaledView,
 } from "./composite";
 import { ensureFonts } from "../../fonts";
+import { cutDrawer, loadCutDraw } from "./cut-slot";
 import type { RenderResources } from "./index";
 import { ADJUST_STRIP_ROWS, adjustStrip, decodeStill, fetchPhoto, fitRenderLimits, workingWidth } from "./photos";
 
@@ -257,6 +260,62 @@ async function preparePhoto(
   };
 }
 
+/** A photo layer the Cut out drawing code draws: a piece, or one with spots. */
+function isCutPhoto(l: Layer): boolean {
+  return l.media.generator === undefined && (l.clip.piece !== undefined || l.clip.holes !== undefined);
+}
+
+function cutsFailed(): Error {
+  return new Error("The cut-outs couldn't be drawn, so the image wasn't made. Try again.");
+}
+
+/** One prepared photo, kept while the next photo layers can draw from it. */
+interface HeldPhoto {
+  key: string;
+  adjust: ClipAdjust | undefined;
+  /** the density it was decoded at */
+  need: number;
+  prepared: { source: CanvasImageSource; release(): void };
+}
+
+/** The file a photo layer shows, as the photo cache keys it (path, size,
+ *  mtime): a cut-out piece points at the same file as its source. */
+function fileKey(m: MediaRef): string {
+  return `${m.path}|${m.size}|${m.mtimeMs}`;
+}
+
+/** Does `preparePhoto` decode this photo at its full size for this density?
+ *  It does whenever the density reaches the recorded width, and always when
+ *  the size is not recorded (the same test it makes itself). */
+function decodesWhole(m: MediaRef, need: number): boolean {
+  const rw = m.width;
+  const rh = m.height;
+  const recorded = typeof rw === "number" && typeof rh === "number" && rw > 0 && rh > 0 && Number.isFinite(rw) && Number.isFinite(rh);
+  return !recorded || workingWidth(rw, need) >= rw;
+}
+
+const ADJUST_FIELDS =Object.keys({
+  exposure: true,
+  brightness: true,
+  contrast: true,
+  highlights: true,
+  shadows: true,
+  saturation: true,
+  hue: true,
+  warmth: true,
+  tint: true,
+} satisfies Record<keyof ClipAdjust, true>) as (keyof ClipAdjust)[];
+
+/** Do two layers' adjustments make the same pixels? Both identity, or the
+ *  same value in every field. */
+function sameAdjust(a: ClipAdjust | undefined, b: ClipAdjust | undefined): boolean {
+  const ia = isIdentityAdjust(a);
+  const ib = isIdentityAdjust(b);
+  if (ia || ib) return ia && ib;
+  for (const k of ADJUST_FIELDS) if (a![k] !== b![k]) return false;
+  return true;
+}
+
 /** Full-resolution render on the main thread (OffscreenCanvas), strip-wise
  *  adjustments with a yield between strips, then convertToBlob. Rejects on
  *  abort; verifies blob.type. `sources.blobFor` hands over photo files the
@@ -356,6 +415,22 @@ async function render(
     if (signal.aborted) throw abortError();
   }
 
+  // Cut-out pieces and the spots they leave are drawn by their own lazily
+  // loaded code. Without it a piece would export as its whole box and its
+  // source with the removed pixels still in it: an exported image must never
+  // hold pixels the person removed, so a load that fails fails the export.
+  // Only the layers drawn count: a hidden piece over a photo without spots
+  // asks for nothing.
+  if (visible.some(isCutPhoto)) {
+    try {
+      await loadCutDraw();
+    } catch (e) {
+      console.warn("The cut-out drawing code could not be loaded", e);
+      throw cutsFailed();
+    }
+    if (signal.aborted) throw abortError();
+  }
+
   const W = doc.timeline.width;
   const H = doc.timeline.height;
   const view: ScaledView = { zoom: outW / W, zoomY: outH / H, panX: 0, panY: 0 };
@@ -367,6 +442,14 @@ async function render(
   let scratch = null as OffscreenCanvas | null;
   /** this run's own pencil scratch (see `openDrawingLayer`), likewise */
   let ink: ReleasableScratch | null = null;
+  /** this run's own scratch for a photo with cut spots, likewise */
+  let cutCanvas = null as OffscreenCanvas | null;
+  /** the last photo prepared, kept while the layers above can reuse it */
+  let held = null as HeldPhoto | null;
+  const dropHeld = (): void => {
+    held?.prepared.release();
+    held = null;
+  };
   try {
     const ctx = canvas.getContext("2d");
     if (!ctx) throw new Error("Couldn't create an image of this size — try a smaller size.");
@@ -384,19 +467,40 @@ async function render(
       const l = layers[i]!;
       const g = l.media.generator;
       if (g === undefined) {
-        const k = Number.isFinite(l.transform.scale) && l.transform.scale > 0 ? l.transform.scale : 1;
-        const prepared = await preparePhoto(l, k * Math.max(view.zoom, view.zoomY ?? view.zoom), signal, (r) => report(i, r), skipMissing, blobFor);
-        if (prepared === null) {
-          report(i + 1, 0);
-          continue;
+        const need = layerDensity(l.transform) * Math.max(view.zoom, view.zoomY ?? view.zoom);
+        // A cut-out piece sits right above the photo it was cut from and shows
+        // the same file: the photo already prepared is drawn again when it is
+        // the same file with the same adjustment, decoded densely enough. So
+        // a photo and its pieces decode once, and only one prepared photo is
+        // ever held.
+        const key = fileKey(l.media);
+        const adjust = l.clip.adjust;
+        if (held === null || held.key !== key || !sameAdjust(held.adjust, adjust) || need > held.need) {
+          dropHeld();
+          const prepared = await preparePhoto(l, need, signal, (r) => report(i, r), skipMissing, blobFor);
+          if (prepared === null) {
+            report(i + 1, 0);
+            continue;
+          }
+          // A photo decoded at its full size (or of unknown size, which is
+          // always decoded whole) serves any density: an enlarged piece above
+          // it would only decode the same pixels again.
+          held = { key, adjust, need: decodesWhole(l.media, need) ? Infinity : need, prepared };
         }
-        try {
-          const one: RenderResources = { photo: () => prepared.source, drawingRaster: () => null };
-          drawLayer(ctx, doc, l, one, view);
-        } finally {
-          prepared.release();
-        }
+        // The slot was filled above; should it have been emptied since, the
+        // layer would draw with its removed pixels: stop instead.
+        if (cutDrawer() === null && isCutPhoto(l)) throw cutsFailed();
+        const source = held.prepared.source;
+        const one: RenderResources = {
+          photo: () => source,
+          drawingRaster: () => null,
+          cutScratch: (w, h) => grownScratch((cutCanvas ??= new OffscreenCanvas(1, 1)), w, h),
+        };
+        drawLayer(ctx, doc, l, one, view);
       } else if (g.type === "drawing") {
+        // A drawing may take a scratch as large as the output: the photo
+        // held for pieces is let go first, so the peak stays what it was.
+        dropHeld();
         ink ??= createScratch();
         const layer = openDrawingLayer(ctx, doc, l, view, () => (scratch ??= new OffscreenCanvas(1, 1)), ink);
         if (layer) {
@@ -416,7 +520,13 @@ async function render(
       if (signal.aborted) throw abortError();
     }
     // The drawing scratches can still be large (a drawing across the whole
-    // output); give them back before the encoder needs its own buffer.
+    // output); give them back before the encoder needs its own buffer, with
+    // the last prepared photo and the cut scratch.
+    dropHeld();
+    if (cutCanvas) {
+      cutCanvas.width = 0;
+      cutCanvas = null;
+    }
     if (scratch) {
       scratch.width = 0;
       scratch = null;
@@ -443,6 +553,8 @@ async function render(
     onProgress(1);
     return blob;
   } finally {
+    dropHeld();
+    if (cutCanvas) cutCanvas.width = 0;
     if (scratch) scratch.width = 0;
     ink?.release();
     canvas.width = 0;

@@ -24,6 +24,16 @@
 // never writes history. Escape, pointercancel, a window blur and dispose all
 // REVERT a drag in flight (the video overlay's ruling: a half-drag nobody
 // finished must not land in the project with nothing for Ctrl+Z to reach).
+//
+// Cut out pieces (0.9.7) are photo layers like any other here, with three
+// differences: a press hits a piece at its outline, not its box (so the empty
+// corner of a round piece reaches the layer under it); a piece is never
+// cropped (its window IS its cut); and a selected piece gets four side
+// handles that squish it along one of its own axes. The side handles are
+// created the first time a piece is selected, never before. While Cut out is
+// the tool, the chrome still shows over a selected piece and its handles
+// still resize and squish it; every other press is the cut tool's, which
+// moves a piece through `grab`.
 
 import "./layers-panel.css";
 import type { ClipCrop, Generator, ProjectFile } from "../core/types";
@@ -34,8 +44,9 @@ import { fontString } from "../editor/media/generators";
 import { activeRuns, type TextGen } from "../core/gen-text-runs";
 import { layoutStyledText, paintStyledText, plainDelta, textMeasurer, type TextMeasurer } from "../editor/media/styled-text";
 import type { ImageEditorCtx } from "./context";
-import { IMAGE_SCALE_GUARD, canvasToLayer, hitLayer, layerCorners, layerToCanvas } from "./geom";
-import { findLayer, layersOf, setLayerTransform, type Layer } from "./layers";
+import { IMAGE_SCALE_GUARD, canvasToLayer, hitLayer, layerCorners, layerToCanvas, syOf, visibleBox } from "./geom";
+import { findLayer, isPiece, layersOf, setLayerTransform, type Layer } from "./layers";
+import { cutDrawer } from "./render/cut-slot";
 import { strokeHit } from "./ink/eraser";
 import { strokeBounds } from "./ink/paint";
 import { sameEdit } from "./same-edit";
@@ -250,6 +261,59 @@ export function normalizeCrop(c: ClipCrop, srcW: number, srcH: number): ClipCrop
   return c.x === 0 && c.y === 0 && c.w === srcW && c.h === srcH ? undefined : c;
 }
 
+/** One of a piece's own window sides (before its turn and flips). */
+export type SquishSide = "top" | "right" | "bottom" | "left";
+
+/** A squish's part of the transform: the horizontal scale, the vertical
+ *  factor on top of it, and the position. */
+export interface SquishPose {
+  scale: number;
+  sy: number;
+  x: number;
+  y: number;
+}
+
+/** A side handle of a piece dragged by `d` canvas px. The drag is taken into
+ *  layer px through the inverse of the press matrix's linear part (so a turned
+ *  or flipped piece stretches the side that is under the pointer) and only its
+ *  part along that side's own normal counts. The axis grows by the factor
+ *  f = (len + e) / len: a left / right drag scales `scale` by f and `sy` by
+ *  1 / f (the height stays), a top / bottom drag scales `sy` by f. The window
+ *  centre moves by half the growth along the axis, so the opposite side stays
+ *  exactly where it was. The side can never pass the opposite one: the axis
+ *  stays at least `minCanvas` canvas px, and both axes stay inside the scale
+ *  guard. `m` = layerToCanvas at the press, `win` = the crop window. */
+export function squishHandleDrag(
+  start: SquishPose,
+  m: Affine,
+  win: { w: number; h: number },
+  side: SquishSide,
+  d: Vec2,
+  minCanvas: number,
+): SquishPose {
+  const horiz = side === "left" || side === "right";
+  const sign = side === "right" || side === "bottom" ? 1 : -1;
+  const dl = linInv(m, d);
+  const e = sign * (horiz ? dl.x : dl.y);
+  const len = horiz ? win.w : win.h;
+  // canvas px per layer px along the dragged axis at the press
+  const k = horiz ? start.scale : start.scale * start.sy;
+  if (!(len > 0) || !(k > 0) || !Number.isFinite(e)) return { ...start };
+  const lo = Math.max(minCanvas / (k * len), IMAGE_SCALE_GUARD.min / k);
+  const hi = Math.max(lo, IMAGE_SCALE_GUARD.max / k);
+  const f = clamp((len + e) / len, lo, hi);
+  // The moved side's normal on the canvas: the axis column of the press matrix.
+  const ax = horiz ? m[0] : m[2];
+  const ay = horiz ? m[1] : m[3];
+  const grow = (sign * len * (f - 1)) / 2;
+  return {
+    scale: horiz ? start.scale * f : start.scale,
+    sy: horiz ? start.sy / f : start.sy * f,
+    x: start.x + grow * ax,
+    y: start.y + grow * ay,
+  };
+}
+
 /* ------------------------------------------------------------------ */
 /* Layer geometry helpers                                               */
 /* ------------------------------------------------------------------ */
@@ -343,7 +407,14 @@ function hits(l: Layer, W: number, H: number, px: number, py: number, r: number)
     for (const chunk of g.chunks) for (const s of chunk) if (strokeHit(s, p.x, p.y, p.x, p.y, rl)) return true;
     return false;
   }
-  return hitLayer(l.transform, d.w, d.h, W, H, px, py);
+  if (!hitLayer(l.transform, d.w, d.h, W, H, px, py)) return false;
+  if (!isPiece(l)) return true;
+  // A piece is hit at its outline. Until the cut drawing code has loaded (a
+  // few ms after a project with cuts opens), its box stands in.
+  const draw = cutDrawer();
+  if (draw === null) return true;
+  const p = canvasToLayer(l.transform, d.w, d.h, W, H, px, py);
+  return draw.insidePiece(l, p.x, p.y);
 }
 
 /** Topmost layer under a canvas point. */
@@ -364,7 +435,25 @@ function pressTarget(p: ProjectFile, sel: string | null, px: number, py: number,
   return l && hits(l, W, H, px, py, r) ? l.trackId : null;
 }
 
-const croppable = (l: Layer): boolean => l.kind === "photo" || l.kind === "text" || l.kind === "solid";
+/** A piece is never cropped: its window is its cut, and a second window
+ *  would be a second way to cut. */
+const croppable = (l: Layer): boolean =>
+  (l.kind === "photo" && !isPiece(l)) || l.kind === "text" || l.kind === "solid";
+
+/** The tool id of Cut out. Compared as a plain string: the tool store's type
+ *  learns the id with the tool itself. */
+const CUTOUT = "cutout";
+const toolOf = (s: { tool: string }): string => s.tool;
+
+/** The window's own sides, in the order their handles are made. */
+const SIDES: readonly SquishSide[] = ["top", "right", "bottom", "left"];
+
+/** Which on-screen side a point at (dx, dy) from the centre is on: the class
+ *  that places a side handle there and gives it the matching cursor. */
+function screenSide(dx: number, dy: number): "n" | "e" | "s" | "w" {
+  if (Math.abs(dy) >= Math.abs(dx)) return dy < 0 ? "n" : "s";
+  return dx < 0 ? "w" : "e";
+}
 
 /** What the crop ghost's text paint needs of a 2D context. */
 export type GhostTextCtx = Pick<
@@ -431,6 +520,18 @@ export function mountSelectTool(
    *  when the layer cannot be cropped now: hidden, a drawing, gone, or the
    *  stage already in a mode. */
   cropLayer(trackId: string): boolean;
+  /** The selection chrome (the overlay element on the stage), so the Cut out
+   *  surface can sit directly under it: its handles stay on top. */
+  readonly chrome: HTMLElement;
+  /** Select `trackId` and start this tool's move drag on it from the press
+   *  `e` (pointer capture, the autosave hold, snapping, one undo step), even
+   *  while Cut out is the tool: how Cut out moves a piece. Does nothing while
+   *  a drag or a crop is under way, or the stage is in a mode. */
+  grab(e: PointerEvent, trackId: string): void;
+  /** The layer a press at this client point would pick: the topmost layer
+   *  there (a piece by its outline, a drawing by its ink); off the canvas,
+   *  only the selected layer. Null for none. */
+  hitTest(clientX: number, clientY: number): string | null;
   dispose(): void;
 } {
   const { session, selection, view, tools, mode, stage, res } = ctx;
@@ -562,9 +663,69 @@ export function mountSelectTool(
     });
   }
 
-  function paint(): void {
+  /* ---------------- side handles (pieces only, made on first need) ---------------- */
+
+  // Children of the selection box, like the corners. Rotation is a quarter
+  // turn, so the box on screen IS the window turned, and each side's midpoint
+  // is a midpoint of the box: the `--n|e|s|w` class both places a handle and
+  // gives its cursor. Which class a window side gets depends on the turn and
+  // the flips, so it is worked out from where that midpoint lands.
+  let sideEls: HTMLDivElement[] | null = null;
+  let sidesShown = false;
+  let sideSig = "";
+
+  function showSides(l: Layer | undefined, W: number, H: number): void {
+    const want = l !== undefined && isPiece(l);
+    if (want && sideEls === null) {
+      sideEls = SIDES.map((s) => {
+        const el = div("stage-overlay__handle");
+        el.dataset.handle = `side-${s}`;
+        selBox.appendChild(el);
+        return el;
+      });
+      sidesShown = true;
+    }
+    if (sideEls === null) return;
+    if (want !== sidesShown) {
+      for (const el of sideEls) setShown(el, want);
+      sidesShown = want;
+    }
+    if (!want) return;
+    const d = srcDims(l!);
+    if (!d) return;
+    const m = layerToCanvas(l!.transform, d.w, d.h, W, H);
+    const b = visibleBox(l!.transform, d.w, d.h);
+    const c = applyAffine(m, b.x + b.w / 2, b.y + b.h / 2);
+    const mids: Vec2[] = [
+      applyAffine(m, b.x + b.w / 2, b.y),
+      applyAffine(m, b.x + b.w, b.y + b.h / 2),
+      applyAffine(m, b.x + b.w / 2, b.y + b.h),
+      applyAffine(m, b.x, b.y + b.h / 2),
+    ];
+    const sides = mids.map((p) => screenSide(p.x - c.x, p.y - c.y));
+    const sig = sides.join("");
+    if (sig === sideSig) return;
+    sideSig = sig;
+    sides.forEach((s, i) => {
+      sideEls![i]!.className = `stage-overlay__handle stage-overlay__handle--${s}`;
+    });
+  }
+
+  /** Is the chrome on? Under Select (outside the canvas crop) always; under
+   *  Cut out only over a selected piece, whose handles still resize and
+   *  squish it there. */
+  function chromeOn(): boolean {
     const md = mode.get();
-    const on = tools.get().tool === "select" && md !== "crop-image";
+    const tool = toolOf(tools.get());
+    if (tool === "select") return md !== "crop-image";
+    if (tool !== CUTOUT || md !== "idle") return false;
+    const id = selection.get();
+    const l = id ? findLayer(session.project, id) : undefined;
+    return l !== undefined && isPiece(l);
+  }
+
+  function paint(): void {
+    const on = chromeOn();
     if (on !== overlayShown) {
       setShown(overlay, on);
       overlayShown = on;
@@ -575,7 +736,9 @@ export function mountSelectTool(
     }
     const id = on ? selection.get() : null;
     const l = id ? findLayer(session.project, id) : undefined;
-    const quad = l && !l.hidden ? chromeQuad(l, session.project.timeline.width, session.project.timeline.height) : null;
+    const W = session.project.timeline.width;
+    const H = session.project.timeline.height;
+    const quad = l && !l.hidden ? chromeQuad(l, W, H) : null;
     if (!quad) {
       if (selShown) {
         setShown(selBox, false);
@@ -584,6 +747,7 @@ export function mountSelectTool(
       }
       return;
     }
+    showSides(l, W, H);
     const sc = screen();
     const b = aabb(quad);
     const sig = `${sc.o.x + b.x * sc.s}|${sc.o.y + b.y * sc.s}|${b.w * sc.s}|${b.h * sc.s}`;
@@ -597,7 +761,9 @@ export function mountSelectTool(
   /* ---------------- move / scale gesture ---------------- */
 
   interface Gesture {
-    kind: "move" | "scale";
+    kind: "move" | "scale" | "squish";
+    /** squish only: the window side being dragged, the press matrix, the window */
+    squish: { side: SquishSide; sy: number; m: Affine; win: { w: number; h: number } } | null;
     trackId: string;
     pointerId: number;
     startClient: Vec2;
@@ -656,7 +822,11 @@ export function mountSelectTool(
     // any press starts one of its own — a drag, a crop, or another tool's
     // stroke — whose commit would otherwise drop the run's undo entry.
     commitNudge();
-    if (disposed || tools.get().tool !== "select") return;
+    if (disposed) return;
+    const tool = toolOf(tools.get());
+    // Under Cut out only a handle of the selected piece is ours; every other
+    // press is the cut tool's (it moves a piece through `grab`).
+    if (tool !== "select" && (tool !== CUTOUT || crop || !onPieceHandle(e.target))) return;
     // One fresh layout read per press, so a stage that moved on the page
     // without the view changing can never leave the chrome offset.
     screenCache = null;
@@ -667,30 +837,61 @@ export function mountSelectTool(
     if (mode.get() !== "idle" || e.button !== 0 || view.panning || gesture) return;
     if (!accepts(e.target)) return;
     const p = session.project;
+    const handle = (e.target as HTMLElement).dataset?.handle;
+    if (handle && selection.get()) {
+      const l = findLayer(p, selection.get()!);
+      if (!l) return;
+      e.preventDefault();
+      if (handle.startsWith("side-")) {
+        if (isPiece(l)) begin(e, l, "squish", handle.slice(5) as SquishSide);
+        return;
+      }
+      begin(e, l, "scale", null);
+      return;
+    }
+    const pt = view.clientToCanvas(e.clientX, e.clientY);
+    const vs = view.store.get();
+    const trackId = pressTarget(p, selection.get(), pt.x, pt.y, inkHitRadius(vs.zoom, vs.dpr));
+    if (trackId !== selection.get()) selection.set(trackId);
+    const l = trackId ? findLayer(p, trackId) : undefined;
+    if (l) begin(e, l, "move", null);
+  }
+
+  /** A press on one of the selected piece's own handles (corner or side). */
+  function onPieceHandle(target: EventTarget | null): boolean {
+    if (!(target instanceof HTMLElement) || !target.dataset.handle || !selBox.contains(target)) return false;
+    const id = selection.get();
+    const l = id ? findLayer(session.project, id) : undefined;
+    return l !== undefined && isPiece(l);
+  }
+
+  /** Start a drag of `l` from the press `e` (not armed until it leaves the
+   *  dead zone). */
+  function begin(e: PointerEvent, l: Layer, kind: Gesture["kind"], side: SquishSide | null): void {
+    const p = session.project;
     const W = p.timeline.width;
     const H = p.timeline.height;
-    const pt = view.clientToCanvas(e.clientX, e.clientY);
-    const handle = (e.target as HTMLElement).dataset?.handle as WindowHandle | undefined;
-    let trackId: string | null;
-    let kind: Gesture["kind"];
-    if (handle && selection.get()) {
-      trackId = selection.get();
-      kind = "scale";
-      e.preventDefault();
-    } else {
-      const vs = view.store.get();
-      trackId = pressTarget(p, selection.get(), pt.x, pt.y, inkHitRadius(vs.zoom, vs.dpr));
-      if (trackId !== selection.get()) selection.set(trackId);
-      kind = "move";
+    const quad = chromeQuad(l, W, H);
+    if (!quad) return;
+    let squish: Gesture["squish"] = null;
+    if (side !== null) {
+      const d = srcDims(l);
+      if (!d) return;
+      const box = visibleBox(l.transform, d.w, d.h);
+      squish = {
+        side,
+        sy: syOf(l.transform),
+        m: layerToCanvas(l.transform, d.w, d.h, W, H),
+        win: { w: box.w, h: box.h },
+      };
     }
-    const l = trackId ? findLayer(p, trackId) : undefined;
-    const quad = l ? chromeQuad(l, W, H) : null;
-    if (!l || !quad) return;
+    const pt = view.clientToCanvas(e.clientX, e.clientY);
     const b = aabb(quad);
     const pivot = { x: b.x + b.w / 2, y: b.y + b.h / 2 };
     const t = l.transform;
     gesture = {
       kind,
+      squish,
       trackId: l.trackId,
       pointerId: e.pointerId,
       startClient: { x: e.clientX, y: e.clientY },
@@ -745,8 +946,35 @@ export function mountSelectTool(
       const m = moveWithSnap(g.startX, g.startY, g.boxOff, pt.x - g.startCanvas.x, pt.y - g.startCanvas.y, threshold);
       showGuides(m.snappedX, m.snappedY);
       next = setLayerTransform(cur, g.trackId, { x: m.x, y: m.y });
+    } else if (g.squish) {
+      const q = g.squish;
+      const s = squishHandleDrag(
+        { scale: g.startScale, sy: q.sy, x: g.startX, y: g.startY },
+        q.m,
+        q.win,
+        q.side,
+        { x: pt.x - g.startCanvas.x, y: pt.y - g.startCanvas.y },
+        1,
+      );
+      // Dragged back to its own proportions: no squish is stored at all.
+      next = setLayerTransform(cur, g.trackId, {
+        scale: s.scale,
+        sy: Math.abs(s.sy - 1) < 1e-9 ? undefined : s.sy,
+        x: s.x,
+        y: s.y,
+      });
     } else {
-      const s1 = cornerScale(g.startScale, g.startDist, Math.hypot(pt.x - g.pivot.x, pt.y - g.pivot.y));
+      let s1 = cornerScale(g.startScale, g.startDist, Math.hypot(pt.x - g.pivot.x, pt.y - g.pivot.y));
+      // A squished piece's other axis (scale × sy) stays inside the guard
+      // too: loading drops a squish outside it, which would change the shape.
+      const sy = syOf(findLayer(cur, g.trackId)!.transform);
+      if (sy !== 1) {
+        s1 = clamp(
+          s1,
+          Math.max(IMAGE_SCALE_GUARD.min, IMAGE_SCALE_GUARD.min / sy),
+          Math.min(IMAGE_SCALE_GUARD.max, IMAGE_SCALE_GUARD.max / sy),
+        );
+      }
       const xy = scaleAboutPivot(g.startX, g.startY, g.centre, g.pivot, s1 / g.startScale);
       next = setLayerTransform(cur, g.trackId, { scale: s1, x: xy.x, y: xy.y });
     }
@@ -1195,7 +1423,9 @@ export function mountSelectTool(
     tools.subscribe((t) => {
       if (t.tool !== "select") {
         if (crop) exitCrop("commit");
-        cancelGesture();
+        // A drag under Cut out (a piece grabbed, or its handle) is Cut out's
+        // own: switching to it, or staying on it, keeps the drag.
+        if (toolOf(t) !== CUTOUT) cancelGesture();
       }
       schedulePaint();
     }),
@@ -1252,6 +1482,22 @@ export function mountSelectTool(
       paint();
       enterCrop(trackId);
       return crop !== null;
+    },
+    chrome: overlay,
+    grab(e: PointerEvent, trackId: string): void {
+      commitNudge();
+      if (disposed || crop || gesture || mode.get() !== "idle" || e.button !== 0 || view.panning) return;
+      const l = findLayer(session.project, trackId);
+      if (!l || l.hidden) return;
+      screenCache = null;
+      if (selection.get() !== trackId) selection.set(trackId);
+      begin(e, l, "move", null);
+    },
+    hitTest(clientX: number, clientY: number): string | null {
+      if (disposed) return null;
+      const pt = view.clientToCanvas(clientX, clientY);
+      const vs = view.store.get();
+      return pressTarget(session.project, selection.get(), pt.x, pt.y, inkHitRadius(vs.zoom, vs.dpr));
     },
     dispose(): void {
       if (disposed) return;

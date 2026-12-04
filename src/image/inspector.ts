@@ -39,9 +39,10 @@ import "../editor/inspector/inspector.css";
 import "./inspector.css";
 import { escapeHtml } from "../core/format";
 import { describeError } from "../core/ipc";
-import { normalizeHexColor } from "../core/session";
+import { normalizeHexColor, settingsStore } from "../core/session";
 import type { ClipAdjust, ClipCrop, ClipTransform, ProjectFile, Stroke } from "../core/types";
 import { buildGeneratedSection } from "../editor/inspector/generated";
+import { inkPresets, mountColorButton } from "../ui/color-button";
 import type { ColorPickerHandle } from "../ui/color-picker";
 import { toast } from "../ui/toast";
 import { ADJUST_IDENTITY, isIdentityAdjust } from "./adjust/plan";
@@ -49,16 +50,19 @@ import { openCanvasSizeDialog } from "./canvas-size-dialog";
 import type { ImageEditorCtx } from "./context";
 import { buildTextSection, type HeldPicker } from "./text/text-section";
 import { startImageCrop } from "./crop-image";
-import { IMAGE_SCALE_GUARD, layerToCanvas, visibleBox } from "./geom";
+import { IMAGE_SCALE_GUARD, layerToCanvas, syOf, visibleBox } from "./geom";
 import { imgIcon } from "./icons";
 import { flipCanvas, rotateCanvas } from "./image-menu";
 import {
   alignToPixels,
   eraseStrokes,
   findLayer,
+  isPiece,
   KIND_LABEL,
+  pieceFillOf,
   setBackground,
   setLayerAdjust,
+  setPieceFill,
   setLayerTransform,
   type Layer,
 } from "./layers";
@@ -80,12 +84,14 @@ export function scaleFromPercent(v: number): number | null {
 }
 
 /** The scale that shows the layer's whole visible (cropped, turned) box as
- *  large as fits inside the canvas. */
+ *  large as fits inside the canvas. A squished cut-out keeps its squish: its
+ *  height counts `sy` before the quarter-turn swap. */
 export function fitScale(t: ClipTransform, srcW: number, srcH: number, W: number, H: number): number {
   const box = visibleBox(t, srcW, srcH);
   const quarter = t.rotate === 90 || t.rotate === 270;
-  const bw = quarter ? box.h : box.w;
-  const bh = quarter ? box.w : box.h;
+  const h = box.h * syOf(t);
+  const bw = quarter ? h : box.w;
+  const bh = quarter ? box.w : h;
   const k = Math.min(W / bw, H / bh);
   return Number.isFinite(k) && k > 0
     ? Math.min(Math.max(k, IMAGE_SCALE_GUARD.min), IMAGE_SCALE_GUARD.max)
@@ -323,7 +329,7 @@ export function createGestures(
 /* The panel                                                           */
 /* ------------------------------------------------------------------ */
 
-/** The layer a structure key names (structKey is `trackId|kind[|stamp]`):
+/** The layer a structure key names (structKey is `trackId|kind[|cut][|stamp]`):
  *  the same layer whatever its generator's stamp. */
 const layerPart = (k: string): string => k.split("|").slice(0, 2).join("|");
 
@@ -583,13 +589,20 @@ export function mountImageInspector(
     );
     header.appendChild(name);
     const meta = el("div", "insp-header__meta");
-    meta.appendChild(el("span", "badge", KIND_LABEL[l.kind]));
+    // A cut-out is a photo layer, but what it shows is its piece: the badge
+    // names it (the PDF inspector's word) and the size is the piece's box, not
+    // the whole photo it draws from. The panel rebuilds when a layer becomes or
+    // stops being a piece (structKey), so the badge is read once.
+    meta.appendChild(el("span", "badge", isPiece(l) ? "Cut-out" : KIND_LABEL[l.kind]));
     if (l.kind === "photo") {
       const size = el("span", "insp-header__dur mono");
       watch(
         () => {
           const cur = selected();
-          return cur ? `${cur.media.width ?? "?"} × ${cur.media.height ?? "?"}` : "";
+          if (!cur) return "";
+          const box = cur.clip.piece?.box;
+          if (box) return `${Math.round(box[2])} × ${Math.round(box[3])}`;
+          return `${cur.media.width ?? "?"} × ${cur.media.height ?? "?"}`;
         },
         (v) => {
           size.textContent = v;
@@ -657,9 +670,12 @@ export function mountImageInspector(
         const { w, h } = dims(cur);
         const { width: W, height: H } = session.project.timeline;
         // Actual size is meant to be pixel for pixel: the nearest position
-        // on whole canvas pixels, not one straddling two (soft on export).
-        const t = alignToPixels({ ...cur.transform, scale: 1 }, w, h, W, H);
-        commit((p) => setLayerTransform(p, id, { scale: 1, x: t.x, y: t.y }));
+        // on whole canvas pixels, not one straddling two (soft on export). A
+        // squished cut-out loses its squish too, or it would not be actual
+        // pixels on one axis.
+        const { sy: _sy, ...plain } = cur.transform;
+        const t = alignToPixels({ ...plain, scale: 1 }, w, h, W, H);
+        commit((p) => setLayerTransform(p, id, { scale: 1, sy: undefined, x: t.x, y: t.y }));
       }),
     );
     s.appendChild(sizeRow);
@@ -723,7 +739,144 @@ export function mountImageInspector(
       ),
     );
 
-    if (l.kind !== "drawing") s.appendChild(buildCrop(id));
+    // A cut-out's window is its cut: cropping it would be a second way to cut.
+    if (l.kind !== "drawing" && !isPiece(l)) s.appendChild(buildCrop(id));
+    return s;
+  }
+
+  /** A cut-out's own section: Fill behind, the spot its cut left on the
+   *  photo. None = the original stays (the piece is a copy, as in the PDF
+   *  editor), Transparent = the pixels are gone, a colour paints the spot.
+   *  A piece without a spot (a duplicate, or one whose photo was deleted) has
+   *  nothing to fill: the section hides in place, following the project, so
+   *  deleting the photo under a selected piece needs no rebuild. */
+  function buildCutSection(l: Layer): HTMLElement {
+    const s = section("Cut-out");
+    const id = l.trackId;
+    const fillNow = (): string | null => pieceFillOf(session.project, id);
+    /** What setPieceFill stores for a fill as pieceFillOf reads it. */
+    const stored = (f: string | null): string | undefined => (f === null || f === "transparent" ? undefined : f);
+    const isColor = (f: string | null): f is string => f !== null && f.startsWith("#");
+
+    const group = el("div", "imged-insp-bg");
+    group.setAttribute("role", "group");
+    group.setAttribute("aria-label", "Fill behind");
+    const choice = (label: string, value: "none" | undefined): HTMLButtonElement => {
+      const b = button(escapeHtml(label), "btn btn--sm", () => commit((p) => setPieceFill(p, id, value)));
+      group.appendChild(b);
+      return b;
+    };
+    const noneBtn = choice("None", "none");
+    const clearBtn = choice("Transparent", undefined);
+
+    // The colour: previews live through a gesture of this panel and lands one
+    // step per finished pick, as a text layer's colour does. The picker only
+    // speaks hex, so on None or Transparent it opens on white; its closing
+    // commit then carries white whatever happened, so the open's own story
+    // decides what lands: Escape goes back to the fill it opened on, a close
+    // with nothing tried picks nothing, and the window closing mid-preview
+    // keeps only a pick that was finished.
+    let g: Gesture | null = null;
+    let openedFill: string | null = null;
+    let tried = false;
+    let cancelled = false;
+    let landed = false;
+    let dropping = false;
+    let release: (() => void) | null = null;
+    /** The project before this pick's first preview, and the one its last
+     *  preview left (null once a step has landed or another writer moved). */
+    let base: ProjectFile | null = null;
+    let mine: ProjectFile | null = null;
+    const ours = (): boolean => mine !== null && sameEdit(session.project, mine);
+    const write = (v: string | undefined): void => {
+      if (base === null || !ours()) base = session.project;
+      (g ??= gesture()).write(() => session.replace(setPieceFill(session.project, id, v)));
+      mine = session.project;
+    };
+    const norm = (v: string | undefined): string | undefined =>
+      v === undefined || v === "none" ? v : normalizeHexColor(v, v);
+    const same = (a: string | undefined, b: string | undefined): boolean => norm(a) === norm(b);
+    const color = mountColorButton({
+      label: "Fill behind",
+      read: () => {
+        const f = fillNow();
+        return isColor(f) ? f : "#ffffff";
+      },
+      defaultValue: "#ffffff",
+      presets: () => inkPresets(settingsStore.get().inkColors),
+      recent: true,
+      onOpen: () => {
+        openedFill = fillNow();
+        tried = cancelled = landed = dropping = false;
+        release = holdPicker(held);
+      },
+      onPreview: (hex) => {
+        tried = true;
+        write(hex);
+      },
+      onCancel: () => {
+        cancelled = true;
+      },
+      onCommit: (hex) => {
+        let v: string | undefined;
+        if (cancelled || (dropping && !landed)) v = stored(openedFill);
+        else if (!tried) return;
+        else {
+          v = hex;
+          landed = true;
+        }
+        const back = base;
+        if (back !== null && ours() && same(stored(pieceFillOf(back, id)), v)) {
+          // Back where the previews began (Escape, or the colour it opened
+          // on): put that very project back, so no empty step is recorded.
+          (g ??= gesture()).write(() => session.replace(back));
+        } else {
+          write(v);
+        }
+        base = mine = null;
+        g!.commit();
+      },
+      onClose: () => {
+        release?.();
+        release = null;
+      },
+      registerOverlay: (close) => ctx.registerOverlay(close),
+      op: "Image editor",
+    });
+    const held: HeldPicker = {
+      close: () => color.close(),
+      dropPreview: () => {
+        dropping = true;
+        try {
+          color.dropPreview();
+        } finally {
+          dropping = false;
+        }
+      },
+    };
+    cleanup.push(() => color.dispose());
+    group.appendChild(color.el);
+
+    watch(fillNow, (f) => {
+      const on: [HTMLElement, boolean][] = [
+        [noneBtn, f === "none"],
+        [clearBtn, f === "transparent"],
+        [color.el, isColor(f)],
+      ];
+      for (const [b, v] of on) {
+        b.classList.toggle("btn--on", v);
+        b.setAttribute("aria-pressed", String(v));
+      }
+      color.refresh();
+    });
+    s.appendChild(field("Fill behind", group));
+    // `.insp-section` lays out as a block; the one row is all it holds.
+    watch(
+      () => fillNow() !== null,
+      (v) => {
+        s.style.display = v ? "" : "none";
+      },
+    );
     return s;
   }
 
@@ -1159,7 +1312,10 @@ export function mountImageInspector(
     // A text layer's section refreshes its own values (text/text-section.ts):
     // typing on the canvas must not rebuild the panel per keystroke.
     const gen = l.kind === "solid" ? `|${stampOf(l.media)}` : "";
-    return `${l.trackId}|${l.kind}${gen}`;
+    // A piece has its own header, no Crop and a Cut-out section: an undo that
+    // makes a layer a piece again (or not) is a rebuild.
+    const cut = isPiece(l) ? "|cut" : "";
+    return `${l.trackId}|${l.kind}${cut}${gen}`;
   }
 
   function clearBuild(): void {
@@ -1231,6 +1387,7 @@ export function mountImageInspector(
       body.appendChild(buildDrawingSection(l));
     }
     body.appendChild(buildLayerSection(l));
+    if (isPiece(l)) body.appendChild(buildCutSection(l));
     body.appendChild(buildAdjustSection(l));
     host.appendChild(body);
   }

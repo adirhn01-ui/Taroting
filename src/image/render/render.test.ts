@@ -15,6 +15,8 @@ let log: string[] = [];
  *  `name|what|clip;clip` (each clip = the transform and rect it was set with) */
 let clipLog: string[] = [];
 let ctxSeq = 0;
+/** every drawImage with its numbers: `name|src(args)` */
+let drawArgs: string[] = [];
 
 class RecCtx {
   readonly name: string;
@@ -65,7 +67,8 @@ class RecCtx {
   clearRect(): void {
     this.rec("clear");
   }
-  drawImage(src: { name?: string }): void {
+  drawImage(src: { name?: string }, ...a: number[]): void {
+    drawArgs.push(`${this.name}|${src?.name ?? "?"}(${a.join(",")})`);
     this.rec(`draw:${src?.name ?? "?"}`);
     this.painted(`draw:${src?.name ?? "?"}`);
   }
@@ -150,9 +153,43 @@ vi.mock("../layers", async (importOriginal) => ({
   layersOf: () => layers,
 }));
 // L = scale about the origin, then translate by (x, y): enough to see which
-// transform a layer was drawn with.
-vi.mock("../geom", () => ({
+// transform a layer was drawn with. The density rule is the real one.
+vi.mock("../geom", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../geom")>()),
   layerToCanvas: (t: ClipTransform) => [t.scale, 0, 0, t.scale, t.x, t.y],
+}));
+/** The Cut out slot at its locked signatures: `loads` counts loads, `fail`
+ *  makes the next load fail, and the drawer it installs records each layer
+ *  handed to it. */
+const cutSlot = vi.hoisted(() => {
+  const state = {
+    drawer: null as null | Record<string, unknown>,
+    loads: 0,
+    fail: false,
+    drawn: [] as string[],
+    fake: null as null | Record<string, unknown>,
+  };
+  state.fake = {
+    drawCutPhoto: (_ctx: unknown, _view: unknown, l: { trackId: string }) => {
+      state.drawn.push(l.trackId);
+    },
+    insidePiece: () => true,
+    pieceThumb: () => false,
+  };
+  return state;
+});
+vi.mock("./cut-slot", () => ({
+  cutDrawer: () => cutSlot.drawer,
+  setCutDrawer: (d: Record<string, unknown> | null) => {
+    cutSlot.drawer = d;
+  },
+  loadCutDraw: async () => {
+    cutSlot.loads++;
+    log.push("cut|load");
+    if (cutSlot.fail) throw new Error("chunk gone");
+    cutSlot.drawer = cutSlot.fake;
+    return cutSlot.fake;
+  },
 }));
 /** which pencil scratch each stroke was painted with, in order */
 const strokeScratches: string[] = [];
@@ -287,6 +324,11 @@ function mainLog(name: string): string[] {
 beforeEach(() => {
   log = [];
   clipLog = [];
+  drawArgs = [];
+  cutSlot.drawer = null;
+  cutSlot.loads = 0;
+  cutSlot.fail = false;
+  cutSlot.drawn = [];
   strokeScratches.length = 0;
   layers = [];
   forceBlobType = null;
@@ -950,5 +992,161 @@ describe("renderImageExport as a PDF", () => {
     await expect(renderImageExport(doc(), { format: "pdf", quality: 90, outW: 64, outH: 36 }, ac.signal, () => {})).rejects.toMatchObject({
       name: "AbortError",
     });
+  });
+});
+
+/* ---------------- Cut out ---------------- */
+
+describe("Cut out in the compositor and the export", () => {
+  const never = (): AbortSignal => new AbortController().signal;
+  const piece = (box: [number, number, number, number]) => ({ box });
+
+  /** `trackId` as a photo of the shared file `src.png`, with cut keys */
+  function cutPhoto(trackId: string, over: { piece?: boolean; holes?: boolean; scale?: number; sy?: number } = {}): Layer {
+    const l = layer(trackId, mediaRef(`m-${trackId}`, { path: "src.png", width: 4000, height: 3000 }), {
+      transform: transform({ scale: over.scale ?? 1, ...(over.sy !== undefined ? { sy: over.sy } : {}) }),
+    });
+    l.clip = { ...l.clip, transform: l.transform };
+    if (over.piece) l.clip.piece = piece([10, 20, 300, 200]);
+    if (over.holes) l.clip.holes = [{ of: "pc", box: [10, 20, 300, 200] }];
+    return l;
+  }
+
+  function stubDecode(): FakeBitmap[] {
+    const made: FakeBitmap[] = [];
+    vi.stubGlobal(
+      "createImageBitmap",
+      vi.fn(async (_b: unknown, o?: ImageBitmapOptions) => {
+        const b = new FakeBitmap(o?.resizeWidth ?? 4000, o?.resizeHeight ?? 3000);
+        // one name per decode, so each one's close can be told apart
+        (b as { name: string }).name = `${b.name}#${made.length}`;
+        made.push(b);
+        log.push(`decode|${b.name}`);
+        return b;
+      }),
+    );
+    vi.stubGlobal("fetch", vi.fn(async () => ({ ok: true, blob: async () => new Blob([new Uint8Array(9)]) })));
+    return made;
+  }
+
+  it("hands a photo with cut keys to the cut drawer once it is loaded, and draws it the plain way before", () => {
+    const bmp = new FakeBitmap(40, 30);
+    const res: RenderResources = { photo: () => bmp as unknown as CanvasImageSource, drawingRaster: () => null };
+    layers = [cutPhoto("pc", { piece: true }), cutPhoto("src", { holes: true }), cutPhoto("plain")];
+    const view = { zoom: 1, panX: 0, panY: 0 };
+    const t1 = new FakeCanvas(64, 48);
+    renderComposite(t1.getContext() as unknown as CanvasRenderingContext2D, doc(), res, view, { underlay: "none" });
+    expect(mainLog(t1.name).filter((l) => l.startsWith("draw:"))).toHaveLength(3);
+    expect(cutSlot.drawn).toEqual([]);
+
+    cutSlot.drawer = cutSlot.fake;
+    const t2 = new FakeCanvas(64, 48);
+    renderComposite(t2.getContext() as unknown as CanvasRenderingContext2D, doc(), res, view, { underlay: "none" });
+    // bottom → top; the plain photo still draws itself
+    expect(cutSlot.drawn).toEqual(["src", "pc"]);
+    expect(mainLog(t2.name).filter((l) => l.startsWith("draw:"))).toHaveLength(1);
+  });
+
+  it("asks for a squished piece's pixels at its denser axis", () => {
+    const asked: number[] = [];
+    const res: RenderResources = { photo: (_l, need) => (asked.push(need), null), drawingRaster: () => null };
+    layers = [cutPhoto("pc", { piece: true, scale: 0.5, sy: 3 }), cutPhoto("plain", { scale: 0.5 })];
+    const t = new FakeCanvas(64, 48);
+    renderComposite(t.getContext() as unknown as CanvasRenderingContext2D, doc(), res, { zoom: 2, panX: 0, panY: 0 }, { underlay: "none" });
+    expect(asked).toEqual([1, 3]);
+  });
+
+  it("compositeScratch still blits from the origin", () => {
+    layers = [drawing("d", [[ink("#010101")]], { transform: transform({ opacity: 0.5 }) })];
+    const target = new FakeCanvas(64, 48);
+    renderComposite(target.getContext() as unknown as CanvasRenderingContext2D, doc(), noRes, { zoom: 1, panX: 0, panY: 0 }, { underlay: "none" });
+    const blits = drawArgs.filter((d) => d.startsWith(`${target.name}|`));
+    expect(blits).toHaveLength(1);
+    expect(blits[0]).toMatch(/\(0,0,64,48,0,0,64,48\)$/);
+  });
+
+  it("export loads the cut drawer before drawing a project with cuts, and not for one without", async () => {
+    stubDecode();
+    layers = [cutPhoto("plain")];
+    await renderImageExport(doc(), { format: "png", quality: 100, outW: 64, outH: 36 }, never(), () => {});
+    expect(cutSlot.loads).toBe(0);
+
+    log = [];
+    layers = [cutPhoto("pc", { piece: true }), cutPhoto("src", { holes: true })];
+    await renderImageExport(doc(), { format: "png", quality: 100, outW: 64, outH: 36 }, never(), () => {});
+    expect(cutSlot.loads).toBe(1);
+    const load = log.indexOf("cut|load");
+    const firstDecode = log.findIndex((l) => l.startsWith("decode|"));
+    expect(load).toBeGreaterThanOrEqual(0);
+    expect(load).toBeLessThan(firstDecode);
+    expect(cutSlot.drawn).toEqual(["src", "pc"]);
+  });
+
+  it("an export of a project with cuts fails when the drawer cannot load, and draws nothing", async () => {
+    const made = stubDecode();
+    cutSlot.fail = true;
+    layers = [cutPhoto("pc", { piece: true }), cutPhoto("src", { holes: true })];
+    await expect(renderImageExport(doc(), { format: "png", quality: 100, outW: 64, outH: 36 }, never(), () => {})).rejects.toThrow(
+      "The cut-outs couldn't be drawn, so the image wasn't made. Try again.",
+    );
+    expect(made).toEqual([]);
+    expect(encoded).toEqual([]);
+  });
+
+  it("export decodes a photo once for itself and the pieces above it", async () => {
+    let made = stubDecode();
+    layers = [cutPhoto("pc2", { piece: true }), cutPhoto("pc1", { piece: true }), cutPhoto("src", { holes: true })];
+    await renderImageExport(doc(), { format: "png", quality: 100, outW: 64, outH: 36 }, never(), () => {});
+    expect(made).toHaveLength(1);
+    expect(made[0]!.closed).toBe(true);
+    // the one source drawn for all three, then let go
+    expect(cutSlot.drawn).toEqual(["src", "pc1", "pc2"]);
+
+    // the top piece enlarged needs a denser decode: the held one is closed first
+    made = stubDecode();
+    log = [];
+    cutSlot.drawn = [];
+    layers = [cutPhoto("pc2", { piece: true, scale: 3 }), cutPhoto("pc1", { piece: true }), cutPhoto("src", { holes: true })];
+    await renderImageExport(doc(), { format: "png", quality: 100, outW: 64, outH: 36 }, never(), () => {});
+    expect(made).toHaveLength(2);
+    expect(log.indexOf(`${made[0]!.name}|close`)).toBeLessThan(log.indexOf(`decode|${made[1]!.name}`));
+    expect(made.every((b) => b.closed)).toBe(true);
+  });
+
+  it("export does not decode again for an enlarged piece when the photo was already decoded whole", async () => {
+    const made = stubDecode();
+    // output at the canvas size: the source at scale 1 is decoded at its full 4000 px
+    layers = [cutPhoto("pc", { piece: true, scale: 3 }), cutPhoto("src", { holes: true })];
+    await renderImageExport(doc(), { format: "png", quality: 100, outW: 641, outH: 361 }, never(), () => {});
+    expect(made).toHaveLength(1);
+    expect(made[0]!.width).toBe(4000);
+    expect(cutSlot.drawn).toEqual(["src", "pc"]);
+    expect(made[0]!.closed).toBe(true);
+  });
+
+  it("export lets the held photo go before a drawing layer above it is painted", async () => {
+    const made = stubDecode();
+    layers = [drawing("d", [[ink("#010101")]]), cutPhoto("plain")];
+    await renderImageExport(doc(), { format: "png", quality: 100, outW: 64, outH: 36 }, never(), () => {});
+    expect(made).toHaveLength(1);
+    const closed = log.indexOf(`${made[0]!.name}|close`);
+    const stroke = log.findIndex((l) => l.endsWith("|stroke:#010101"));
+    expect(stroke).toBeGreaterThanOrEqual(0);
+    expect(closed).toBeGreaterThanOrEqual(0);
+    expect(closed).toBeLessThan(stroke);
+  });
+
+  it("export prepares again for another file or another adjustment, holding one photo at a time", async () => {
+    const made = stubDecode();
+    const other = layer("other", mediaRef("m-other", { path: "other.png", width: 4000, height: 3000 }));
+    const adjusted = cutPhoto("adj", { piece: true });
+    adjusted.clip = { ...adjusted.clip, adjust: { exposure: 0, brightness: 5, contrast: 0, highlights: 0, shadows: 0, saturation: 0, hue: 0, warmth: 0, tint: 0 } };
+    layers = [adjusted, other, cutPhoto("src", { holes: true })];
+    await renderImageExport(doc(), { format: "png", quality: 100, outW: 64, outH: 36 }, never(), () => {});
+    // src, other (another file), adj (back to src's file but adjusted)
+    expect(made).toHaveLength(3);
+    expect(log.indexOf(`${made[0]!.name}|close`)).toBeLessThan(log.indexOf(`decode|${made[1]!.name}`));
+    expect(log.indexOf(`${made[1]!.name}|close`)).toBeLessThan(log.indexOf(`decode|${made[2]!.name}`));
+    expect(made.every((b) => b.closed)).toBe(true);
   });
 });

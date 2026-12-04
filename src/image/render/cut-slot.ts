@@ -20,25 +20,29 @@ export function cutDrawer(): CutDraw | null {
 }
 
 /** Put a drawer in the slot (null empties it). `loadCutDraw` fills it this
- *  way; tests install a stand-in through it. A load still in flight then no
- *  longer writes the slot. */
+ *  way; tests install a stand-in through it. A drawer put here while a load
+ *  is in flight stays: the load then resolves to it. Emptying the slot while
+ *  a load is in flight does not stop that load from filling it, so a caller
+ *  that awaited `loadCutDraw()` always finds a drawer in the slot. */
 export function setCutDrawer(d: CutDraw | null): void {
   drawer = d;
-  loading = null;
 }
 
 /** Load the drawing code once and keep it. A failed load is forgotten, so
- *  the next call tries again. */
+ *  the next call tries again (and settles with a drawer someone put in the
+ *  slot meanwhile, if there is one). */
 export function loadCutDraw(): Promise<CutDraw> {
   if (drawer !== null) return Promise.resolve(drawer);
   if (loading === null) {
     const p: Promise<CutDraw> = import("./cut-draw").then(
       (m) => {
-        if (loading === p) setCutDrawer(m);
+        if (loading === p) loading = null;
+        if (drawer === null) setCutDrawer(m);
         return drawer ?? m;
       },
       (err: unknown) => {
         if (loading === p) loading = null;
+        if (drawer !== null) return drawer;
         throw err;
       },
     );

@@ -52,6 +52,14 @@ export interface RenderResources {
    *  paints nothing at all (an empty layer holds no raster). Asked even for an
    *  empty layer: that call is what gives back the raster of one erased clean. */
   drawingRaster(l: Layer, view: ViewXf): CanvasImageSource | null;
+  /** (Cut out) the scratch a photo with cut spots is composed on, cleared,
+   *  at least w×h. The export brings its own (it awaits between layers);
+   *  absent = the preview's shared one. */
+  cutScratch?(w: number, h: number): OffscreenCanvasRenderingContext2D | null;
+  /** (Cut out) can piece `l`'s pixels be shown now? Given by the preview only,
+   *  so a spot is not shown empty before the piece that covers it can draw;
+   *  absent (the export, which draws everything from the file) = always. */
+  pieceReady?(l: Layer): boolean;
 }
 
 export { renderComposite } from "./composite";
@@ -83,6 +91,12 @@ export class PreviewResources implements RenderResources {
   drawingRaster(l: Layer, view: ViewXf): CanvasImageSource | null {
     this.queuePrune();
     return this.drawings.raster(this.getDoc(), l, view);
+  }
+
+  /** The piece's file is decoded and ready to draw: a lookup in what the
+   *  cache holds, which never starts a load. */
+  pieceReady(l: Layer): boolean {
+    return this.photos.blobFor(l.media) !== null;
   }
 
   /** The photo file already held for `m`, or null (see `PhotoCache.blobFor`):

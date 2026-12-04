@@ -29,10 +29,11 @@ import {
 import { normalizeHexColor } from "../../core/session";
 import type { ClipTransform, FontRequest, Generator, ProjectFile, Stroke } from "../../core/types";
 import { fontsReady } from "../../fonts";
-import { layerToCanvas } from "../geom";
+import { layerDensity, layerToCanvas } from "../geom";
 import { layersOf, opacityOf, type Layer } from "../layers";
 import { createScratch, paintStroke, strokeBounds, type ReleasableScratch, type Scratch } from "../ink/paint";
 import { fillChecker } from "./checker";
+import { cutDrawer } from "./cut-slot";
 import type { Ctx2D, LiveInk, RenderOpts, RenderResources, Underlay, ViewXf } from "./index";
 
 /** The export's view: the output may be scaled by a slightly different factor
@@ -77,7 +78,7 @@ export function layerMatrix(t: ClipTransform, sw: number, sh: number, cw: number
 }
 
 /** ctx.setTransform(V · L). */
-function applyLayerTransform(ctx: Ctx2D, view: ViewXf, m: Affine): void {
+export function applyLayerTransform(ctx: Ctx2D, view: ViewXf, m: Affine): void {
   const zx = view.zoom;
   const zy = zoomYOf(view);
   ctx.setTransform(zx * m[0], zy * m[1], zx * m[2], zy * m[3], zx * m[4] + view.panX, zy * m[5] + view.panY);
@@ -125,7 +126,7 @@ let strokeScratch: ReleasableScratch | null = null;
  *  layer of their own before it is composited), cleared, at least w×h. Only
  *  ever used synchronously within one render: the exporter, which awaits
  *  between chunks, brings its own (see `openDrawingLayer`). */
-function layerScratch(w: number, h: number): OffscreenCanvasRenderingContext2D | null {
+export function layerScratch(w: number, h: number): OffscreenCanvasRenderingContext2D | null {
   if (!layerCanvas || layerCanvas.width < w || layerCanvas.height < h) {
     if (layerCanvas) {
       layerCanvas.width = Math.max(layerCanvas.width, w);
@@ -135,6 +136,14 @@ function layerScratch(w: number, h: number): OffscreenCanvasRenderingContext2D |
     }
   }
   return clearedScratch(layerCanvas, w, h);
+}
+
+/** A run's OWN scratch (the exporter's: it awaits between layers, so it never
+ *  borrows the preview's), grown to at least w×h and cleared over w×h. */
+export function grownScratch(canvas: OffscreenCanvas, w: number, h: number): OffscreenCanvasRenderingContext2D | null {
+  if (canvas.width < w) canvas.width = w;
+  if (canvas.height < h) canvas.height = h;
+  return clearedScratch(canvas, w, h);
 }
 
 function clearedScratch(canvas: OffscreenCanvas, w: number, h: number): OffscreenCanvasRenderingContext2D | null {
@@ -322,7 +331,7 @@ function textLook(g: Extract<Generator, { type: "text" }>): TextLook {
 
 /** Clip to the layer's crop window (default: the whole media box), in
  *  layer-local px — the current transform must already be M. */
-function clipToCrop(ctx: Ctx2D, t: ClipTransform, box: { w: number; h: number }): void {
+export function clipToCrop(ctx: Ctx2D, t: ClipTransform, box: { w: number; h: number }): void {
   const c = t.crop;
   ctx.beginPath();
   if (c) ctx.rect(c.x, c.y, c.w, c.h);
@@ -367,9 +376,24 @@ function hasStrokes(chunks: readonly Stroke[][]): boolean {
 
 /** Composite the layer scratch's w×h into ctx at `alpha`. */
 function compositeScratch(ctx: Ctx2D, scratch: OffscreenCanvasRenderingContext2D, w: number, h: number, alpha: number): void {
+  compositeScratchAt(ctx, scratch, 0, 0, w, h, alpha);
+}
+
+/** Composite the scratch's [0, w] × [0, h] into ctx at target px (x, y), at
+ *  `alpha`: a layer painted on a scratch that covers only its own on-screen
+ *  box goes back where that box sits. */
+export function compositeScratchAt(
+  ctx: Ctx2D,
+  scratch: OffscreenCanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  alpha: number,
+): void {
   ctx.setTransform(1, 0, 0, 1, 0, 0);
   ctx.globalAlpha = alpha;
-  ctx.drawImage(scratch.canvas, 0, 0, w, h, 0, 0, w, h);
+  ctx.drawImage(scratch.canvas, 0, 0, w, h, x, y, w, h);
   ctx.globalAlpha = 1;
 }
 
@@ -399,13 +423,23 @@ export function drawLayer(
   if (hidden) return;
 
   if (g === undefined) {
-    // photo
+    // photo; a squished cut-out is decoded for its denser axis
     const zoom = Math.max(view.zoom, zoomYOf(view));
-    const k = Number.isFinite(l.transform.scale) && l.transform.scale > 0 ? l.transform.scale : 1;
-    const src = res.photo(l, k * zoom);
+    const src = res.photo(l, layerDensity(l.transform) * zoom);
     if (!src) return;
     const box = layerBox(l, src);
     const m = matrixOf(doc, l, box);
+    // A cut-out piece, or a photo with spots cut from it: the cut drawing
+    // code, once it has loaded (the shell, the export and the Cut out tool
+    // load it before such a layer can be drawn). Until then, or if it could
+    // not load, the layer shows its crop window as it did before Cut out.
+    if (l.clip.piece !== undefined || l.clip.holes !== undefined) {
+      const cut = cutDrawer();
+      if (cut !== null) {
+        cut.drawCutPhoto(ctx, view, l, src, box, m, alpha, res, doc);
+        return;
+      }
+    }
     ctx.save();
     applyLayerTransform(ctx, view, m);
     clipToCrop(ctx, l.transform, box);

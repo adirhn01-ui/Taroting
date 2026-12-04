@@ -18,14 +18,14 @@ import "./layers-panel.css";
 import { describeError, ipc, pickImageFile } from "../core/ipc";
 import { isTypingTarget, shortcutsBlocked } from "../core/shortcuts";
 import { normalizeHexColor } from "../core/session";
-import type { ProjectFile } from "../core/types";
+import type { ClipTransform, ProjectFile } from "../core/types";
 import { openGeneratorDialog } from "../editor/media/generators";
 import { isStillInfo } from "../editor/media/relink";
 import { icon } from "../ui/icons";
 import { closeMenu, showMenu, type MenuItem } from "../ui/menu";
 import { toast } from "../ui/toast";
 import type { ImageEditorCtx } from "./context";
-import { layerCorners, layerToCanvas } from "./geom";
+import { layerCorners, layerDensity, layerToCanvas } from "./geom";
 import { imgIcon, type ImgIconName } from "./icons";
 import {
   addDrawingLayer,
@@ -33,6 +33,7 @@ import {
   addPhotoLayer,
   duplicateLayer,
   duplicateRefusal,
+  isPiece,
   KIND_LABEL,
   layersOf,
   moveLayer,
@@ -44,6 +45,7 @@ import {
   type LayerKind,
 } from "./layers";
 import { addRefusal } from "./paste";
+import { cutDrawer } from "./render/cut-slot";
 import { maxRenderSize } from "./render/export";
 
 /** Drag dead zone in client px before a row press becomes a reorder. */
@@ -74,9 +76,13 @@ export function dropIndex(from: number, gap: number): number {
 }
 
 /** The layer sub-label: the kind, a photo's pixel size, and the size a photo
- *  too big for the browser's canvas limits is actually rendered at. */
+ *  too big for the browser's canvas limits is actually rendered at. A cut-out
+ *  names itself and the size of its piece (its box in the photo's own px),
+ *  not of the whole photo it draws from. */
 export function layerSubLabel(l: Layer, strokes: number): string {
   if (l.kind === "drawing") return `Drawing · ${strokes} ${strokes === 1 ? "stroke" : "strokes"}`;
+  const box = isPiece(l) ? l.clip.piece?.box : undefined;
+  if (box) return `Cut-out · ${Math.round(box[2])}×${Math.round(box[3])}`;
   const w = l.media.width;
   const h = l.media.height;
   if (!w || !h) return KIND_LABEL[l.kind];
@@ -123,19 +129,24 @@ interface Row {
     thumbSrc: CanvasImageSource | null;
     /** the clip adjust the thumbnail was drawn with (identity-compared) */
     thumbAdjust: unknown;
+    /** the clip's cut piece and spots it was drawn with (identity-compared:
+     *  a new cut, a Fill behind change or an undo hands new objects) */
+    thumbPiece: unknown;
+    thumbHoles: unknown;
     swatch: string;
   };
 }
 
 /** The density a photo row asks the preview resources for: exactly the one
- *  the stage composite asks for (`composite.ts`, photo branch), so a panel
- *  call is always a cache hit. A thumbnail-sized density would overwrite the
- *  photo's wanted size, close the stage-sized level and flip the single-slot
- *  adjusted copy on every drag frame. The scale is sanitised the same way, or
- *  a crafted scale gives a NaN that never hits the cache. */
-export function thumbDensity(scale: number, zoom: number): number {
-  const k = Number.isFinite(scale) && scale > 0 ? scale : 1;
-  return k * zoom;
+ *  the stage composite asks for (`composite.ts`, photo branch: the layer's
+ *  density along its denser axis, so a squished cut-out counts its squish),
+ *  so a panel call is always a cache hit. A thumbnail-sized density would
+ *  overwrite the photo's wanted size, close the stage-sized level and flip the
+ *  single-slot adjusted copy on every drag frame. `layerDensity` sanitises the
+ *  scale the same way, or a crafted scale gives a NaN that never hits the
+ *  cache. */
+export function thumbDensity(t: ClipTransform, zoom: number): number {
+  return layerDensity(t) * zoom;
 }
 
 export function mountLayersPanel(host: HTMLElement, ctx: ImageEditorCtx): { dispose(): void } {
@@ -212,7 +223,8 @@ export function mountLayersPanel(host: HTMLElement, ctx: ImageEditorCtx): { disp
       el, thumb, canvas: null, swatch: null, name, sub, status, eye, more,
       w: {
         name: "", sub: "", status: "", statusBad: false, hidden: null, selected: null,
-        thumbKind: "", thumbKey: "", thumbSrc: null, thumbAdjust: undefined, swatch: "",
+        thumbKind: "", thumbKey: "", thumbSrc: null, thumbAdjust: undefined,
+        thumbPiece: undefined, thumbHoles: undefined, swatch: "",
       },
     };
   }
@@ -226,10 +238,17 @@ export function mountLayersPanel(host: HTMLElement, ctx: ImageEditorCtx): { disp
     if (l.kind === "photo") {
       const t = l.transform;
       const c = t.crop;
-      const key = `${l.media.id}|${l.media.width}x${l.media.height}|${c ? `${c.x},${c.y},${c.w},${c.h}` : ""}|${t.rotate}|${t.flipH}|${t.flipV}`;
+      const piece: unknown = l.clip.piece;
+      const holes: unknown = l.clip.holes;
+      // A squish changes the shape the thumbnail shows; a cut layer drawn
+      // before the cut drawing code loaded is drawn again once it has.
+      const cut = piece !== undefined || holes !== undefined ? `|${cutDrawer() !== null}` : "";
+      const key = `${l.media.id}|${l.media.width}x${l.media.height}|${c ? `${c.x},${c.y},${c.w},${c.h}` : ""}|${t.rotate}|${t.flipH}|${t.flipV}|${t.sy ?? ""}${cut}`;
       const adjust: unknown = l.clip.adjust;
-      if (!force && r.w.thumbKind === "photo" && r.canvas && key === r.w.thumbKey && adjust === r.w.thumbAdjust) return;
-      const src = res.photo(l, thumbDensity(t.scale, ctx.view.store.get().zoom));
+      const same = (): boolean =>
+        key === r.w.thumbKey && adjust === r.w.thumbAdjust && piece === r.w.thumbPiece && holes === r.w.thumbHoles;
+      if (!force && r.w.thumbKind === "photo" && r.canvas && same()) return;
+      const src = res.photo(l, thumbDensity(t, ctx.view.store.get().zoom));
       if (!src) {
         // Pixels in flight (a re-decode, an adjustment being applied): keep the
         // last thumbnail rather than flashing the placeholder. Only a photo
@@ -243,6 +262,8 @@ export function mountLayersPanel(host: HTMLElement, ctx: ImageEditorCtx): { disp
           r.w.thumbSrc = null;
           r.w.thumbKey = "";
           r.w.thumbAdjust = undefined;
+          r.w.thumbPiece = undefined;
+          r.w.thumbHoles = undefined;
         }
         return;
       }
@@ -263,8 +284,7 @@ export function mountLayersPanel(host: HTMLElement, ctx: ImageEditorCtx): { disp
       // the first adjustment. (`typeof` keeps the node test env happy.)
       if (
         src === r.w.thumbSrc &&
-        key === r.w.thumbKey &&
-        adjust === r.w.thumbAdjust &&
+        same() &&
         typeof ImageBitmap !== "undefined" &&
         src instanceof ImageBitmap
       ) {
@@ -273,6 +293,8 @@ export function mountLayersPanel(host: HTMLElement, ctx: ImageEditorCtx): { disp
       r.w.thumbSrc = src;
       r.w.thumbKey = key;
       r.w.thumbAdjust = adjust;
+      r.w.thumbPiece = piece;
+      r.w.thumbHoles = holes;
       drawPhotoThumb(r.canvas, l, src);
       return;
     }
@@ -344,6 +366,12 @@ export function mountLayersPanel(host: HTMLElement, ctx: ImageEditorCtx): { disp
     g.setTransform(s, 0, 0, s, ox - box.x * s, oy - box.y * s);
     g.transform(m[0]!, m[1]!, m[2]!, m[3]!, m[4]!, m[5]!);
     g.imageSmoothingQuality = "high";
+    // A cut-out (clipped to its outline) or a photo with spots draws through
+    // the cut drawing code, so the row shows what the stage shows. Until that
+    // code has loaded, or when it declines, the photo draws the plain way.
+    if (l.clip.piece !== undefined || l.clip.holes !== undefined) {
+      if (cutDrawer()?.pieceThumb(g, l, src, sw, sh) === true) return;
+    }
     g.drawImage(src, 0, 0, sw, sh);
   }
 

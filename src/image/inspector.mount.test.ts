@@ -1,12 +1,15 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { ProjectFile } from "../core/types";
+import type { Clip, ClipTransform, ProjectFile } from "../core/types";
 import { Store } from "../core/store";
 import { createPhotoImageProject } from "../core/image-project";
 import { updateMedia } from "../core/project";
 import {
   addDrawingLayer,
   addGeneratorLayer,
+  insertLayer,
   layersOf,
+  pieceFillOf,
+  removeLayer,
   setLayerAdjust,
   setLayerHidden,
   setLayerTransform,
@@ -83,7 +86,87 @@ vi.mock("../ui/toast", () => ({
 }));
 vi.mock("./icons", () => ({ imgIcon: (n: string) => `<svg data-i="${n}"></svg>` }));
 
-const { mountImageInspector } = await import("./inspector");
+// The Fill behind colour button of a cut-out, as a stand-in that keeps the
+// real button's contract (src/ui/color-button.ts): onOpen, onPreview per
+// frame, onCommit per finished pick and once on close (Escape: the value it
+// opened on, after onCancel), dropPreview closing on the last finished pick.
+// Every other colour button is the real one.
+type FillOpts = {
+  read(): string | null;
+  onOpen?(): void;
+  onPreview(hex: string): void;
+  onCommit(hex: string): void;
+  onCancel?(): void;
+  onClose?(): void;
+};
+const fill = vi.hoisted(() => {
+  const state = {
+    opts: null as null | FillOpts,
+    el: null as unknown,
+    open: false,
+    opened: "",
+    current: "",
+    committed: "",
+    refreshes: 0,
+  };
+  const make = (o: FillOpts) => {
+    state.opts = o;
+    const el = (document as { createElement(t: string): { className: string } }).createElement("button");
+    el.className = "btn btn--sm colorbtn";
+    state.el = el;
+    const shut = (hex: string): void => {
+      if (!state.open) return;
+      state.open = false;
+      o.onCommit(hex);
+      o.onClose?.();
+    };
+    return {
+      el,
+      refresh: () => void state.refreshes++,
+      setDisabled: () => {},
+      isOpen: () => state.open,
+      close: () => shut(state.current),
+      dropPreview: () => shut(state.committed),
+      dispose: () => shut(state.current),
+    };
+  };
+  const drive = {
+    open(): void {
+      const o = state.opts!;
+      state.opened = state.current = state.committed = o.read() ?? "#ffffff";
+      o.onOpen?.();
+      state.open = true;
+    },
+    preview(hex: string): void {
+      state.current = hex;
+      state.opts!.onPreview(hex);
+    },
+    pick(hex: string): void {
+      drive.preview(hex);
+      state.committed = hex;
+      state.opts!.onCommit(hex);
+    },
+    escape(): void {
+      state.opts!.onCancel?.();
+      state.current = state.opened;
+      if (!state.open) return;
+      state.open = false;
+      state.opts!.onCommit(state.opened);
+      state.opts!.onClose?.();
+    },
+  };
+  return { state, make, drive };
+});
+vi.mock("../ui/color-button", async (orig) => {
+  const real = await orig<typeof import("../ui/color-button")>();
+  return {
+    ...real,
+    mountColorButton: (o: Parameters<typeof real.mountColorButton>[0]) =>
+      o.label === "Fill behind" ? fill.make(o) : real.mountColorButton(o),
+  };
+});
+
+const { mountImageInspector, fitScale } = await import("./inspector");
 
 type Handler = (e: unknown) => void;
 
@@ -904,5 +987,194 @@ describe("inspector: a layer section's colour picker holds the panel (0.9.6)", (
     t.ctx.mode.set("crop-layer");
     await flush();
     expect(calls).toEqual({ close: 1, drop: 1 });
+  });
+});
+
+describe("inspector: a cut-out (0.9.7)", () => {
+  // The photo (1000×500) with one cut-out above it: its own MediaRef of the
+  // same file, windowed to the cut, and the spot on the photo. The box is not
+  // square, not at 0 and not whole px, so a size read from the photo, from
+  // the crop or unrounded would show.
+  const BOX: [number, number, number, number] = [120.4, 40, 411.6, 299.7];
+
+  function withClip(p: ProjectFile, trackId: string, fn: (c: Clip) => Clip): ProjectFile {
+    const tracks = p.timeline.tracks.map((t) => (t.id === trackId ? { ...t, clips: [fn(t.clips[0]!), ...t.clips.slice(1)] } : t));
+    return { ...p, timeline: { ...p.timeline, tracks } };
+  }
+
+  async function withPiece(transform: Partial<ClipTransform> = {}) {
+    const t = mount(false);
+    const photo = findLayer(t.store.get(), t.id)!;
+    const made = insertLayer(
+      t.store.get(),
+      "Cut-out 1",
+      { ...photo.media, id: "piece-media" },
+      { ...photo.transform, x: 13, y: -7, crop: { x: 120, y: 40, w: 412, h: 300 }, ...transform },
+      t.id,
+      { piece: { box: BOX } },
+    );
+    t.store.set(withClip(made.project, t.id, (c) => ({ ...c, holes: [{ of: made.trackId, box: BOX }] })));
+    t.ctx.selection.set(made.trackId);
+    await flush();
+    const cutSection = () =>
+      t.host.find((e) => e.cls.has("insp-section") && e.children[0]?.textContent === "Cut-out");
+    const fillButtons = () => t.fieldOf("Fill behind")!.find((e) => e.getAttribute("role") === "group")!.children;
+    return { ...t, pieceId: made.trackId, cutSection, fillButtons, fillNow: () => pieceFillOf(t.store.get(), made.trackId) };
+  }
+
+  it("a piece shows Fill behind with None, Transparent and a colour, and no Crop", async () => {
+    const t = await withPiece();
+    expect(t.cutSection()).toBeDefined();
+    expect(t.cutSection()!.style.display ?? "").toBe("");
+    const [none, clear, color] = t.fillButtons();
+    expect([none!.innerHTML, clear!.innerHTML]).toEqual(["None", "Transparent"]);
+    expect(color!.cls.has("colorbtn")).toBe(true);
+    // a new cut's spot is Transparent: that one reads as pressed
+    expect([none, clear, color].map((b) => b!.getAttribute("aria-pressed"))).toEqual(["false", "true", "false"]);
+    expect(t.host.find((e) => e.getAttribute("aria-label") === "Crop layer")).toBeUndefined();
+    expect(t.host.find((e) => e.getAttribute("aria-label") === "Crop X")).toBeUndefined();
+    // the photo it was cut from keeps its Crop and gets no Cut-out section
+    t.ctx.selection.set(t.id);
+    await flush();
+    expect(t.cutSection()).toBeUndefined();
+    expect(t.host.find((e) => e.getAttribute("aria-label") === "Crop layer")).toBeDefined();
+  });
+
+  it("the header of a piece reads Cut-out and its box size", async () => {
+    const t = await withPiece();
+    const meta = t.host.find((e) => e.cls.has("insp-header__meta"))!;
+    expect(meta.children.map((e) => e.textContent)).toEqual(["Cut-out", "412 × 300"]);
+    t.ctx.selection.set(t.id);
+    await flush();
+    const photoMeta = t.host.find((e) => e.cls.has("insp-header__meta"))!;
+    expect(photoMeta.children.map((e) => e.textContent)).toEqual(["Photo", "1000 × 500"]);
+  });
+
+  it("the section hides when the photo is deleted while the piece stays selected, without a rebuild", async () => {
+    const t = await withPiece();
+    const section = t.cutSection()!;
+    t.store.set(removeLayer(t.store.get(), t.id));
+    await flush();
+    expect(t.fillNow()).toBeNull();
+    expect(t.cutSection()).toBe(section);
+    expect(section.style.display).toBe("none");
+  });
+
+  it("an undo that turns the piece back into a plain photo rebuilds the panel", async () => {
+    const t = await withPiece();
+    t.store.set(withClip(t.store.get(), t.pieceId, (c) => {
+      const { piece: _piece, ...rest } = c;
+      return rest;
+    }));
+    await flush();
+    expect(t.cutSection()).toBeUndefined();
+    expect(t.host.find((e) => e.cls.has("insp-header__meta"))!.children[0]!.textContent).toBe("Photo");
+    expect(t.host.find((e) => e.getAttribute("aria-label") === "Crop layer")).toBeDefined();
+  });
+
+  it("None and Transparent are one undo step each", async () => {
+    const t = await withPiece();
+    const [none, clear] = t.fillButtons();
+    none!.fire("click");
+    expect(t.fillNow()).toBe("none");
+    expect(t.commits).toHaveLength(1);
+    await flush();
+    expect(t.fillButtons()[0]!.getAttribute("aria-pressed")).toBe("true");
+    clear!.fire("click");
+    expect(t.fillNow()).toBe("transparent");
+    expect(t.commits).toHaveLength(2);
+    // the same choice again is no step
+    clear!.fire("click");
+    expect(t.commits).toHaveLength(2);
+  });
+
+  it("a colour previews live and lands as one undo step per pick", async () => {
+    const t = await withPiece();
+    const before = t.store.get();
+    fill.drive.open();
+    fill.drive.preview("#00ff00");
+    fill.drive.preview("#ff0000");
+    expect(t.fillNow()).toBe("#ff0000");
+    expect(t.commits).toHaveLength(0);
+    fill.drive.pick("#3366cc");
+    expect(t.fillNow()).toBe("#3366cc");
+    expect(t.commits).toEqual([before]);
+    // the picker's closing commit on that pick adds nothing
+    fill.state.opts!.onCommit("#3366cc");
+    fill.state.opts!.onClose?.();
+    expect(t.commits).toEqual([before]);
+    await flush();
+    expect(t.fillButtons()[2]!.getAttribute("aria-pressed")).toBe("true");
+  });
+
+  it("Escape goes back to Transparent, with no step", async () => {
+    const t = await withPiece();
+    const before = t.store.get();
+    fill.drive.open();
+    fill.drive.preview("#123456");
+    expect(t.fillNow()).toBe("#123456");
+    fill.drive.escape();
+    expect(t.fillNow()).toBe("transparent");
+    expect(t.store.get()).toBe(before);
+    expect(t.commits).toHaveLength(0);
+  });
+
+  it("Escape after a landed pick takes it off again, as its own step", async () => {
+    const t = await withPiece();
+    fill.drive.open();
+    fill.drive.pick("#123456");
+    expect(t.commits).toHaveLength(1);
+    fill.drive.escape();
+    expect(t.fillNow()).toBe("transparent");
+    expect(t.commits).toHaveLength(2);
+  });
+
+  it("closing the picker with nothing tried picks nothing (it opened on white)", async () => {
+    const t = await withPiece();
+    const before = t.store.get();
+    fill.drive.open();
+    fill.state.opts!.onCommit("#ffffff");
+    fill.state.opts!.onClose?.();
+    expect(t.fillNow()).toBe("transparent");
+    expect(t.store.get()).toBe(before);
+    expect(t.commits).toHaveLength(0);
+  });
+
+  it("the window closing mid-preview keeps only a finished pick", async () => {
+    const t = await withPiece();
+    t.fillButtons()[0]!.fire("click"); // None
+    await flush();
+    const atNone = t.store.get();
+    fill.drive.open();
+    fill.drive.preview("#abcdef");
+    t.handle.dropPreview();
+    expect(t.fillNow()).toBe("none");
+    expect(t.store.get()).toBe(atNone);
+
+    fill.drive.open();
+    fill.drive.pick("#102030");
+    fill.drive.preview("#405060");
+    t.handle.dropPreview();
+    expect(t.fillNow()).toBe("#102030");
+  });
+
+  it("Fit to canvas fits a squished piece and keeps the squish; Actual size removes it", async () => {
+    const t = await withPiece({ scale: 0.5, sy: 2 });
+    // 412 × 300 shown at sy 2 is 412 × 600 tall: the 500 px height decides.
+    t.buttonReading("Fit to canvas")!.fire("click");
+    expect(t.layer().transform.scale).toBe(1); // (the photo is unchanged)
+    const piece = () => findLayer(t.store.get(), t.pieceId)!.transform;
+    expect(piece().scale).toBeCloseTo(500 / 600, 12);
+    expect(piece().sy).toBe(2);
+    t.buttonReading("Actual size")!.fire("click");
+    expect(piece().scale).toBe(1);
+    expect("sy" in piece()).toBe(false);
+  });
+
+  it("fitScale counts sy before a quarter turn swaps the sides", () => {
+    const t = { rotate: 90, flipH: false, flipV: false, scale: 1, x: 0, y: 0, opacity: 1, sy: 2, crop: { x: 0, y: 0, w: 412, h: 300 } } as const;
+    // turned: 600 wide, 412 tall on a 1000 × 500 canvas
+    expect(fitScale(t, 1000, 500, 1000, 500)).toBeCloseTo(Math.min(1000 / 600, 500 / 412), 12);
+    expect(fitScale({ ...t, rotate: 0 }, 1000, 500, 1000, 500)).toBeCloseTo(Math.min(1000 / 412, 500 / 600), 12);
   });
 });

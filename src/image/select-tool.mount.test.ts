@@ -1,9 +1,21 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { Generator, ProjectFile } from "../core/types";
+import type { Generator, MediaInfo, ProjectFile } from "../core/types";
 import { Store } from "../core/store";
 import { shortcutsBlocked } from "../core/shortcuts";
 import { createBlankImageProject } from "../core/image-project";
-import { addDrawingLayer, addGeneratorLayer, appendStrokeTo, findLayer, layersOf, setLayerTransform } from "./layers";
+import {
+  addDrawingLayer,
+  addGeneratorLayer,
+  addPhotoLayer,
+  appendStrokeTo,
+  findLayer,
+  insertLayer,
+  layersOf,
+  setLayerHidden,
+  setLayerTransform,
+  type Layer,
+} from "./layers";
+import { setCutDrawer, type CutDraw } from "./render/cut-slot";
 import { encodePoints } from "./strokes";
 import { createToolStore } from "./tool-state";
 
@@ -613,5 +625,222 @@ describe("select tool: the crop ghost of a text layer", () => {
   it("draws a text without runs exactly as before: one fillText per line, middle baseline", async () => {
     const log = await ghostLog(text());
     expect(log).toEqual(["font=12px sans-serif", "fillStyle=#112233", "textBaseline=middle", "fillText(ab cd,0,25)", "fillText(ef,0,75)"]);
+  });
+});
+
+describe("select tool: Cut out pieces", () => {
+  // A 400×300 photo at native size in the middle of the 640×360 canvas (x
+  // 120..520, y 30..330), and above it a piece cut from it: window (100, 50,
+  // 160, 100) in the photo's px, an ellipse, placed so its pixels sit where
+  // they were (canvas x 220..380, y 80..180). Not square, not at the origin.
+  const PHOTO: MediaInfo = {
+    path: "C:\\pics\\Cat on mat.jpg", size: 4321, mtimeMs: 7, kind: "image", duration: 0,
+    width: 400, height: 300, hasAudio: false, oriented: true,
+  };
+  const WIN = { x: 100, y: 50, w: 160, h: 100 };
+
+  /** The ellipse test the cut drawing code answers with: (lx, ly) in layer px. */
+  function fakeDrawer(): void {
+    setCutDrawer({
+      insidePiece: (l: Layer, lx: number, ly: number) => {
+        const b = l.clip.piece!.box;
+        const u = (lx - b[0]) / b[2] - 0.5;
+        const v = (ly - b[1]) / b[3] - 0.5;
+        return u * u + v * v <= 0.25;
+      },
+      drawCutPhoto: () => {},
+      pieceThumb: () => false,
+    } as unknown as CutDraw);
+  }
+  afterEach(() => setCutDrawer(null));
+
+  function withPiece(rotate: 0 | 90 = 0) {
+    const t = mount();
+    // the solid out of the way: under everything, hidden
+    let p = setLayerHidden(t.store.get(), t.id, true);
+    const a = addPhotoLayer(p, PHOTO);
+    p = setLayerTransform(a.project, a.trackId, { rotate, x: 0, y: 0 });
+    const src = findLayer(p, a.trackId)!;
+    // pinSource: the window centre moved by (−20, −50) from the photo's, which
+    // the turn carries onto the canvas.
+    const off = rotate === 0 ? { x: -20, y: -50 } : { x: 50, y: -20 };
+    const ins = insertLayer(
+      p,
+      "Cut-out 1",
+      { ...src.media, id: "piece-media" },
+      { ...src.transform, crop: { ...WIN }, x: off.x, y: off.y },
+      a.trackId,
+      { piece: { box: [WIN.x, WIN.y, WIN.w, WIN.h], shape: { k: "ellipse" } } },
+    );
+    t.store.set(ins.project);
+    t.selection.set(a.trackId);
+    const side = (s: string) => t.stage.find((e) => e.dataset.handle === `side-${s}`);
+    const piece = () => findLayer(t.store.get(), ins.trackId)!;
+    return { ...t, photo: a.trackId, piece: ins.trackId, side, pieceT: () => piece().transform };
+  }
+  const asCutout = (t: ReturnType<typeof withPiece>) =>
+    t.tools.set({ ...t.tools.get(), tool: "cutout" as never });
+  const ev = (x: number, y: number) => ({ button: 0, pointerId: 1, clientX: x, clientY: y, preventDefault() {} }) as unknown as PointerEvent;
+
+  it("a selected piece shows four side handles; a photo has none, and none exist before a piece is selected", async () => {
+    const t = withPiece();
+    await flush();
+    expect(t.side("top")).toBeUndefined(); // nothing made for a plain photo
+    t.selection.set(t.piece);
+    await flush();
+    for (const s of ["top", "right", "bottom", "left"]) {
+      const h = t.side(s)!;
+      expect(h.cls.has("stage-overlay__handle")).toBe(true);
+      expect(h.style.display).not.toBe("none");
+    }
+    t.selection.set(t.photo);
+    await flush();
+    for (const s of ["top", "right", "bottom", "left"]) expect(t.side(s)!.style.display).toBe("none");
+    t.handle.dispose();
+  });
+
+  it("a side handle's class follows where its midpoint lands on screen", async () => {
+    const straight = withPiece(0);
+    straight.selection.set(straight.piece);
+    await flush();
+    const cls = (t: ReturnType<typeof withPiece>) =>
+      ["top", "right", "bottom", "left"].map((s) => [...t.side(s)!.cls].find((c) => c.startsWith("stage-overlay__handle--")));
+    expect(cls(straight)).toEqual(["stage-overlay__handle--n", "stage-overlay__handle--e", "stage-overlay__handle--s", "stage-overlay__handle--w"]);
+    straight.handle.dispose();
+    // A quarter turn clockwise: the window's top faces right on screen.
+    const turned = withPiece(90);
+    turned.selection.set(turned.piece);
+    await flush();
+    expect(cls(turned)).toEqual(["stage-overlay__handle--e", "stage-overlay__handle--s", "stage-overlay__handle--w", "stage-overlay__handle--n"]);
+    turned.handle.dispose();
+  });
+
+  it("a piece cannot be cropped: no Crop button entry, no double-click crop", () => {
+    const t = withPiece();
+    fakeDrawer();
+    expect(t.handle.cropLayer(t.piece)).toBe(false);
+    t.stage.fire("dblclick", { target: t.canvas, clientX: 300, clientY: 130 });
+    expect(t.mode.get()).toBe("idle");
+    // control: the photo beside it still crops
+    t.stage.fire("dblclick", { target: t.canvas, clientX: 450, clientY: 300 });
+    expect(t.mode.get()).toBe("crop-layer");
+    t.handle.dispose();
+  });
+
+  it("a press hits a piece at its outline once the cut drawing code is there, at its box before", () => {
+    const t = withPiece();
+    // (225, 85) is inside the piece's box but in its empty corner.
+    setCutDrawer(null);
+    expect(t.handle.hitTest(225, 85)).toBe(t.piece);
+    fakeDrawer();
+    expect(t.handle.hitTest(225, 85)).toBe(t.photo);
+    expect(t.handle.hitTest(300, 130)).toBe(t.piece);
+    // the press picks the same layer
+    t.selection.set(null);
+    t.press(t.canvas, 225, 85);
+    win.fire("pointerup", { pointerId: 1 });
+    expect(t.selection.get()).toBe(t.photo);
+    t.press(t.canvas, 300, 130);
+    win.fire("pointerup", { pointerId: 1 });
+    expect(t.selection.get()).toBe(t.piece);
+    // off the canvas only the selected layer counts
+    expect(t.handle.hitTest(-50, 130)).toBe(null);
+    t.handle.dispose();
+  });
+
+  it("dragging the right side handle squishes the piece in one undo step, and dragging back stores no squish", async () => {
+    const t = withPiece();
+    t.selection.set(t.piece);
+    await flush();
+    const before = t.store.get();
+    t.press(t.side("right")!, 380, 130);
+    win.fire("pointermove", { pointerId: 1, clientX: 420, clientY: 131 });
+    win.fire("pointerup", { pointerId: 1 });
+    const s = t.pieceT();
+    expect(s.scale).toBeCloseTo(200 / 160, 12);
+    expect(s.sy).toBeCloseTo(160 / 200, 12);
+    // the left side stayed at canvas x 220: centre 300 + 20
+    expect(s.x).toBeCloseTo(0, 9);
+    expect(t.commits).toEqual([before]);
+    t.press(t.side("right")!, 420, 130);
+    win.fire("pointermove", { pointerId: 1, clientX: 380, clientY: 130 });
+    win.fire("pointerup", { pointerId: 1 });
+    expect(t.pieceT().scale).toBeCloseTo(1, 12);
+    expect("sy" in t.pieceT()).toBe(false);
+    t.handle.dispose();
+  });
+
+  it("with Cut out as the tool the chrome shows over a selected piece and its handle takes the press; a press elsewhere starts no drag", async () => {
+    const t = withPiece();
+    asCutout(t);
+    await flush();
+    // a plain photo selected: no chrome under Cut out
+    expect(t.overlay.style.display).toBe("none");
+    t.selection.set(t.piece);
+    await flush();
+    expect(t.overlay.style.display).not.toBe("none");
+    // a press on the canvas is the cut tool's: nothing selected, nothing dragged
+    t.press(t.canvas, 450, 300);
+    expect(win.count("pointermove")).toBe(0);
+    expect(t.selection.get()).toBe(t.piece);
+    // the bottom handle squishes
+    const before = t.store.get();
+    t.press(t.side("bottom")!, 300, 180);
+    expect(win.count("pointermove")).toBe(1);
+    win.fire("pointermove", { pointerId: 1, clientX: 300, clientY: 230 });
+    win.fire("pointerup", { pointerId: 1 });
+    expect(t.pieceT().sy).toBeCloseTo(1.5, 12);
+    expect(t.pieceT().scale).toBe(1);
+    expect(t.commits).toEqual([before]);
+    // a corner handle resizes, keeping proportions
+    const ne = t.stage.find((e) => e.dataset.handle === "ne")!;
+    t.press(ne, 380, 55);
+    win.fire("pointermove", { pointerId: 1, clientX: 460, clientY: 0 });
+    win.fire("pointerup", { pointerId: 1 });
+    expect(t.pieceT().scale).toBeGreaterThan(1);
+    expect(t.pieceT().sy).toBeCloseTo(1.5, 12);
+    t.handle.dispose();
+  });
+
+  it("a corner drag of a squished piece keeps scale × sy inside the guard, so loading keeps the squish", async () => {
+    const t = withPiece();
+    // squished 4× tall, scale near the guard's top
+    t.store.set(setLayerTransform(t.store.get(), t.piece, { scale: 2000, sy: 4, x: 0, y: 0 }));
+    t.selection.set(t.piece);
+    await flush();
+    const ne = t.stage.find((e) => e.dataset.handle === "ne")!;
+    t.press(ne, 380, 55);
+    win.fire("pointermove", { pointerId: 1, clientX: 380 + 1e9, clientY: 55 - 1e9 });
+    win.fire("pointerup", { pointerId: 1 });
+    const s = t.pieceT();
+    expect(s.scale * s.sy!).toBeCloseTo(1e4, 6);
+    expect(s.sy).toBe(4);
+    t.handle.dispose();
+  });
+
+  it("a grab under Cut out moves the piece and is not cancelled by the tool store", async () => {
+    const t = withPiece();
+    asCutout(t);
+    await flush();
+    t.handle.grab(ev(300, 130), t.piece);
+    expect(t.selection.get()).toBe(t.piece);
+    win.fire("pointermove", { pointerId: 1, clientX: 330, clientY: 130 });
+    // the tool store notifies (another field changes): the drag goes on
+    t.tools.set({ ...t.tools.get(), shapeDashed: true });
+    await flush();
+    win.fire("pointermove", { pointerId: 1, clientX: 340, clientY: 140 });
+    win.fire("pointerup", { pointerId: 1 });
+    expect(t.pieceT().x).toBe(20);
+    expect(t.pieceT().y).toBe(-40);
+    expect(t.commits).toHaveLength(1);
+    // control: leaving Cut out for another tool reverts a grab in flight
+    const moved = t.store.get();
+    t.handle.grab(ev(340, 140), t.piece);
+    win.fire("pointermove", { pointerId: 1, clientX: 380, clientY: 140 });
+    t.tools.set({ ...t.tools.get(), tool: "pen" });
+    await flush();
+    expect(t.store.get()).toBe(moved);
+    expect(win.count("pointermove")).toBe(0);
+    t.handle.dispose();
   });
 });
