@@ -7,11 +7,22 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { PdfAnnot, PdfCutout, ProjectFile } from "../../../core/types";
+import type { CutShape, PdfAnnot, PdfCutout, ProjectFile } from "../../../core/types";
 import type { PdfDoc } from "../../types";
 import { FakeElement, makeKit, project, showPages, type Kit } from "./testkit.test-util";
 
 vi.mock("../../../ui/toast", () => ({ toast: { error: () => {}, refuse: () => {}, info: () => {} } }));
+// (0.9.7) the outline code is held back until a test lets it load, so the
+// moment between a shaped cut's first paint and the code's arrival is seen
+const outlineGate = vi.hoisted(() => {
+  let open!: () => void;
+  const promise = new Promise<void>((r) => (open = r));
+  return { promise, open };
+});
+vi.mock("../../../core/cut-outline", async (importOriginal) => {
+  await outlineGate.promise;
+  return importOriginal();
+});
 vi.mock("./cut-render", async (importOriginal) => {
   const m = await importOriginal<typeof import("./cut-render")>();
   return { ...m, createCutRenderer: vi.fn(m.createCutRenderer) };
@@ -21,6 +32,8 @@ const cutRender = await import("./cut-render");
 const { CUT_SETTLE_MS, PIECE_PIXEL_BUDGET, pieceRenderTransform, setCutIo } = cutRender;
 const { CANVAS_MAX_AREA } = await import("../../view/math");
 const { createMarkLayer } = await import("./layer");
+const { outlineKit, setOutlineKit } = await import("./geom");
+const { paintChrome } = await import("./select");
 
 const DISABLE = 7;
 
@@ -439,6 +452,112 @@ describe("a cut-out whose PDF can't be drawn", () => {
     }
     expect(io.pagesAsked).toEqual([0]);
     expect(svgOf().querySelector(".pdfmk-missing")).not.toBeNull();
+    layer.dispose();
+  });
+});
+
+describe("shaped cut-outs (0.9.7)", () => {
+  const ellipse: CutShape = { k: "ellipse" };
+  const shapedFill: PdfAnnot = { ...fill, shape: ellipse } as PdfAnnot;
+  afterEach(() => setOutlineKit(null));
+
+  async function mount(marks: PdfAnnot[]) {
+    kit = makeKit(project({ P1: marks }));
+    const layer = createMarkLayer(kit.ctx);
+    showPages(kit);
+    await settle();
+    return layer;
+  }
+  const boxOf = (n: FakeElement | null): FakeElement | null => n?.querySelector(".pdfmk-cutout__box") ?? null;
+
+  // first in this block: nothing before it has loaded the outline code
+  it("a shaped piece and fill load the outline code once, draw nothing before it, then the clip and the path", async () => {
+    const layer = await mount([shapedFill, piece({ shape: ellipse })]);
+    // the code is still on its way: neither is drawn, not even as its box
+    expect(pieceNode()).toBeNull();
+    expect(svgOf().querySelector('[data-id="f"]')).toBeNull();
+    expect(svgOf().querySelector(".pdfmk-missing")).toBeNull();
+    expect(cutRender.createCutRenderer).not.toHaveBeenCalled();
+    expect(outlineKit()).toBeNull();
+    const first = layer.outline();
+    expect(layer.outline()).toBe(first);
+    outlineGate.open();
+    const m = await first;
+    await vi.dynamicImportSettled();
+    await settle();
+    expect(outlineKit()).toBe(m);
+    const css = boxOf(pieceNode())!.style.clipPath!;
+    expect(css.startsWith('path(nonzero, "M')).toBe(true);
+    expect(css).toBe(`path(nonzero, "${m.outlineSvgD(ellipse, 0, 0, 200, 50, 3)}")`);
+    const f = svgOf().querySelector('[data-id="f"]')!;
+    expect(f.tagName).toBe("PATH");
+    expect(f.getAttribute("fill-rule")).toBe("nonzero");
+    expect(f.getAttribute("d")).toBe(m.outlineSvgD(ellipse, 50, 40, 200, 50, 2));
+    // drawn once, in draw order: the spot under the piece
+    expect(io.renders).toHaveLength(1);
+    expect(canvasIn(pieceNode())).toBe(io.renders[0]!.canvas);
+    const kids = svgOf().children[0]!.children[0]!.children;
+    expect(kids.map((n) => n.getAttribute("data-id"))).toEqual(["f", "c"]);
+    // still the one load
+    expect(layer.outline()).toBe(first);
+    layer.dispose();
+  });
+
+  it("a project whose cuts are all rectangles never asks for the outline code", async () => {
+    const layer = await mount([fill, piece()]);
+    await vi.dynamicImportSettled();
+    await settle();
+    expect(outlineKit()).toBeNull();
+    expect(pieceNode()).not.toBeNull();
+    expect(boxOf(pieceNode())!.style.clipPath).toBeUndefined();
+    expect(svgOf().querySelector('[data-id="f"]')!.tagName).toBe("RECT");
+    layer.dispose();
+  });
+
+  it("a moved shaped piece keeps its canvas and its clip", async () => {
+    const layer = await mount([shapedFill, piece({ shape: ellipse })]);
+    await layer.outline();
+    await vi.dynamicImportSettled();
+    await settle();
+    const canvas = canvasIn(pieceNode())!;
+    const clip = boxOf(pieceNode())!.style.clipPath;
+    expect(clip).toBeTruthy();
+    const before = pieceNode();
+    // a move spreads the mark: the same outline object rides along
+    const moved = { ...(kit.session.project.pdf!.annots.P1![1] as PdfCutout), y: 520 };
+    kit.session.replace(withP1(kit.session.project, [shapedFill, moved]));
+    await settle();
+    expect(pieceNode()).not.toBe(before);
+    expect(canvasIn(pieceNode())).toBe(canvas);
+    expect(boxOf(pieceNode())!.style.clipPath).toBe(clip);
+    vi.advanceTimersByTime(CUT_SETTLE_MS * 2);
+    await settle();
+    expect(io.renders).toHaveLength(1);
+    layer.dispose();
+  });
+
+  it("the selection line follows a shaped piece's outline", async () => {
+    const turned = piece({ id: "c", x: 300, y: 300, w: 50, h: 200, r: 90, shape: ellipse });
+    const plain = piece({ id: "d", x: 20, y: 600, w: 80, h: 30 });
+    const layer = await mount([turned, plain]);
+    const m = await layer.outline();
+    await vi.dynamicImportSettled();
+    await settle();
+    const env = { ctx: kit.ctx, layer, zoom: () => 1, pt: () => null, frame: (fn: () => void) => fn() };
+    const chrome = (): FakeElement => layer.frame("P1")!.chrome as unknown as FakeElement;
+    kit.ctx.selection.set([{ key: "P1", id: "c" }]);
+    paintChrome(env, true);
+    expect(chrome().querySelectorAll("rect.pdfmk-sel")).toHaveLength(1);
+    const lines = chrome().querySelectorAll("path.pdfmk-sel");
+    expect(lines).toHaveLength(1);
+    expect(lines[0]!.getAttribute("d")).toBe(m.outlineSvgD(ellipse, 0, 0, 1, 1, 5));
+    // the frame of a 90-turned 50 × 200 box is 200 × 50 at (225, 375), turned back about the centre
+    expect(lines[0]!.getAttribute("transform")).toBe("rotate(-90 325 400) translate(225 375) scale(200 50)");
+    // a rectangle piece: the box only
+    kit.ctx.selection.set([{ key: "P1", id: "d" }]);
+    paintChrome(env, true);
+    expect(chrome().querySelectorAll("rect.pdfmk-sel")).toHaveLength(1);
+    expect(chrome().querySelectorAll("path.pdfmk-sel")).toHaveLength(0);
     layer.dispose();
   });
 });

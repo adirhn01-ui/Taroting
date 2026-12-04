@@ -1,10 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { MediaRef, PdfAnnot } from "../../../core/types";
+import type { CutShape, MediaRef, PdfAnnot } from "../../../core/types";
+import * as cutOutline from "../../../core/cut-outline";
 import { encodePoints } from "../../../image/strokes";
 import { outlinePolygon, penHalfWidth } from "../../../image/ink/outline";
 import { LINE_HEIGHT } from "../../export/layout";
 import { FakeElement, installFakeDom } from "../fake-dom.test-util";
-import { circleD, inkD, markNode, n2, setTextMeasurer, signatureD, textLines } from "./render";
+import { PIECE_CLIP, circleD, cutoutNode, inkD, markNode, n2, setTextMeasurer, signatureD, textLines } from "./render";
+import { frameRect, setOutlineKit } from "./geom";
 
 beforeEach(() => {
   const { doc } = installFakeDom((n, v) => vi.stubGlobal(n, v));
@@ -204,6 +206,119 @@ describe("cut-outs and their fills (0.9.6)", () => {
     const flat = node({ id: "c", t: "cutout", x: 1, y: 2, w: 3, h: 4, src: "s", page: 0, cut: [0, 0, 3, 4] });
     expect([flat.getAttribute("x"), flat.getAttribute("width")]).toEqual(["1", "3"]);
     expect(flat.getAttribute("transform")).toBeNull();
+  });
+});
+
+describe("shaped cut-outs and their fills (0.9.7)", () => {
+  type Piece = Extract<PdfAnnot, { t: "cutout" }>;
+  const triangle: CutShape = { k: "polygon", p: cutOutline.encodeOutline(new Float64Array([0, 0, 1, 0.25, 0.1, 1]), 3) };
+  // a frame that is not square, not at 0, with sides that need the 3 decimals
+  const piece = (extra: Partial<Piece> = {}): Piece => ({ id: "c", t: "cutout", x: 100.25, y: 40, w: 123.4567, h: 61.2341, src: "s", page: 0, cut: [10, 20, 80, 40], ...extra });
+  /** the kit with its path builder counted */
+  function countingKit() {
+    const outlineSvgD = vi.fn(cutOutline.outlineSvgD);
+    setOutlineKit({ ...cutOutline, outlineSvgD } as typeof cutOutline);
+    return outlineSvgD;
+  }
+  afterEach(() => setOutlineKit(null));
+  const boxOf = (n: FakeElement): FakeElement => n.querySelector(".pdfmk-cutout__box")!;
+
+  it("a rectangle piece's node is today's: no clip-path on its box", () => {
+    setOutlineKit(cutOutline);
+    const n = node(piece({ r: 90 }));
+    expect(n.tagName).toBe("FOREIGNOBJECT");
+    expect(attrsOf(n).map(([k]) => k)).toEqual(["x", "y", "width", "height", "transform", "data-id"]);
+    expect(n.className).toBe("pdfmk-cutout");
+    expect(boxOf(n).style.clipPath).toBeUndefined();
+    expect(n.getAttribute("clip-path")).toBeNull();
+    // the svg way leaves a rectangle alone too
+    const g = cutoutNode(piece(), "svg") as unknown as FakeElement;
+    expect(g.tagName).toBe("FOREIGNOBJECT");
+    expect(g.getAttribute("clip-path")).toBeNull();
+  });
+
+  it("the css clip is the default way", () => {
+    expect(PIECE_CLIP).toBe("css");
+  });
+
+  it("a shaped piece's box gets clip-path path(nonzero, …) in frame points, 3 decimals", () => {
+    setOutlineKit(cutOutline);
+    for (const r of [undefined, 90] as const) {
+      const a = piece({ shape: triangle, ...(r ? { r } : {}) });
+      const [, , fw, fh] = frameRect(a);
+      const n = node(a);
+      expect(n.tagName).toBe("FOREIGNOBJECT");
+      expect(n.classList.contains("pdfmk-cutout")).toBe(true);
+      expect(n.getAttribute("data-id")).toBe("c");
+      const css = boxOf(n).style.clipPath!;
+      expect(css).toBe(`path(nonzero, "${cutOutline.outlineSvgD(triangle, 0, 0, fw, fh, 3)}")`);
+      // the frame's own sides, not the box's (a turned piece swaps them), 3 decimals
+      const uv = cutOutline.decodeOutline(triangle.p)!;
+      const q = (v: number): number => Math.round(v * 1000) / 1000;
+      expect(css).toBe(`path(nonzero, "M0 0L${q(uv[2]! * fw)} ${q(uv[3]! * fh)}L${q(uv[4]! * fw)} ${q(uv[5]! * fh)}Z")`);
+    }
+    // an ellipse: four curves
+    const e = boxOf(node(piece({ shape: { k: "ellipse" } }))).style.clipPath!;
+    expect((e.match(/C/g) ?? []).length).toBe(4);
+  });
+
+  it("before the outline code is loaded a shaped piece's node has no clip", () => {
+    expect(boxOf(node(piece({ shape: triangle }))).style.clipPath).toBeUndefined();
+  });
+
+  it("the clip string is built once for a move (same shape, same size) and again for a new size", () => {
+    const built = countingKit();
+    const shape: CutShape = { k: "polygon", p: triangle.p };
+    const first = boxOf(node(piece({ shape }))).style.clipPath;
+    expect(built).toHaveBeenCalledTimes(1);
+    // moved: a new mark object, the same outline object and size
+    const moved = boxOf(node(piece({ shape, x: 300, y: 500 }))).style.clipPath;
+    expect(moved).toBe(first);
+    expect(built).toHaveBeenCalledTimes(1);
+    // resized: built again for the new frame
+    const wider = boxOf(node(piece({ shape, w: 200 }))).style.clipPath;
+    expect(built).toHaveBeenCalledTimes(2);
+    expect(wider).not.toBe(first);
+  });
+
+  it("the svg way: a group holding its own objectBoundingBox clipPath and the clipped foreignObject", () => {
+    setOutlineKit(cutOutline);
+    const a = piece({ shape: triangle, r: 270 });
+    const g = cutoutNode(a, "svg") as unknown as FakeElement;
+    expect(g.tagName).toBe("G");
+    expect(g.classList.contains("pdfmk-cutout")).toBe(true);
+    expect(g.getAttribute("data-id")).toBe("c");
+    const [cp, fo] = g.children;
+    expect(cp!.tagName).toBe("CLIPPATH");
+    expect(cp!.getAttribute("clipPathUnits")).toBe("objectBoundingBox");
+    const path = cp!.children[0]!;
+    expect(path.getAttribute("d")).toBe(cutOutline.outlineSvgD(triangle, 0, 0, 1, 1, 5));
+    expect(path.getAttribute("clip-rule")).toBe("nonzero");
+    expect(fo!.tagName).toBe("FOREIGNOBJECT");
+    expect(fo!.getAttribute("clip-path")).toBe(`url(#${cp!.getAttribute("id")})`);
+    // the turn stays on the foreignObject, so the clip turns with the content
+    expect(fo!.getAttribute("transform")).toBe(node(piece({ r: 270 })).getAttribute("transform"));
+    expect(fo!.classList.contains("pdfmk-cutout")).toBe(false);
+    expect(boxOf(g).style.clipPath).toBeUndefined();
+    // ids are document-wide: every node has its own
+    const other = cutoutNode(a, "svg") as unknown as FakeElement;
+    expect(other.children[0]!.getAttribute("id")).not.toBe(cp!.getAttribute("id"));
+  });
+
+  it("a shaped fill is a path in its box with fill-rule nonzero; None draws nothing", () => {
+    setOutlineKit(cutOutline);
+    const f = { id: "f", t: "cutfill" as const, x: 10.5, y: 20, w: 30, h: 44.25, of: "c", c: "#AbCdEf", shape: triangle };
+    const n = node(f);
+    expect(n.tagName).toBe("PATH");
+    expect(n.getAttribute("d")).toBe(cutOutline.outlineSvgD(triangle, 10.5, 20, 30, 44.25, 2));
+    expect(n.getAttribute("fill")).toBe("#abcdef");
+    expect(n.getAttribute("fill-rule")).toBe("nonzero");
+    expect(n.getAttribute("data-id")).toBe("f");
+    const { c: _c, ...none } = f;
+    expect(markNode(none, [], (p) => p)).toBeNull();
+    // without the outline code: the box, as 0.9.6 (the layer never asks then)
+    setOutlineKit(null);
+    expect(node(f).tagName).toBe("RECT");
   });
 });
 

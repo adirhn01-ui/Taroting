@@ -15,12 +15,15 @@ import {
   RULER_LEN,
   RULER_THICK,
   boxFrom,
+  frameRect,
+  frameTransform,
   geometryPatch,
   handleAt,
   handlePoint,
   marqueeHits,
   onRuler,
   onRulerKnob,
+  outlineKit,
   resizeBox,
   topmostAt,
   unionBounds,
@@ -376,6 +379,12 @@ export function paintChrome(env: Env, showHandles: boolean, skip: string | null 
       if (m.key !== f.key) continue;
       const [x, y, w, h] = annotBounds(m.a);
       g.appendChild(svgEl("rect", { x: n2(x), y: n2(y), width: n2(w), height: n2(h), class: "pdfmk-sel" }));
+      // (0.9.7) a shaped piece also shows its outline, so it reads as what is
+      // selected (above all a copy lying over its original); the box keeps the handles
+      if (m.a.t === "cutout" && m.a.shape) {
+        const line = outlineLine(m.a);
+        if (line) g.appendChild(line);
+      }
     }
     if (hb && hb.key === f.key) {
       const s = HANDLE_CSS / zoom;
@@ -386,6 +395,21 @@ export function paintChrome(env: Env, showHandles: boolean, skip: string | null 
     }
     if (ruler && ruler.key === f.key) g.appendChild(rulerNode(ruler.cx, ruler.cy, ruler.angle));
   }
+}
+
+/** A shaped piece's outline as a selection line: the outline's unit-square
+ *  path (built once per outline and kept by the outline code) scaled into its
+ *  upright frame and turned with its content, so nothing is built per frame.
+ *  The stroke does not scale (.pdfmk-sel). Null before the outline code has
+ *  loaded or for a frame with no size. */
+function outlineLine(a: Extract<PdfAnnot, { t: "cutout" }>): SVGPathElement | null {
+  const k = outlineKit();
+  if (!k || !a.shape) return null;
+  const [fx, fy, fw, fh] = frameRect(a);
+  if (!(fw > 0) || !(fh > 0)) return null;
+  const q = (v: number): string => String(Math.round(v * 1e4) / 1e4);
+  const transform = `${frameTransform(a)} translate(${n2(fx)} ${n2(fy)}) scale(${q(fw)} ${q(fh)})`.trim();
+  return svgEl("path", { d: k.outlineSvgD(a.shape, 0, 0, 1, 1, 5), transform, class: "pdfmk-sel" });
 }
 
 function rulerNode(cx: number, cy: number, deg: number): SVGGElement {

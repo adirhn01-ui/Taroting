@@ -18,12 +18,15 @@
 //   - text: one div per laid-out line (export's breaks and line height), in a
 //     foreignObject clipped to the box;
 //   - cut fill: a filled box (nothing for None); cut-out: an empty
-//     foreignObject over its frame, filled by the lazy cut-out renderer.
+//     foreignObject over its frame, filled by the lazy cut-out renderer;
+//     (0.9.7) a shaped cut (ellipse, lasso, polygon) clips the piece to its
+//     outline and fills exactly the outline, once the outline code is loaded
+//     (geom.ts outlineKit; the layer loads it and skips shaped cuts until then).
 //
 // Every colour reaching an attribute goes through the hex normaliser (a .trt
 // is untrusted); nothing here reads the DOM back.
 
-import type { FontId, MediaRef, PdfAnnot, PdfTextRun, PdfTextStyle } from "../../../core/types";
+import type { CutShape, FontId, MediaRef, PdfAnnot, PdfTextRun, PdfTextStyle } from "../../../core/types";
 import { normalizeRuns, rowMetrics, runFontRequests, segmentsOf, type PdfResolvedStyle, type RowPiece } from "../../../core/pdf-runs";
 import { rangeMeasurer, type MeasurePiece } from "../../export/layout";
 import { fontRequestOf, isFontId } from "../../../core/font-id";
@@ -45,6 +48,7 @@ import {
   layoutText,
   layoutTextRanges,
   lineBaseline,
+  outlineKit,
   plainOnly,
   signatureWidth,
   textHeight,
@@ -601,7 +605,14 @@ export function markNode(
     case "cutfill":
       // (0.9.6) the spot a cut-out left; no colour = None: the page shows
       if (!a.c) return null;
-      node = svg("rect", { x: n2(a.x), y: n2(a.y), width: n2(a.w), height: n2(a.h), fill: col(a.c, "#ffffff") });
+      {
+        // (0.9.7) a shaped spot covers exactly the outline that was cut
+        const k = a.shape ? outlineKit() : null;
+        node =
+          k && a.shape
+            ? svg("path", { d: k.outlineSvgD(a.shape, a.x, a.y, a.w, a.h, 2), fill: col(a.c, "#ffffff"), "fill-rule": k.CUT_FILL_RULE })
+            : svg("rect", { x: n2(a.x), y: n2(a.y), width: n2(a.w), height: n2(a.h), fill: col(a.c, "#ffffff") });
+      }
       break;
     case "cutout":
       node = cutoutNode(a);
@@ -617,16 +628,65 @@ export function markNode(
   return node;
 }
 
+/** (0.9.7) How a shaped piece is clipped on screen. "css": a CSS
+ *  `clip-path: path(…)` on the box div inside the turned foreignObject, in
+ *  the frame's points (the div's own px). "svg": the node becomes a group
+ *  holding a clipPath of its own in objectBoundingBox units and the
+ *  foreignObject clipped by it. Both clip as a vector, so the edge stays
+ *  sharp at every zoom; one switch, in case the engine paints one of them
+ *  badly inside a turned foreignObject. */
+export type PieceClip = "css" | "svg";
+export const PIECE_CLIP: PieceClip = "css";
+
+/** The css clip per outline object, for the frame size it was last built
+ *  for: a move makes a new node of the same size every frame and builds no
+ *  string; a resize builds one per new size. */
+const clips = new WeakMap<CutShape, { w: number; h: number; css: string }>();
+
+/** A shaped piece's CSS clip: `path(<rule>, "<d>")` of the outline mapped into
+ *  the upright fw × fh frame, 3 decimals. */
+export function pieceClip(k: NonNullable<ReturnType<typeof outlineKit>>, s: CutShape, fw: number, fh: number): string {
+  const w = Math.max(fw, 0);
+  const h = Math.max(fh, 0);
+  const got = clips.get(s);
+  if (got && got.w === w && got.h === h) return got.css;
+  const css = `path(${k.CUT_FILL_RULE}, "${k.outlineSvgD(s, 0, 0, w, h, 3)}")`;
+  clips.set(s, { w, h, css });
+  return css;
+}
+
+/** Ids of the "svg" clip mode's clipPaths: ids are document-wide. */
+let clipSeq = 0;
+
 /** (0.9.6) A cut-out's node: a foreignObject over its upright frame, turned
  *  into its box like a picture, holding the box the cut-out renderer
- *  (cut-render.ts) puts the piece's canvas in. Empty until then. */
-export function cutoutNode(a: Extract<PdfAnnot, { t: "cutout" }>): SVGElement {
+ *  (cut-render.ts) puts the piece's canvas in. Empty until then. (0.9.7) A
+ *  shaped piece is clipped to its outline (PIECE_CLIP), so the clip turns and
+ *  squishes with the content; a rectangle's node is exactly 0.9.6's. */
+export function cutoutNode(a: Extract<PdfAnnot, { t: "cutout" }>, mode: PieceClip = PIECE_CLIP): SVGElement {
   const [fx, fy, fw, fh] = frameRect(a);
-  const fo = svg("foreignObject", { x: n2(fx), y: n2(fy), width: n2(Math.max(fw, 0)), height: n2(Math.max(fh, 0)), class: "pdfmk-cutout" });
+  const k = a.shape ? outlineKit() : null;
+  const grouped = k !== null && mode === "svg";
+  const at: Record<string, string> = { x: n2(fx), y: n2(fy), width: n2(Math.max(fw, 0)), height: n2(Math.max(fh, 0)) };
+  // grouped, the class and the id go on the group (the renderer finds the box inside)
+  if (!grouped) at.class = "pdfmk-cutout";
+  const fo = svg("foreignObject", at);
   turn(fo, a);
   const box = document.createElement("div");
   box.className = "pdfmk-cutout__box";
   fo.appendChild(box);
+  if (grouped && k && a.shape) {
+    const id = `pdfmk-clip-${++clipSeq}`;
+    const cp = svg("clipPath", { id, clipPathUnits: "objectBoundingBox" });
+    cp.appendChild(svg("path", { d: k.outlineSvgD(a.shape, 0, 0, 1, 1, 5), "clip-rule": k.CUT_FILL_RULE }));
+    fo.setAttribute("clip-path", `url(#${id})`);
+    const g = svg("g", { class: "pdfmk-cutout" });
+    g.append(cp, fo);
+    g.setAttribute("data-id", a.id);
+    return g;
+  }
+  // through the CSSOM: the packaged app's CSP refuses inline style attributes
+  if (k && a.shape) box.style.clipPath = pieceClip(k, a.shape, fw, fh);
   fo.setAttribute("data-id", a.id);
   return fo;
 }

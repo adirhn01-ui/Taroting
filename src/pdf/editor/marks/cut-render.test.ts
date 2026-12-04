@@ -1,6 +1,13 @@
-import { describe, expect, it } from "vitest";
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { dirname, resolve } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { CutShape } from "../../../core/types";
+import * as cutOutline from "../../../core/cut-outline";
+import type { PdfDoc, PdfEditorCtx } from "../../types";
 import { CANVAS_MAX_AREA, CANVAS_MAX_SIDE } from "../../view/math";
-import { capPieceScale, fairShare, fillSampleRect, modeColor, pieceBacking, pieceRenderTransform } from "./cut-render";
+import { capPieceScale, createCutRenderer, fairShare, fillSampleRect, modeColor, outlineMask, pieceBacking, pieceRenderTransform, setCutIo, type CutIo } from "./cut-render";
+import { setOutlineKit } from "./geom";
 
 describe("a piece's render transform", () => {
   it("stretches the cut onto the canvas", () => {
@@ -141,5 +148,156 @@ describe("the page's own colour", () => {
   it("null when every pixel is left out", () => {
     const { data, w, h } = image();
     expect(modeColor(data, w, h, [0, 0, 20, 20])).toBeNull();
+  });
+});
+
+describe("the page's own colour around a shaped cut (0.9.7)", () => {
+  afterEach(() => {
+    setOutlineKit(null);
+    setCutIo(null);
+    vi.unstubAllGlobals();
+  });
+
+  /** RGBA of w × h px, each pixel's colour from `at(x, y)` */
+  function paint(w: number, h: number, at: (x: number, y: number) => [number, number, number, number]): Uint8ClampedArray {
+    const d = new Uint8ClampedArray(w * h * 4);
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) d.set(at(x, y), (y * w + x) * 4);
+    return d;
+  }
+  const W = 30;
+  const H = 20;
+  // the box is x 3..27, y 3..17; an ellipse fills its middle
+  const inEllipse = (x: number, y: number): boolean => ((x + 0.5 - 15) / 12) ** 2 + ((y + 0.5 - 10) / 7) ** 2 <= 1;
+  const inBox = (x: number, y: number): boolean => x >= 3 && x < 27 && y >= 3 && y < 17;
+  /** the margin: a grey and blue weave, a little more grey than blue */
+  const greyAt = (x: number, y: number): boolean => (x * 7 + y * 13) % 20 < 11;
+
+  it("modeColor with a mask counts every pixel the mask leaves out, the box's corners included", () => {
+    // the margin is mostly grey; the box's corners (outside the ellipse) are
+    // blue and the ellipse black: counted with the corners, blue wins
+    const data = paint(W, H, (x, y) => (inEllipse(x, y) ? [0, 0, 0, 255] : inBox(x, y) ? [0, 0, 255, 255] : greyAt(x, y) ? [128, 128, 128, 255] : [0, 0, 255, 255]));
+    const mask = paint(W, H, (x, y) => (inEllipse(x, y) ? [0, 0, 0, 255] : [0, 0, 0, 0]));
+    expect(modeColor(data, W, H, [3, 3, 24, 14], mask)).toBe("#0000ff");
+    // the rectangle rule leaves the whole box out: the margin's grey wins
+    expect(modeColor(data, W, H, [3, 3, 24, 14])).toBe("#808080");
+  });
+
+  it("modeColor with a mask that covers everything is null", () => {
+    const data = paint(W, H, () => [255, 255, 255, 255]);
+    const all = paint(W, H, () => [0, 0, 0, 1]);
+    expect(modeColor(data, W, H, [0, 0, 0, 0], all)).toBeNull();
+  });
+
+  /** a canvas whose 2D context records what is drawn on it */
+  function recordingCanvas(read: Uint8ClampedArray | null = null, throws = false) {
+    const calls: unknown[][] = [];
+    const g = {
+      fillStyle: "",
+      strokeStyle: "",
+      lineWidth: 0,
+      setTransform: (...a: unknown[]) => calls.push(["setTransform", ...a]),
+      fill: (...a: unknown[]) => {
+        if (throws) throw new Error("no fill here");
+        calls.push(["fill", g.fillStyle, ...a]);
+      },
+      stroke: (...a: unknown[]) => calls.push(["stroke", g.strokeStyle, g.lineWidth, ...a]),
+      getImageData: (_x: number, _y: number, w: number, h: number) => ({ data: read ?? new Uint8ClampedArray(w * h * 4) }),
+    };
+    const canvas = { width: 0, height: 0, removed: false, getContext: () => g, remove() { canvas.removed = true; } };
+    return { canvas, calls };
+  }
+  class FakePath {
+    ops: unknown[][] = [];
+    moveTo(...a: number[]): void { this.ops.push(["M", ...a]); }
+    lineTo(...a: number[]): void { this.ops.push(["L", ...a]); }
+    bezierCurveTo(...a: number[]): void { this.ops.push(["C", ...a]); }
+    closePath(): void { this.ops.push(["Z"]); }
+  }
+  const tri: CutShape = { k: "polygon", p: cutOutline.encodeOutline(new Float64Array([0, 0, 1, 0, 0, 1]), 3) };
+
+  it("outlineMask fills the outline with the fill rule and strokes it 2 px wide in sample space", () => {
+    vi.stubGlobal("Path2D", FakePath);
+    const { canvas, calls } = recordingCanvas();
+    const s = 0.5;
+    const out = outlineMask(cutOutline, canvas as unknown as HTMLCanvasElement, 40, 30, s, [90, 190, 80, 60], [100, 200, 60, 40], tri);
+    expect(out).toBeInstanceOf(Uint8ClampedArray);
+    expect(out!.length).toBe(40 * 30 * 4);
+    expect(calls[0]).toEqual(["setTransform", s, 0, 0, s, -45, -95]);
+    const fill = calls[1]!;
+    expect(fill.slice(0, 1)).toEqual(["fill"]);
+    expect(fill[1]).toBe("#000");
+    expect(fill[3]).toBe("nonzero");
+    // the outline in page space: the region's own corners
+    expect((fill[2] as FakePath).ops).toEqual([["M", 100, 200], ["L", 160, 200], ["L", 100, 240], ["Z"]]);
+    expect(calls[2]!.slice(0, 3)).toEqual(["stroke", "#000", 2 / s]);
+    expect(calls[2]![3]).toBe(fill[2]);
+    // freed
+    expect([canvas.width, canvas.height, canvas.removed]).toEqual([0, 0, true]);
+  });
+
+  it("outlineMask is null without Path2D or when the context throws, and frees its canvas", () => {
+    vi.stubGlobal("Path2D", undefined);
+    const a = recordingCanvas();
+    expect(outlineMask(cutOutline, a.canvas as unknown as HTMLCanvasElement, 40, 30, 1, [0, 0, 40, 30], [5, 5, 20, 20], tri)).toBeNull();
+    expect(a.canvas.removed).toBe(true);
+    vi.stubGlobal("Path2D", FakePath);
+    const b = recordingCanvas(null, true);
+    expect(outlineMask(cutOutline, b.canvas as unknown as HTMLCanvasElement, 40, 30, 1, [0, 0, 40, 30], [5, 5, 20, 20], tri)).toBeNull();
+    expect([b.canvas.width, b.canvas.height, b.canvas.removed]).toEqual([0, 0, true]);
+  });
+
+  it("sampleFill with a shape counts the box's corners outside an ellipse; without one, today's answer", async () => {
+    vi.stubGlobal("Path2D", FakePath);
+    // a 300 × 200 page; the cut [100, 50, 100, 100]: margin 8, sample rect
+    // [92, 42, 116, 116] at s = 1.379… → 160 × 160 px
+    const region: [number, number, number, number] = [100, 50, 100, 100];
+    const { rect } = fillSampleRect(region, 300, 200);
+    const s = Math.min(2, 160 / Math.max(rect[2], rect[3]));
+    const cw = Math.round(rect[2] * s);
+    const ch = Math.round(rect[3] * s);
+    const bx = (region[0] - rect[0]) * s;
+    const by = (region[1] - rect[1]) * s;
+    const bw = region[2] * s;
+    const bh = region[3] * s;
+    const ell = (x: number, y: number): boolean => ((x + 0.5 - bx - bw / 2) / (bw / 2)) ** 2 + ((y + 0.5 - by - bh / 2) / (bh / 2)) ** 2 <= 1;
+    const box = (x: number, y: number): boolean => x >= bx && x < bx + bw && y >= by && y < by + bh;
+    // the margin: grey on its left 70 %, blue on the rest; the box's corners blue, the ellipse black
+    const page = paint(cw, ch, (x, y) => (ell(x, y) ? [0, 0, 0, 255] : box(x, y) ? [0, 0, 255, 255] : x < cw * 0.7 ? [128, 128, 128, 255] : [0, 0, 255, 255]));
+    const mask = paint(cw, ch, (x, y) => (ell(x, y) ? [0, 0, 0, 255] : [0, 0, 0, 0]));
+    let made = 0;
+    const io: CutIo = {
+      page: async () => ({
+        getViewport: (o) => ({ width: 300 * o.scale, height: 200 * o.scale }),
+        render: () => ({ promise: Promise.resolve(), cancel() {} }),
+        cleanup() {},
+      }),
+      disabled: async () => 7,
+      dpr: () => 1,
+      // the first canvas is the page sample, the second the outline's mask
+      canvas: () => recordingCanvas(made++ % 2 === 0 ? page : mask).canvas as unknown as HTMLCanvasElement,
+    };
+    setCutIo(io);
+    const r = createCutRenderer({} as PdfEditorCtx, () => {});
+    const doc = { numPages: 1 } as PdfDoc;
+    expect(await r.sampleFill(doc, 0, region)).toBe("#808080");
+    expect(made).toBe(1);
+    // a shape before the outline code is loaded: the rectangle rule
+    made = 0;
+    expect(await r.sampleFill(doc, 0, region, { k: "ellipse" })).toBe("#808080");
+    expect(made).toBe(1);
+    setOutlineKit(cutOutline);
+    made = 0;
+    expect(await r.sampleFill(doc, 0, region, { k: "ellipse" })).toBe("#0000ff");
+    expect(made).toBe(2);
+    r.dispose();
+  });
+});
+
+describe("the outline code stays out of this chunk", () => {
+  it("cut-render.ts never imports cut-outline.ts: it reads it through geom.ts's kit", () => {
+    const src = readFileSync(resolve(dirname(fileURLToPath(import.meta.url)), "cut-render.ts"), "utf8");
+    // no specifier of it at all: not static, not dynamic, not even a type
+    expect(src).not.toMatch(/["'][^"']*cut-outline["']/);
+    expect(src).toMatch(/\boutlineKit\(\)/);
   });
 });

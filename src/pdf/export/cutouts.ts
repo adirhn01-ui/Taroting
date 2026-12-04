@@ -8,6 +8,12 @@
 //     clipped to its box;
 //   - each fill (the spot a cut-out left) is a plain filled rect.
 //
+// A cut with an outline (0.9.7: ellipse, polygon, lasso) adds one path: the
+// piece is clipped to its box AND to the outline, mapped into its upright
+// frame after the turn (the outline belongs to the content, so it turns with
+// it); the fill is the outline filled instead of the rect. A cut without one
+// writes exactly what 0.9.6 wrote.
+//
 // Fills and pieces are always page content, whatever "Flatten marks" says,
 // like page pictures: drawn over the page's content and its flattened fields,
 // under every mark, as on screen.
@@ -22,7 +28,8 @@
 // Part of the lazy export chunk.
 
 import { PDFArray, PDFDict, PDFDocument, PDFName, PDFObjectCopier, PDFRef, PDFStream, type PDFPage } from "pdf-lib";
-import type { PdfAnnot, PdfCutFill, PdfCutout, PdfMeta, PdfPage } from "../../core/types";
+import { CMD_CLOSE, CMD_CURVE, CMD_LINE, CMD_MOVE, CUT_FILL_RULE, outlineCommands } from "../../core/cut-outline";
+import type { CutShape, PdfAnnot, PdfCutFill, PdfCutout, PdfMeta, PdfPage } from "../../core/types";
 import { PdfExportError, baseName, own } from "./errors";
 import { frameOf, hexRgb, num, pageGeom, turnCm, turnOf, type PageGeom } from "./marks";
 import type { ExtractPlan } from "./plan";
@@ -190,20 +197,64 @@ function num6(v: number): string {
 
 const r6 = (v: number): number => Math.round(v * 1e6) / 1e6;
 
-/** Ops of one fill (user space of its page): `q R G B rg X Y W H re f Q`; ""
- *  without `c`. */
+/** A mark's outline when it is one this code can draw, else undefined (the
+ *  box). The sanitizer already keeps only well-formed outlines; this only
+ *  keeps a value that slipped past it from failing the whole export. */
+function shapeOf(a: { shape?: unknown }): CutShape | undefined {
+  const s = a.shape as { k?: unknown; p?: unknown } | null | undefined;
+  if (typeof s !== "object" || s === null) return undefined;
+  if (s.k === "ellipse") return s as CutShape;
+  return (s.k === "polygon" || s.k === "lasso") && typeof s.p === "string" ? (s as CutShape) : undefined;
+}
+
+/** The clip and fill operators of the cut fill rule. */
+const CLIP_OP = CUT_FILL_RULE === "evenodd" ? "W* n" : "W n";
+const FILL_OP = CUT_FILL_RULE === "evenodd" ? "f*" : "f";
+
+/** An outline as path operators, mapped into the rect (x, y, w, h) of PDF
+ *  user space (y up): (u, v) → (x + u·w, y + h − v·h), num() each; m l c h. */
+export function outlineOps(s: CutShape, x: number, y: number, w: number, h: number): string {
+  const cmds = outlineCommands(s);
+  const X = (u: number): string => num(x + u * w);
+  const Y = (v: number): string => num(y + h - v * h);
+  const out: string[] = [];
+  for (let i = 0; i < cmds.length; ) {
+    const c = cmds[i]!;
+    if (c === CMD_MOVE || c === CMD_LINE) {
+      out.push(`${X(cmds[i + 1]!)} ${Y(cmds[i + 2]!)} ${c === CMD_MOVE ? "m" : "l"}`);
+      i += 3;
+    } else if (c === CMD_CURVE) {
+      out.push(`${X(cmds[i + 1]!)} ${Y(cmds[i + 2]!)} ${X(cmds[i + 3]!)} ${Y(cmds[i + 4]!)} ${X(cmds[i + 5]!)} ${Y(cmds[i + 6]!)} c`);
+      i += 7;
+    } else if (c === CMD_CLOSE) {
+      out.push("h");
+      i += 1;
+    } else {
+      // never made by outlineCommands; stop rather than misread what follows
+      break;
+    }
+  }
+  return out.join(" ");
+}
+
+/** Ops of one fill (user space of its page): `q R G B rg X Y W H re f Q`, or
+ *  its outline filled for a shaped cut; "" without `c`. */
 export function fillOps(a: PdfCutFill, dest: PageGeom): string {
   if (typeof a.c !== "string" || !finite(a.x, a.y, a.w, a.h) || !(a.w > 0) || !(a.h > 0)) return "";
   const [r, g, b] = hexRgb(a.c);
   const X = dest.x + a.x;
   const Y = dest.y + dest.h - a.y - a.h;
+  const shape = shapeOf(a);
+  if (shape !== undefined) return `q ${num(r)} ${num(g)} ${num(b)} rg ${outlineOps(shape, X, Y, a.w, a.h)} ${FILL_OP} Q`;
   return `q ${num(r)} ${num(g)} ${num(b)} rg ${num(X)} ${num(Y)} ${num(a.w)} ${num(a.h)} re f Q`;
 }
 
 /** Ops of one piece: its box as the clip, then the source page's content
  *  turned by −r about the box centre and mapped from the cut region into the
- *  upright frame (the picture convention). `name` is the form's resource name
- *  (with its slash). "" when a number is not finite. */
+ *  upright frame (the picture convention). A shaped piece is also clipped to
+ *  its outline, written after the turn in the upright frame, so the outline
+ *  turns with the content and stretches with a squish. `name` is the form's
+ *  resource name (with its slash). "" when a number is not finite. */
 export function pieceOps(a: PdfCutout, dest: PageGeom, src: PageGeom, name: string): string {
   const [cx, cy, cw, ch] = a.cut;
   if (!finite(a.x, a.y, a.w, a.h, cx, cy, cw, ch, dest.x, dest.y, dest.h, src.x, src.y, src.h) || !(cw > 0) || !(ch > 0)) return "";
@@ -222,7 +273,9 @@ export function pieceOps(a: PdfCutout, dest: PageGeom, src: PageGeom, name: stri
   const ty = FY - sy * ry;
   if (!finite(sx, sy, tx, ty) || !(sx > 0) || !(sy > 0)) return "";
   const turn = turnCm(turnOf(a), X + a.w / 2, Y + a.h / 2);
-  return `q ${num(X)} ${num(Y)} ${num(a.w)} ${num(a.h)} re W n ${turn}${num6(sx)} 0 0 ${num6(sy)} ${num(tx)} ${num(ty)} cm ${name} Do Q`;
+  const shape = shapeOf(a);
+  const outline = shape === undefined ? "" : `${outlineOps(shape, FX, FY, fW, fH)} ${CLIP_OP} `;
+  return `q ${num(X)} ${num(Y)} ${num(a.w)} ${num(a.h)} re W n ${turn}${outline}${num6(sx)} 0 0 ${num6(sy)} ${num(tx)} ${num(ty)} cm ${name} Do Q`;
 }
 
 /** One content stream on `page`: its fills, then its pieces, in list order

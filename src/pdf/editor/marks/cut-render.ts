@@ -13,13 +13,21 @@
 // the last change, then draws it once at the new size. The layout listener
 // exists only while there is a piece (or a placeholder) to look after, the
 // settle timer only for that short wait: nothing runs at rest.
+//
+// (0.9.7) A shaped cut (ellipse, lasso, polygon) still draws its whole box
+// here: the piece's node clips it (render.ts). The outline code is read
+// through geom.ts's kit, never imported: a project whose pieces are all
+// rectangles loads this chunk and must not load the outline code with it.
 
-import type { PdfCutout } from "../../../core/types";
+import type { CutShape, PdfCutout } from "../../../core/types";
 import type { Box } from "../../model";
 import type { PdfDoc, PdfEditorCtx } from "../../types";
 import { CANVAS_MAX_AREA, backingSize } from "../../view/math";
 import { loadPdfjs, type PDFDocumentProxy } from "../../view/pdfjs";
-import { frameOf } from "./geom";
+import { frameOf, outlineKit } from "./geom";
+
+/** The loaded outline code, as geom.ts holds it. */
+type OutlineKit = NonNullable<ReturnType<typeof outlineKit>>;
 
 /** Quiet time after a resize or zoom before a piece is drawn again (the strip's SETTLE_MS). */
 export const CUT_SETTLE_MS = 150;
@@ -67,8 +75,10 @@ export interface CutRenderer {
   /** render `a` now at the current zoom and hold it for its first attach */
   prime(a: PdfCutout): Promise<void>;
   forget(id: string): void;
-  /** the page's own colour around `region` of page `index` (hex), or null */
-  sampleFill(doc: PdfDoc, index: number, region: Box): Promise<string | null>;
+  /** the page's own colour around `region` of page `index` (hex), or null.
+   *  With `shape` (0.9.7) only the outline is left out of the count, so the
+   *  box's corners outside an ellipse or a lasso count too. */
+  sampleFill(doc: PdfDoc, index: number, region: Box, shape?: CutShape): Promise<string | null>;
   /** can `a` be drawn now: its source open, its page inside the document,
    *  and that page not known to fail with this very document (a failure is
    *  not retried until the source is opened again, e.g. after Locate). The
@@ -148,8 +158,11 @@ export function fillSampleRect(region: Box, pageW: number, pageH: number): { rec
  *  rect, grown outward by 1 px so its antialiased edge does not count):
  *  pixels binned by 4 bits per channel, the fullest bin wins (the lowest bin
  *  on a tie), its mean is the answer as lowercase #rrggbb. The MODE, not the
- *  mean: text on paper is paper. null when no pixel counts. */
-export function modeColor(data: Uint8ClampedArray, w: number, h: number, exclude: Box): string | null {
+ *  mean: text on paper is paper. null when no pixel counts.
+ *  With `mask` (0.9.7; RGBA of the same size, see outlineMask) a pixel is
+ *  left out where the mask has any alpha instead, and `exclude` is ignored. */
+export function modeColor(data: Uint8ClampedArray, w: number, h: number, exclude: Box, mask?: Uint8ClampedArray): string | null {
+  if (mask) return maskedMode(data, w, h, mask);
   const has = exclude[2] > 0 && exclude[3] > 0;
   const ex0 = Math.floor(exclude[0]) - 1;
   const ey0 = Math.floor(exclude[1]) - 1;
@@ -172,6 +185,30 @@ export function modeColor(data: Uint8ClampedArray, w: number, h: number, exclude
       sum[bin * 3 + 2] = sum[bin * 3 + 2]! + b;
     }
   }
+  return fullestBin(count, sum);
+}
+
+/** modeColor's count over the pixels a mask leaves out. */
+function maskedMode(data: Uint8ClampedArray, w: number, h: number, mask: Uint8ClampedArray): string | null {
+  const count = new Uint32Array(4096);
+  const sum = new Float64Array(4096 * 3);
+  const n = Math.min(w * h * 4, data.length, mask.length);
+  for (let i = 0; i + 3 < n; i += 4) {
+    if (mask[i + 3]! > 0) continue;
+    const r = data[i]!;
+    const g = data[i + 1]!;
+    const b = data[i + 2]!;
+    const bin = ((r >> 4) << 8) | ((g >> 4) << 4) | (b >> 4);
+    count[bin]!++;
+    sum[bin * 3] = sum[bin * 3]! + r;
+    sum[bin * 3 + 1] = sum[bin * 3 + 1]! + g;
+    sum[bin * 3 + 2] = sum[bin * 3 + 2]! + b;
+  }
+  return fullestBin(count, sum);
+}
+
+/** The fullest bin's mean colour (the lowest bin on a tie), or null. */
+function fullestBin(count: Uint32Array, sum: Float64Array): string | null {
   let best = -1;
   let most = 0;
   for (let k = 0; k < 4096; k++) {
@@ -183,6 +220,35 @@ export function modeColor(data: Uint8ClampedArray, w: number, h: number, exclude
   if (best < 0) return null;
   const hex = (v: number): string => Math.min(255, Math.max(0, Math.round(v / most))).toString(16).padStart(2, "0");
   return `#${hex(sum[best * 3]!)}${hex(sum[best * 3 + 1]!)}${hex(sum[best * 3 + 2]!)}`;
+}
+
+/** The outline drawn into a cw × ch canvas as sample pixels (scale `s` from
+ *  page space, `rect` = the sample's page rect): filled with the cut's fill
+ *  rule and stroked 2 px wide, so it is grown 1 px for its antialiased edge,
+ *  as the rectangle is. Its RGBA, or null when there is no Path2D, no 2D
+ *  context or the drawing throws (then the rectangle rule applies). The
+ *  canvas is freed either way. */
+export function outlineMask(k: OutlineKit, canvas: HTMLCanvasElement, cw: number, ch: number, s: number, rect: Box, region: Box, shape: CutShape): Uint8ClampedArray | null {
+  try {
+    if (typeof Path2D !== "function") return null;
+    canvas.width = cw;
+    canvas.height = ch;
+    const g = canvas.getContext("2d", { willReadFrequently: true }) as CanvasRenderingContext2D | null;
+    if (!g) return null;
+    g.setTransform(s, 0, 0, s, 0 - rect[0] * s, 0 - rect[1] * s);
+    const path = new Path2D();
+    k.traceOutline(path, shape, region[0], region[1], region[2], region[3]);
+    g.fillStyle = "#000";
+    g.fill(path, k.CUT_FILL_RULE);
+    g.strokeStyle = "#000";
+    g.lineWidth = 2 / s;
+    g.stroke(path);
+    return g.getImageData(0, 0, cw, ch).data;
+  } catch {
+    return null;
+  } finally {
+    freeCanvas(canvas);
+  }
 }
 
 /* ------------------------------------------------------------------ */
@@ -537,7 +603,7 @@ export function createCutRenderer(ctx: PdfEditorCtx, refresh: (key: string, a: P
       freeCanvas(p.canvas);
     },
 
-    async sampleFill(doc, index, region) {
+    async sampleFill(doc, index, region, shape) {
       if (disposed || !(Number.isInteger(index) && index >= 0 && index < doc.numPages)) return null;
       let canvas: HTMLCanvasElement | null = null;
       try {
@@ -559,7 +625,11 @@ export function createCutRenderer(ctx: PdfEditorCtx, refresh: (key: string, a: P
         const g = canvas.getContext("2d", { willReadFrequently: true }) as CanvasRenderingContext2D | null;
         if (!g) return null;
         const data = g.getImageData(0, 0, cw, ch).data;
-        return modeColor(data, cw, ch, [(inner[0] - rect[0]) * s, (inner[1] - rect[1]) * s, inner[2] * s, inner[3] * s]);
+        const ex: Box = [(inner[0] - rect[0]) * s, (inner[1] - rect[1]) * s, inner[2] * s, inner[3] * s];
+        const k = shape ? outlineKit() : null;
+        const mask = k && shape ? outlineMask(k, io.canvas(), cw, ch, s, rect, region, shape) : null;
+        // an outline covering every sampled pixel leaves nothing: the band rule then
+        return mask ? (modeColor(data, cw, ch, ex, mask) ?? modeColor(data, cw, ch, ex)) : modeColor(data, cw, ch, ex);
       } catch {
         return null;
       } finally {

@@ -23,6 +23,11 @@
 // imported on the first cut-out painted: a project without one never loads
 // it. Their nodes are handed to it as they are built and taken back as they
 // leave a page.
+//
+// Shaped cuts (0.9.7: ellipse, lasso, polygon) need the outline code, loaded
+// the first time one is painted: until it is there a shaped piece or spot
+// draws nothing (never its rectangle), then every one skipped is drawn. A
+// project whose cuts are all rectangles never loads it.
 
 import type { MediaRef, PdfAnnot, PdfCutout, PdfPage, PdfRotation, ProjectFile } from "../../../core/types";
 import { mediaUrl } from "../../../core/ipc";
@@ -30,7 +35,8 @@ import { onFontsChanged } from "../../../fonts";
 import { drawOrder, mediaFileKey, pageAnnots } from "../../model";
 import type { PdfEditorCtx } from "../../types";
 import type { CutRenderer } from "./cut-render";
-import { boxPoints, pageTransform } from "./geom";
+import type * as CutOutline from "../../../core/cut-outline";
+import { boxPoints, outlineKit, pageTransform, setOutlineKit } from "./geom";
 import { SVG_NS, cutoutNode, fontStateOf, markNode, missingNode, needsFontRuntime } from "./render";
 
 export interface PageInfo {
@@ -65,6 +71,8 @@ export interface MarkLayer {
   onFrame(fn: (key: string, frame: PageFrame | null) => void): () => void;
   /** (0.9.6) the cut-out renderer, loaded on first use */
   cutRenderer(): Promise<CutRenderer>;
+  /** (0.9.7) the outline code of shaped cuts, loaded once (also sets geom.ts's kit) */
+  outline(): Promise<typeof CutOutline>;
   dispose(): void;
 }
 
@@ -164,6 +172,48 @@ export function createMarkLayer(ctx: PdfEditorCtx): MarkLayer {
     if (!f || !cache || !cache.has(a)) return;
     cache.delete(a);
     paintMarks(f, session.project);
+  }
+
+  /* ---- shaped cuts (0.9.7) ---- */
+  let outlineLoad: Promise<typeof CutOutline> | null = null;
+  /** a shaped cut was painted as nothing while the outline code loaded */
+  let skippedShaped = false;
+
+  function outline(): Promise<typeof CutOutline> {
+    outlineLoad ??= import("../../../core/cut-outline").then(
+      (m) => {
+        setOutlineKit(m);
+        if (!disposed && skippedShaped) relayShaped();
+        return m;
+      },
+      (e: unknown) => {
+        // a broken install, not a network case: the next shaped mark tries again
+        outlineLoad = null;
+        throw e;
+      },
+    );
+    return outlineLoad;
+  }
+
+  const isShapedCut = (a: PdfAnnot): boolean => (a.t === "cutout" || a.t === "cutfill") && a.shape !== undefined;
+
+  /** The outline code arrived: draw every shaped cut skipped meanwhile. */
+  function relayShaped(): void {
+    skippedShaped = false;
+    const released: SVGElement[] = [];
+    for (const f of [...frames.values()]) {
+      const cache = nodeCache.get(f.key);
+      if (!cache) continue;
+      let hit = false;
+      for (const a of [...cache.keys()]) {
+        if (isShapedCut(a)) {
+          cache.delete(a);
+          hit = true;
+        }
+      }
+      if (hit) paintMarks(f, session.project, released);
+    }
+    releaseAll(released);
   }
 
   const emit = (key: string, f: PageFrame | null): void => {
@@ -270,7 +320,12 @@ export function createMarkLayer(ctx: PdfEditorCtx): MarkLayer {
     for (const a of drawOrder(annots)) {
       let node: SVGElement | null;
       if (prev.has(a) && !(mediaChanged && a.t === "image")) node = prev.get(a)!;
-      else if (a.t === "cutout") node = cutNode(a, f.key);
+      else if (isShapedCut(a) && !outlineKit()) {
+        // never its rectangle, not even for a frame: nothing until the outline code is here
+        node = null;
+        skippedShaped = true;
+        void outline().catch(() => {});
+      } else if (a.t === "cutout") node = cutNode(a, f.key);
       else {
         node = markNode(a, p.media, mediaUrl, isMissing);
         if (hasFontId(a)) fontStates.set(a, fontStateOf(a));
@@ -432,6 +487,7 @@ export function createMarkLayer(ctx: PdfEditorCtx): MarkLayer {
       return () => listeners.delete(fn);
     },
     cutRenderer,
+    outline,
     dispose() {
       if (disposed) return;
       disposed = true;

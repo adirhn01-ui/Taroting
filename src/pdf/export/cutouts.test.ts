@@ -1,10 +1,11 @@
 // The pure parts of the cut-out export: which source pages the output reads,
 // which of them come from a second extraction, and the ops of one piece and
-// one fill.
+// one fill, with and without an outline (0.9.7).
 
 import { describe, expect, it } from "vitest";
-import type { PdfAnnot, PdfCutFill, PdfCutout, PdfMeta, PdfPage } from "../../core/types";
-import { cutReferences, cutSourcesUsed, fillOps, pieceOps, referencePages } from "./cutouts";
+import { CUT_FILL_RULE, encodeOutline, outlineCommands } from "../../core/cut-outline";
+import type { CutShape, PdfAnnot, PdfCutFill, PdfCutout, PdfMeta, PdfPage } from "../../core/types";
+import { cutReferences, cutSourcesUsed, fillOps, outlineOps, pieceOps, referencePages } from "./cutouts";
 import { turnCm } from "./marks";
 import { planExtract } from "./plan";
 
@@ -140,5 +141,124 @@ describe("fillOps", () => {
 
   it("is one filled rect in the page's user space", () => {
     expect(fillOps(fill("#ff8000"), { x: 50, y: 60, w: 500, h: 700 })).toBe("q 1 0.502 0 rg 150 510 200 100 re f Q");
+  });
+});
+
+/* ---------------- outlines (0.9.7) ---------------- */
+
+/** A triangle whose corners encode exactly (0.2 and 0.6 are whole steps of
+ *  1/65535), so the printed numbers can be pinned. */
+const TRIANGLE: CutShape = { k: "polygon", p: encodeOutline([0, 0, 1, 0.2, 0.6, 1], 3) };
+const ELLIPSE: CutShape = { k: "ellipse" };
+
+describe("a cut without an outline writes what 0.9.6 wrote", () => {
+  // Captured from the 0.9.6 code before outlines existed: a page whose crop
+  // box is not at 0,0, a source with another crop box, a cut that is not
+  // square and squished unevenly, every turn.
+  const dest = { x: -12.5, y: 7.25, w: 595.3, h: 841.9 };
+  const src = { x: 50, y: 60, w: 500, h: 700 };
+  const odd = (r?: 90 | 180 | 270): PdfCutout => piece({ x: 33.3, y: 211.7, w: 180.25, h: 97.5, r, cut: [12.1, 40.7, 210.3, 77.9] });
+  const PINNED = [
+    "q 20.8 539.95 180.25 97.5 re W n 0.857109 0 0 1.251605 -32.426 -262.829 cm /TrtCut-7 Do Q",
+    "q 20.8 539.95 180.25 97.5 re W n 0 1 -1 0 699.625 477.775 cm 0.463623 0 0 2.313864 33.384 -985.537 cm /TrtCut-7 Do Q",
+    "q 20.8 539.95 180.25 97.5 re W n -1 0 0 -1 221.85 1177.4 cm 0.857109 0 0 1.251605 -32.426 -262.829 cm /TrtCut-7 Do Q",
+    "q 20.8 539.95 180.25 97.5 re W n 0 -1 1 0 -477.775 699.625 cm 0.463623 0 0 2.313864 33.384 -985.537 cm /TrtCut-7 Do Q",
+  ];
+
+  it("pieceOps and fillOps of a rectangle are byte-identical to 0.9.6", () => {
+    expect([undefined, 90, 180, 270].map((r) => pieceOps(odd(r as 90 | undefined), dest, src, "/TrtCut-7"))).toEqual(PINNED);
+    const f: PdfCutFill = { id: "f", t: "cutfill", x: 12.345, y: 98.7654, w: 77.1, h: 33.33, of: "c1", c: "#3a7bd5" };
+    expect(fillOps(f, dest)).toBe("q 0.227 0.482 0.835 rg -0.155 717.055 77.1 33.33 re f Q");
+  });
+
+  it("an outline that is not one Taroting draws is left out: the box, as 0.9.6", () => {
+    for (const bad of [null, "ellipse", 5, { k: "star" }, { k: "lasso" }, { k: "polygon", p: 7 }, { k: "rect" }]) {
+      const a = { ...odd(), shape: bad } as unknown as PdfCutout;
+      expect(pieceOps(a, dest, src, "/TrtCut-7")).toBe(PINNED[0]);
+      const f = { id: "f", t: "cutfill", x: 12.345, y: 98.7654, w: 77.1, h: 33.33, of: "c1", c: "#3a7bd5", shape: bad } as unknown as PdfCutFill;
+      expect(fillOps(f, dest)).toBe("q 0.227 0.482 0.835 rg -0.155 717.055 77.1 33.33 re f Q");
+    }
+  });
+});
+
+describe("a shaped piece and fill", () => {
+  const crop = { x: 50, y: 60, w: 500, h: 700 };
+
+  it("the cut fill rule is nonzero: W n and f", () => {
+    // if this ever changes, the operators below must become W* n and f*
+    expect(CUT_FILL_RULE).toBe("nonzero");
+  });
+
+  it("a shaped piece is clipped to its outline after the turn, in its upright frame", () => {
+    // frame 70,240 300×100 (PDF y up); the ellipse's quarter arcs, κ handles
+    expect(pieceOps(piece({ shape: ELLIPSE }), crop, crop, "/TrtCut-1")).toBe(
+      "q 70 240 300 100 re W n " +
+        "370 290 m 370 262.386 302.843 240 220 240 c 137.157 240 70 262.386 70 290 c " +
+        "70 317.614 137.157 340 220 340 c 302.843 340 370 317.614 370 290 c h W n " +
+        "1.5 0 0 1 -155 -270 cm /TrtCut-1 Do Q",
+    );
+  });
+
+  it("a turned polygon piece maps v down to y up in its frame", () => {
+    // a 100×300 box turned 90: its upright frame is the 300×100 one of the
+    // test above; (u, v) = (0, 0) is the frame's TOP left, so y = 240 + 100
+    const a = piece({ x: 120, y: 320, w: 100, h: 300, r: 90, shape: TRIANGLE });
+    expect(pieceOps(a, crop, crop, "/F")).toBe(
+      "q 170 140 100 300 re W n 0 1 -1 0 510 70 cm 70 340 m 370 320 l 250 240 l h W n 1.5 0 0 1 -155 -270 cm /F Do Q",
+    );
+    // squished: the outline stretches with the frame, the content with it
+    const wide = pieceOps({ ...a, w: 100, h: 600, y: 170 }, crop, crop, "/F");
+    expect(wide).toContain(" 0 1 -1 0 ");
+    expect(wide).toContain("-80 340 m 520 320 l 280 240 l h W n 3 0 0 1 ");
+  });
+
+  it("the outline sits between the turn and the scale, so the turn moves it and the scale does not", () => {
+    for (const r of [90, 180, 270] as const) {
+      const ops = pieceOps(piece({ x: 120, y: 320, w: 100, h: 300, r, shape: TRIANGLE }), crop, crop, "/F");
+      const turnAt = ops.indexOf(" cm ");
+      const outlineAt = ops.indexOf(" m ");
+      const scaleAt = ops.indexOf(" cm ", turnAt + 1);
+      expect(turnAt).toBeGreaterThan(0);
+      expect(outlineAt).toBeGreaterThan(turnAt);
+      expect(scaleAt).toBeGreaterThan(outlineAt);
+      expect(ops.slice(outlineAt, scaleAt)).toContain(" h W n ");
+    }
+  });
+
+  it("a shaped fill is its outline filled with f", () => {
+    const fill: PdfCutFill = { id: "f", t: "cutfill", x: 100, y: 150, w: 200, h: 100, of: "c1", c: "#ff8000", shape: TRIANGLE };
+    expect(fillOps(fill, crop)).toBe("q 1 0.502 0 rg 150 610 m 350 590 l 270 510 l h f Q");
+    // a None fill draws nothing, outline or not
+    expect(fillOps({ ...fill, c: undefined }, crop)).toBe("");
+    const e = fillOps({ ...fill, shape: ELLIPSE }, crop);
+    expect(e.startsWith("q 1 0.502 0 rg 350 560 m ")).toBe(true);
+    expect(e.endsWith(" c h f Q")).toBe(true);
+    expect(e).not.toContain(" re ");
+  });
+
+  it("a lasso is one curve per point, closed", () => {
+    const lasso: CutShape = { k: "lasso", p: encodeOutline([0, 0, 1, 0.2, 0.8, 1, 0.2, 0.6], 4) };
+    const ops = outlineOps(lasso, 10, 20, 300, 100);
+    expect(ops.startsWith("10 120 m ")).toBe(true);
+    expect(ops.split(" ").filter((t) => t === "c")).toHaveLength(4);
+    expect(ops.endsWith(" h")).toBe(true);
+    // the same commands the screen draws
+    const cmds = outlineCommands(lasso);
+    expect(ops.split(" ").filter((t) => /^[mlch]$/.test(t))).toHaveLength(1 + 4 + 1);
+    expect(cmds.length).toBe(3 + 7 * 4 + 1);
+  });
+
+  it("outlineOps prints num() numbers and no -0", () => {
+    // a box whose numbers land on tiny negatives and long fractions
+    const ops = outlineOps(ELLIPSE, -100, -0.0004, 200, 0.0003);
+    const tokens = ops.split(" ");
+    const numbers = tokens.filter((t) => !/^[mlch]$/.test(t));
+    expect(numbers.length).toBe(2 + 4 * 6);
+    for (const t of numbers) {
+      expect(t).toMatch(/^-?\d+(\.\d{1,3})?$/);
+      expect(t).not.toBe("-0");
+    }
+    const third = outlineOps(TRIANGLE, 1 / 3, 2 / 3, 10 / 3, 1);
+    expect(third).toBe("0.333 1.667 m 3.667 1.467 l 2.333 0.667 l h");
   });
 });

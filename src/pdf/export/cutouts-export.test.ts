@@ -1,11 +1,14 @@
 // Cut-outs (0.9.6) through the whole export, with real pdf.js and pdf-lib: the
 // piece is vector content of its source page, clipped to its box and drawn
 // over its fill; a reference page (one the output does not show) travels as
-// a form only, never as a page with its annotations or fields.
+// a form only, never as a page with its annotations or fields. A piece with
+// an outline (0.9.7) is clipped to it, its fill is the outline filled: both
+// vector paths in the same cut stream.
 
 import { PDFArray, PDFDict, PDFDocument, PDFName, PDFNumber, PDFObjectCopier, PDFRawStream, PDFRef, PDFStream, StandardFonts, decodePDFRawStream } from "pdf-lib";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { PdfAnnot, PdfCutFill, PdfCutout, PdfSource } from "../../core/types";
+import { encodeOutline } from "../../core/cut-outline";
+import type { CutShape, PdfAnnot, PdfCutFill, PdfCutout, PdfSource } from "../../core/types";
 import { PdfExportError, buildPdf, type PdfExportOptions } from "./export";
 import type { ExportDeps, PdfjsLike } from "./deps";
 import { encodePts, hasFixture, nodeDeps, pg, project, source, uid } from "./testkit";
@@ -355,5 +358,196 @@ describe.skipIf(!HAVE)("a cut-out in the exported PDF", () => {
     load.mockClear();
     await buildPdf(project([s], pages, { [pages[0]!.id]: [cut(s, 2)] }), PLAIN, spyDeps());
     expect([counts.extract, load.mock.calls.length, copier.mock.calls.length]).toEqual([2, 2, 1]);
+  });
+});
+
+/* ---------------- outlines (0.9.7) ---------------- */
+
+/** pdf.js's path drawing codes inside constructPath (DrawOPS). */
+const DRAW = { moveTo: 0, lineTo: 1, curveTo: 2, quadraticCurveTo: 3, closePath: 4 } as const;
+const DRAW_ARGS: Record<number, number> = { 0: 2, 1: 2, 2: 6, 3: 4, 4: 0 };
+
+interface PathOp {
+  /** what ends the path: "fill", "endPath" (a clip), … */
+  paint: string;
+  /** drawing codes in order */
+  codes: number[];
+  /** [minX, minY, maxX, maxY] in the space the path was drawn in */
+  box: number[];
+}
+
+/** What pdf.js makes of page `i`: the paths each form XObject is drawn
+ *  inside (the clips since its `save`), and every filled path. */
+async function opsOf(bytes: Uint8Array, i: number): Promise<{ pieces: { clips: PathOp[] }[]; fills: PathOp[] }> {
+  const pdfjs = await import("pdfjs-dist/legacy/build/pdf.mjs");
+  const task = pdfjs.getDocument({ data: bytes.slice(), verbosity: 0, standardFontDataUrl: "node_modules/pdfjs-dist/standard_fonts/" });
+  const doc = await task.promise;
+  try {
+    const list = await (await doc.getPage(i + 1)).getOperatorList();
+    const names: Record<number, string> = {};
+    for (const [k, v] of Object.entries(pdfjs.OPS)) names[v as number] = k;
+    const pathAt = (k: number): PathOp => {
+      const [paint, data, box] = list.argsArray[k] as [number, ArrayLike<number>[], ArrayLike<number>];
+      const d = data[0]!;
+      const codes: number[] = [];
+      for (let j = 0; j < d.length; ) {
+        const c = d[j]!;
+        codes.push(c);
+        j += 1 + (DRAW_ARGS[c] ?? 0);
+      }
+      return { paint: names[paint] ?? String(paint), codes, box: Array.from(box) };
+    };
+    const pieces: { clips: PathOp[] }[] = [];
+    const fills: PathOp[] = [];
+    let since: PathOp[] = [];
+    list.fnArray.forEach((fn, k) => {
+      const name = names[fn];
+      if (name === "save") since = [];
+      else if (name === "constructPath") {
+        const op = pathAt(k);
+        if (op.paint === "fill" || op.paint === "eoFill") fills.push(op);
+        if (op.paint === "endPath" && /^(clip|eoClip)$/.test(names[list.fnArray[k - 1]!] ?? "")) since.push(op);
+      } else if (name === "paintFormXObjectBegin") pieces.push({ clips: since });
+    });
+    return { pieces, fills };
+  } finally {
+    await task.destroy();
+  }
+}
+
+/** Every /Subtype /Image object in the file. */
+function imageCount(doc: PDFDocument): number {
+  let n = 0;
+  for (const [, obj] of doc.context.enumerateIndirectObjects()) {
+    if (obj instanceof PDFStream && obj.dict.get(PDFName.of("Subtype"))?.toString() === "/Image") n++;
+  }
+  return n;
+}
+
+const near = (got: number[], want: number[]): void => {
+  expect(got).toHaveLength(want.length);
+  got.forEach((v, k) => expect(v).toBeCloseTo(want[k]!, 2));
+};
+
+describe.skipIf(!HAVE)("a cut-out with an outline in the exported PDF", () => {
+  const ELLIPSE: CutShape = { k: "ellipse" };
+
+  it("a project of rectangle cuts writes the cut stream 0.9.6 wrote, byte for byte", async () => {
+    // captured from the 0.9.6 code before outlines existed (form names are
+    // random per export: normalised)
+    const s = source("plain_3p.pdf");
+    const pages = [pg(s, 0), pg(s, 1), pg(s, 2)];
+    const a: PdfCutout = { id: uid("cut"), t: "cutout", x: 60.5, y: 300.25, w: 330, h: 60, src: s.id, page: 0, cut: [...HEADER] };
+    const b: PdfCutout = { id: uid("cut"), t: "cutout", x: 300, y: 500, w: 40, h: 220, r: 90, src: s.id, page: 1, cut: [...HEADER] };
+    const p = project([s], pages, { [pages[0]!.id]: [fillOf(a, "#fafafa"), a, b] });
+    const { streams } = await contents(await buildPdf(p, PLAIN, nodeDeps()), 0);
+    expect(streams[streams.length - 1]!.replace(/TrtCut-\d+/g, "TrtCut-N")).toBe(
+      [
+        "q 0.98 0.98 0.98 rg 50 761.89 220 40 re f Q",
+        "q 60.5 481.64 330 60 re W n 1.5 0 0 1.5 -14.5 -661.195 cm /TrtCut-N Do Q",
+        "q 300 121.89 40 220 re W n 0 1 -1 0 551.89 -88.11 cm 1 0 0 1 160 -550 cm /TrtCut-N Do Q",
+      ].join("\n"),
+    );
+  });
+
+  it("an ellipse piece over its fill exports as vector paths in the page's cut stream", async () => {
+    const s = source("plain_3p.pdf");
+    const pages = [pg(s, 0), pg(s, 1), pg(s, 2)];
+    // the header moved down and squished 1.5×1.5 over a magenta spot
+    const piece = cut(s, 0, { x: 60.5, y: 300.25, w: 330, h: 60, shape: ELLIPSE });
+    const fill: PdfCutFill = { ...fillOf(piece, "#ff00ff"), shape: ELLIPSE };
+    const shaped = await buildPdf(project([s], pages, { [pages[0]!.id]: [fill, piece] }), PLAIN, nodeDeps());
+    const { shape: _s, ...plainPiece } = piece;
+    const { shape: _f, ...plainFill } = fill;
+    const boxed = await buildPdf(project([s], pages, { [pages[0]!.id]: [plainFill, plainPiece] }), PLAIN, nodeDeps());
+
+    // the stream: the fill is the outline filled, the piece clipped by its box
+    // and then its outline, in that order, before the form is drawn
+    const { doc, streams, xobjects } = await contents(shaped, 0);
+    const last = streams[streams.length - 1]!;
+    expect(last).toMatch(/^q 1 0 1 rg 270 781\.89 m (\S+ ){6}c (\S+ ){6}c (\S+ ){6}c (\S+ ){6}c h f Q\n/);
+    expect(last).toMatch(/\nq 60\.5 481\.64 330 60 re W n 390\.5 511\.64 m (\S+ ){6}c (\S+ ){6}c (\S+ ){6}c (\S+ ){6}c h W n 1\.5 0 0 1\.5 -14\.5 -661\.195 cm \/TrtCut-\d+ Do Q$/);
+    expect(last).not.toContain(" re f");
+
+    // nothing else changed: same streams, same forms, no picture added
+    const other = await contents(boxed, 0);
+    expect(streams.length).toBe(other.streams.length);
+    expect(streams.slice(0, -1)).toEqual(other.streams.slice(0, -1));
+    expect(cutForms(doc, xobjects).size).toBe(1);
+    expect(xobjects!.keys().length).toBe(other.xobjects!.keys().length);
+    expect(imageCount(doc)).toBe(imageCount(other.doc));
+    expect(imageCount(doc)).toBe(0);
+
+    // read back by pdf.js: the form is drawn inside two clips (the box, then
+    // a curved closed path spanning the box), the fill is a curved path over
+    // its own box
+    const ops = await opsOf(shaped, 0);
+    expect(ops.pieces).toHaveLength(1);
+    const [box, outline] = ops.pieces[0]!.clips;
+    expect(ops.pieces[0]!.clips).toHaveLength(2);
+    near(box!.box, [60.5, 481.64, 390.5, 541.64]);
+    expect(outline!.codes).toEqual([DRAW.moveTo, DRAW.curveTo, DRAW.curveTo, DRAW.curveTo, DRAW.curveTo, DRAW.closePath]);
+    near(outline!.box, [60.5, 481.64, 390.5, 541.64]);
+    const curved = ops.fills.filter((f) => f.codes.includes(DRAW.curveTo));
+    expect(curved).toHaveLength(1);
+    near(curved[0]!.box, [50, 761.89, 270, 801.89]);
+    // the rectangle export: one clip, no curved fill
+    const was = await opsOf(boxed, 0);
+    expect(was.pieces[0]!.clips).toHaveLength(1);
+    expect(was.fills.filter((f) => f.codes.includes(DRAW.curveTo))).toEqual([]);
+
+    // the content is still the page's own text, mapped as a rectangle maps it
+    const t = await textItems(shaped);
+    expect(t.pages[0]!.filter((x) => x[0] === "Page 1 of 3")).toEqual([
+      ["Page 1 of 3", 24, 24, 60, 770],
+      ["Page 1 of 3", 36, 36, 75.5, 493.8],
+    ]);
+  });
+
+  it("a turned, squished polygon piece on a /Rotate 90 page is clipped in its upright frame", async () => {
+    const s = source("rotated.pdf");
+    const pages = [pg(s, 0), pg(s, 1), pg(s, 2)];
+    // a triangle whose corners touch all four sides of the frame
+    const tri: CutShape = { k: "polygon", p: encodeOutline([0, 0, 1, 0.2, 0.6, 1], 3) };
+    // a 40×330 box turned 90: its upright frame is 330×40 (squished 1.5×1)
+    const piece = cut(s, 1, { x: 200, y: 300, w: 40, h: 330, r: 90, shape: tri });
+    const out = await buildPdf(project([s], pages, { [pages[1]!.id]: [piece] }), PLAIN, nodeDeps());
+    const { streams } = await contents(out, 1);
+    const last = streams[streams.length - 1]!;
+    // box, turn, then the triangle mapped into the frame (v down → y up), then the scale
+    expect(last).toMatch(/^q \S+ \S+ 40 330 re W n 0 1 -1 0 \S+ \S+ cm (\S+) (\S+) m (\S+) (\S+) l (\S+) (\S+) l h W n 1\.5 0 0 1 /);
+    const m = /cm (\S+) (\S+) m (\S+) (\S+) l (\S+) (\S+) l h W n/.exec(last)!;
+    const [x0, y0, x1, y1, x2, y2] = m.slice(1).map(Number) as [number, number, number, number, number, number];
+    // the frame's left / top, right / 20 % down, 60 % along / bottom
+    expect(x1 - x0).toBeCloseTo(330, 3);
+    expect(y0 - y1).toBeCloseTo(8, 3);
+    expect(x2 - x0).toBeCloseTo(198, 3);
+    expect(y0 - y2).toBeCloseTo(40, 3);
+    const ops = await opsOf(out, 1);
+    expect(ops.pieces[0]!.clips.map((c) => c.codes)).toEqual([
+      [DRAW.moveTo, DRAW.lineTo, DRAW.lineTo, DRAW.lineTo, DRAW.closePath],
+      [DRAW.moveTo, DRAW.lineTo, DRAW.lineTo, DRAW.closePath],
+    ]);
+    near(ops.pieces[0]!.clips[1]!.box, [x0, y2, x1, y0]);
+    // the content still comes through, at the piece's size
+    expect((await textItems(out)).pages[1]!.some((x) => x[0] === "Page 2 of 3" && x[1] !== 24)).toBe(true);
+  });
+
+  it("a lasso piece writes one curve per stored point", async () => {
+    const s = source("plain_3p.pdf");
+    const pages = [pg(s, 0)];
+    const n = 120;
+    const uv: number[] = [];
+    for (let k = 0; k < n; k++) {
+      const t = (2 * Math.PI * k) / n;
+      uv.push(0.5 + 0.5 * Math.cos(t), 0.5 + 0.5 * Math.sin(t) * (k % 2 ? 0.9 : 1));
+    }
+    const lasso: CutShape = { k: "lasso", p: encodeOutline(uv, n) };
+    const piece = cut(s, 0, { shape: lasso });
+    const out = await buildPdf(project([s], pages, { [pages[0]!.id]: [{ ...fillOf(piece, "#ffffff"), shape: lasso }, piece] }), PLAIN, nodeDeps());
+    const ops = await opsOf(out, 0);
+    const clip = ops.pieces[0]!.clips[1]!;
+    expect(clip.codes.filter((c) => c === DRAW.curveTo)).toHaveLength(n);
+    expect(ops.fills.filter((f) => f.codes.filter((c) => c === DRAW.curveTo).length === n)).toHaveLength(1);
   });
 });

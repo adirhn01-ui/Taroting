@@ -15,6 +15,23 @@ import { arrowWings } from "../../../image/ink/shapes";
 import { LINE_HEIGHT, wrapParagraph, wrapRanges, type MeasureRange } from "../../export/layout";
 import { simplifyStroke } from "../../../image/ink/input";
 import { insideFilled } from "../../../core/shape-look";
+import type * as CutOutline from "../../../core/cut-outline";
+
+/* ------------------------------------------------------------------ */
+/* The outline kit (0.9.7)                                             */
+/* ------------------------------------------------------------------ */
+
+/** The outline geometry once loaded: the mark layer loads it the first time
+ *  it meets a shaped cut, the Cut out tool when it is picked. Until then
+ *  nothing shaped is drawn and a shaped piece is hit on its box. Held here
+ *  (not imported) so a project whose cuts are all rectangles never loads it. */
+let kit: typeof CutOutline | null = null;
+export function setOutlineKit(k: typeof CutOutline | null): void {
+  kit = k;
+}
+export function outlineKit(): typeof CutOutline | null {
+  return kit;
+}
 
 /* ------------------------------------------------------------------ */
 /* Framing: page space inside the page's on-screen box                 */
@@ -309,9 +326,75 @@ export function sweepHit(a: PdfAnnot, ax: number, ay: number, bx: number, by: nu
     }
     case "highlight":
       return a.rects.some((rc) => segRectDistance(ax, ay, bx, by, rc) <= r);
+    case "cutout": {
+      // a shaped piece is only where its outline is (the box corners outside
+      // an ellipse are the page); before the outline code loads, its box
+      const k = a.shape ? kit : null;
+      if (!k || !a.shape) return segRectDistance(ax, ay, bx, by, [a.x, a.y, a.w, a.h]) <= r;
+      return outlineSweep(k, a, ax, ay, bx, by, r);
+    }
     default:
       return segRectDistance(ax, ay, bx, by, [a.x, a.y, a.w, a.h]) <= r;
   }
+}
+
+/** A page-space point in a cut-out's own unit square: turned back by the
+ *  content turn about the box centre (the inverse of frameTransform), then
+ *  normalised to the upright frame. A box with no size gives NaN (never inside). */
+export function cutUnitAt(a: { x: number; y: number; w: number; h: number; r?: unknown }, x: number, y: number): { u: number; v: number } {
+  const cx = a.x + a.w / 2;
+  const cy = a.y + a.h / 2;
+  const dx = x - cx;
+  const dy = y - cy;
+  let fdx: number;
+  let fdy: number;
+  // frameTransform turns the frame by -r; the point is turned by +r
+  switch (markRot(a)) {
+    case 90:
+      fdx = -dy;
+      fdy = dx;
+      break;
+    case 180:
+      fdx = -dx;
+      fdy = -dy;
+      break;
+    case 270:
+      fdx = dy;
+      fdy = -dx;
+      break;
+    default:
+      fdx = dx;
+      fdy = dy;
+  }
+  const [fx, fy, fw, fh] = frameRect(a);
+  if (!(fw > 0) || !(fh > 0)) return { u: NaN, v: NaN };
+  return { u: (cx + fdx - fx) / fw, v: (cy + fdy - fy) / fh };
+}
+
+/** Most samples along one eraser step tested against an outline. */
+const SWEEP_SAMPLES = 16;
+
+/** Does a disk of radius r swept A → B touch the inside of a shaped piece?
+ *  Samples along the sweep (at most 17, spaced about r apart), each tested at
+ *  itself and r away in x and y: at most 85 point-in-outline tests, each
+ *  reading the outline's points from the decode cache. A sweep far longer
+ *  than 16 r between two pointer samples can step over a sliver thinner than
+ *  its spacing; the next move tests again. */
+function outlineSweep(k: typeof CutOutline, a: Extract<PdfAnnot, { t: "cutout" }>, ax: number, ay: number, bx: number, by: number, r: number): boolean {
+  const len = Math.hypot(bx - ax, by - ay);
+  // a click (A = B) is one sample: five tests, not the same five twice
+  const n = len > 0 ? Math.min(SWEEP_SAMPLES, Math.max(1, Math.ceil(len / Math.max(r, 0.5)))) : 0;
+  const at = (x: number, y: number): boolean => {
+    const { u, v } = cutUnitAt(a, x, y);
+    return k.insideOutline(a.shape, u, v);
+  };
+  for (let i = 0; i <= n; i++) {
+    const t = n > 0 ? i / n : 0;
+    const sx = ax + (bx - ax) * t;
+    const sy = ay + (by - ay) * t;
+    if (at(sx, sy) || at(sx + r, sy) || at(sx - r, sy) || at(sx, sy + r) || at(sx, sy - r)) return true;
+  }
+  return false;
 }
 
 /** The topmost mark under a point, or null, in DRAWING order (drawOrder:

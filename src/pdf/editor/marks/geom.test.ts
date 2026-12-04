@@ -1,5 +1,6 @@
-import { describe, expect, it } from "vitest";
-import type { PdfAnnot, PdfRotation } from "../../../core/types";
+import { afterEach, describe, expect, it } from "vitest";
+import type { CutShape, PdfAnnot, PdfRotation } from "../../../core/types";
+import * as cutOutline from "../../../core/cut-outline";
 import { decodePoints, encodePoints } from "../../../image/strokes";
 import { pageToBox, boxSize } from "../../view/math";
 import { LINE_HEIGHT as EXPORT_LINE_HEIGHT, wrapParagraph } from "../../export/layout";
@@ -37,6 +38,10 @@ import {
   sweepHit,
   topmostAt,
   unionBounds,
+  cutUnitAt,
+  outlineKit,
+  segRectDistance,
+  setOutlineKit,
 } from "./geom";
 import { eraserHits } from "./draw";
 
@@ -399,5 +404,109 @@ describe("straight strokes and the text box's grab band", () => {
     expect(onBoxEdge(box, 200, 148, 4)).toBe(true);
     expect(onBoxEdge(box, 200, 125, 4)).toBe(false);
     expect(onBoxEdge(box, 90, 120, 4)).toBe(false);
+  });
+});
+
+describe("shaped cut-outs: hit on their outline (0.9.7)", () => {
+  // real outline code, as the layer and the tool hand it in
+  const kitOn = (): void => setOutlineKit(cutOutline);
+  afterEach(() => setOutlineKit(null));
+
+  type Piece = Extract<PdfAnnot, { t: "cutout" }>;
+  // the upper-left half of the box: (0,0) (1,0) (0,1)
+  const triangle: CutShape = { k: "polygon", p: cutOutline.encodeOutline(new Float64Array([0, 0, 1, 0, 0, 1]), 3) };
+  const ellipse: CutShape = { k: "ellipse" };
+  const piece = (extra: Partial<Piece> = {}): Piece => ({ id: "c", t: "cutout", x: 100, y: 100, w: 200, h: 100, src: "s", page: 0, cut: [30, 40, 80, 40], ...extra });
+
+  /** Where frame point (u, v) shows on the page: the frame turned by -r about
+   *  the box centre, as SVG's rotate(-r cx cy) does (a matrix, not cutUnitAt's switch). */
+  function shown(a: Piece, u: number, v: number): [number, number] {
+    const [fx, fy, fw, fh] = frameRect(a);
+    const cx = a.x + a.w / 2;
+    const cy = a.y + a.h / 2;
+    const dx = fx + u * fw - cx;
+    const dy = fy + v * fh - cy;
+    const t = (-(a.r ?? 0) * Math.PI) / 180;
+    return [cx + Math.cos(t) * dx - Math.sin(t) * dy, cy + Math.sin(t) * dx + Math.cos(t) * dy];
+  }
+
+  it("cutUnitAt inverts the frame and the content turn for r 0, 90, 180, 270", () => {
+    for (const r of [0, 90, 180, 270] as PdfRotation[]) {
+      // a box that is not square and not at 0; the frame swaps sides for 90 / 270
+      const a = r === 90 || r === 270 ? piece({ x: 150, y: 50, w: 100, h: 200, r }) : piece({ r: r === 0 ? undefined : r });
+      for (const [u, v] of [[0.1, 0.2], [0.9, 0.3], [0.25, 0.85]] as const) {
+        const [x, y] = shown(a, u, v);
+        const got = cutUnitAt(a, x, y);
+        expect(got.u).toBeCloseTo(u, 9);
+        expect(got.v).toBeCloseTo(v, 9);
+      }
+    }
+    const flat = cutUnitAt(piece({ w: 0 }), 100, 150);
+    expect(Number.isNaN(flat.u) && Number.isNaN(flat.v)).toBe(true);
+  });
+
+  it("a click inside a shaped piece's outline hits it; its box corner outside does not", () => {
+    kitOn();
+    const e = piece({ shape: ellipse });
+    expect(sweepHit(e, 200, 150, 200, 150, 4)).toBe(true);
+    // a box corner: outside the ellipse by far more than the click's reach
+    expect(sweepHit(e, 101, 101, 101, 101, 4)).toBe(false);
+    expect(topmostAt([e], 101, 101, 4)).toBeNull();
+    expect(topmostAt([e], 200, 150, 4)).toBe(e);
+    // the triangle: its inside half hits, the other half of the box does not
+    const t = piece({ shape: triangle });
+    expect(sweepHit(t, 120, 110, 120, 110, 1)).toBe(true);
+    expect(sweepHit(t, 280, 190, 280, 190, 1)).toBe(false);
+    // within the click's reach of the edge counts (a point r away is inside)
+    expect(sweepHit(t, 206, 150, 206, 150, 4)).toBe(true);
+  });
+
+  it("a shaped piece turned 90 is hit where its content shows", () => {
+    kitOn();
+    // the triangle's corner (0.1, 0.1) of the frame, turned: page (160, 230)
+    const a = piece({ x: 150, y: 50, w: 100, h: 200, r: 90, shape: triangle });
+    expect(sweepHit(a, 160, 230, 160, 230, 1)).toBe(true);
+    // the frame's (0.9, 0.9) is outside the triangle: page (240, 70)
+    expect(sweepHit(a, 240, 70, 240, 70, 1)).toBe(false);
+  });
+
+  it("the eraser's sweep across an ellipse piece takes it; one beside it does not", () => {
+    kitOn();
+    const e = piece({ shape: ellipse });
+    expect(sweepHit(e, 50, 150, 350, 150, 2)).toBe(true);
+    // through the box's top-left corner, outside the ellipse all along
+    expect(sweepHit(e, 102, 102, 140, 102, 2)).toBe(false);
+    // the same sweep takes a rectangle piece
+    expect(sweepHit(piece(), 102, 102, 140, 102, 2)).toBe(true);
+  });
+
+  it("a click on a shaped piece tests five points, once each", () => {
+    let calls = 0;
+    const insideOutline: typeof cutOutline.insideOutline = (s, u, v) => {
+      calls++;
+      return cutOutline.insideOutline(s, u, v);
+    };
+    setOutlineKit({ ...cutOutline, insideOutline } as typeof cutOutline);
+    // a box corner outside the ellipse: every point is tested, none hits
+    expect(sweepHit(piece({ shape: ellipse }), 101, 101, 101, 101, 4)).toBe(false);
+    expect(calls).toBe(5);
+  });
+
+  it("without the outline kit a shaped piece is hit on its box (as 0.9.6)", () => {
+    const e = piece({ shape: ellipse });
+    expect(outlineKit()).toBeNull();
+    expect(sweepHit(e, 101, 101, 101, 101, 4)).toBe(true);
+    expect(sweepHit(e, 102, 102, 140, 102, 2)).toBe(true);
+  });
+
+  it("a rectangle piece is hit exactly as before", () => {
+    kitOn();
+    const a = piece({ r: 90, x: 150, y: 50, w: 100, h: 200 });
+    for (let x = 130; x <= 270; x += 7) {
+      for (let y = 30; y <= 270; y += 11) {
+        const r = (x + y) % 3;
+        expect(sweepHit(a, x, y, x + 5, y - 3, r)).toBe(segRectDistance(x, y, x + 5, y - 3, [a.x, a.y, a.w, a.h]) <= r);
+      }
+    }
   });
 });
