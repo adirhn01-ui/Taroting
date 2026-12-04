@@ -145,7 +145,7 @@ export async function runAutotest(fixturesDir: string): Promise<void> {
     errors.push(`unhandledrejection: ${r?.stack ?? String(e.reason)}`);
   });
 
-  // Set once by the 120 s hard timeout and never cleared. From then on the
+  // Set once by the hard timeout (RUN_CAP_S) and never cleared. From then on the
   // report says done (the run is over as far as anyone polling it is
   // concerned) and failed, whatever a block still running writes afterwards:
   // a late `write(false)` used to flip `done` back to false, and a late result
@@ -309,16 +309,20 @@ export async function runAutotest(fixturesDir: string): Promise<void> {
     await write(false);
   };
 
+  // The whole run's cap. It was 120 s while the suite took about 95 s; with
+  // the 0.9.7 sets a run on a busy machine came within seconds of it, and a
+  // cap that a healthy run can reach reports a hang that is not one.
+  const RUN_CAP_S = 180;
   const hardTimeout = setTimeout(() => {
     timedOut = true;
     const running = results.filter((r) => r.detail === "…running").map((r) => r.name);
     results.push({
       name: "overall",
       pass: false,
-      detail: `timed out after 120s${running.length ? ` (still running: ${running.join(", ")})` : ""}`,
+      detail: `timed out after ${RUN_CAP_S}s${running.length ? ` (still running: ${running.join(", ")})` : ""}`,
     });
     void finish();
-  }, 120_000);
+  }, RUN_CAP_S * 1000);
 
   try {
     await write(false); // mark the run as started
@@ -366,7 +370,7 @@ export async function runAutotest(fixturesDir: string): Promise<void> {
         document.querySelector(".editor:not(.imged)") !== null &&
         document.querySelector(".preview__canvas") !== null,
       // Tighter than the first mount: the media are warm in the cache by now,
-      // and the whole run shares one 120 s budget.
+      // and the whole run shares one time budget.
       remount: async () => {
         await mountMainEditor(10_000, 15_000);
         // The first mount's graph was running by the blocks after it (the
@@ -4022,7 +4026,7 @@ export async function runAutotest(fixturesDir: string): Promise<void> {
           // mountEditor awaits only loadProject and media.init() (a listener
           // registration) before it paints — ensureAll runs in the background —
           // so this should land in well under a second. Kept tight on purpose:
-          // the whole run shares one 120s budget, and a generous wait here would
+          // the whole run shares one time budget, and a generous wait here would
           // spend it on the one path where nothing is going to arrive anyway.
           15_000,
           "the editor to re-mount",
