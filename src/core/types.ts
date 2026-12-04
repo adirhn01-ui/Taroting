@@ -428,6 +428,12 @@ export interface ProjectFile {
    *  edited orphan (a crash skipped the keep/discard prompt) for Home to offer
    *  back, while untouched ones are still cleared. */
   tempEdited?: true;
+  /** (0.9.7) The Elements shelf, oldest first, at most ELEMENTS_MAX. PDF
+   *  projects hold only `t: "pdf"` entries, image projects only
+   *  `t: "photo"`; video projects never write it (and leave one they find
+   *  untouched). Absent = no elements; never written as []. An older
+   *  Taroting ignores it and keeps it on save. */
+  elements?: ProjectElement[];
 }
 
 /* ---------------------------------------------------------------------------
@@ -595,6 +601,67 @@ export type CutShape = { k: "ellipse" } | { k: "polygon"; p: string } | { k: "la
 /** [x, y, w, h] in the cut's own space: source page points (PDF) or a
  *  photo layer's own source px (image). */
 export type CutBox = [number, number, number, number];
+
+/** (0.9.7) The most elements one project keeps. */
+export const ELEMENTS_MAX = 100;
+
+/** (0.9.7) A piece kept on the Elements shelf of a PDF project: the part
+ *  `cut` of page `page` (0-based) of source `src`, in that page's space
+ *  (PDF points, unrotated, origin top-left, as PdfCutout.cut), cut to
+ *  `shape` (absent = the rectangle). `rot` = the DISPLAY turn of the page it
+ *  was cut on (source /Rotate + PdfPage.rotate), absent = 0, so a placement
+ *  on a page turned differently is turned by the difference. */
+export interface PdfElement {
+  id: string;
+  t: "pdf";
+  src: string;
+  page: number;
+  cut: [number, number, number, number];
+  shape?: CutShape;
+  rot?: PdfRotation;
+}
+
+/** (0.9.7) A piece kept on the Elements shelf of an image project. No
+ *  pixels: the photo FILE (as a photo layer's MediaRef names it), its
+ *  adjustments, the cut's box and outline in the file's own px (as
+ *  ClipPiece), the window it showed when it was cut (absent = box ∩ the
+ *  picture), and the size and turn it had on the canvas. */
+export interface PhotoElement {
+  id: string;
+  t: "photo";
+  media: ElementMedia;
+  adjust?: ClipAdjust;
+  box: CutBox;
+  shape?: CutShape;
+  win?: ClipCrop;
+  look: ElementLook;
+}
+
+/** The file identity of a photo element: a subset of MediaRef. An element
+ *  keeps its own copy because an image project drops a MediaRef no layer
+ *  uses. */
+export interface ElementMedia {
+  path: string;
+  size: number;
+  mtimeMs: number;
+  width: number;
+  height: number;
+  oriented?: true;
+  noAutorotate?: true;
+}
+
+/** How a photo element was drawn: ClipTransform's scale (canvas px per
+ *  source px in the image editor, `geom.ts` layerToCanvas), the squish `sy`
+ *  (absent = 1), the quarter turn and the flips. */
+export interface ElementLook {
+  scale: number;
+  sy?: number;
+  rotate: 0 | 90 | 180 | 270;
+  flipH?: true;
+  flipV?: true;
+}
+
+export type ProjectElement = PdfElement | PhotoElement;
 
 /** A typed form value: text / choice (selected export values) / checkbox or
  *  radio (on = true). Keyed per SOURCE by the pdf.js annotation id of the

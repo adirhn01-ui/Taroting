@@ -19,6 +19,13 @@ const SETS: readonly (() => Promise<BlockSet>)[] = [
   () => import("./autotest-v097-image-panels"),
   () => import("./autotest-v097-pdf-tool"),
   () => import("./autotest-v097-image-tool"),
+  // Elements
+  () => import("./autotest-v097-elements-core"),
+  () => import("./autotest-v097-elements-sanitize"),
+  () => import("./autotest-v097-elements-shelf"),
+  () => import("./autotest-v097-elements-pdf"),
+  () => import("./autotest-v097-elements-image"),
+  () => import("./autotest-v097-elements-guards"),
 ];
 
 export async function runV097Blocks(ctx: Wave1Ctx): Promise<void> {
