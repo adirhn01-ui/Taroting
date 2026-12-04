@@ -1541,4 +1541,23 @@ describe("a source with fewer pages than a cut-out reads", () => {
     expect(h.toasts).toEqual(["info:1 cut-out came from a page that isn't in the PDF any more and was removed."]);
     await m.handle.dispose();
   });
+
+  it("when no page can go either, Continue says that and names the removed piece in ONE notice", async () => {
+    h.files.set("C:/docs/report.pdf", { pages: 1 });
+    const base = project();
+    // only source pages 2 and 3 are used: both are past the end of the one-page file
+    const late = { ...base, pdf: { ...base.pdf!, pages: base.pdf!.pages.slice(1) } };
+    const m = await mount(withCut(late, 2));
+    const ids = pageIds(m.session.project);
+    expect(ids).toHaveLength(2);
+    doc.body.querySelector(".pdfed-sources")!.querySelector("[data-continue]")!.click();
+    await flush();
+    // a project keeps at least one page, so none could go; the piece still did
+    expect(pageIds(m.session.project)).toEqual(ids);
+    expect(m.session.project.pdf!.annots[ids[0]!]!.map((a) => a.id)).toEqual(["w"]);
+    expect(h.toasts).toEqual([
+      "refuse:None of this project's pages are in its PDFs any more. 1 cut-out came from a page that isn't in the PDF any more and was removed.",
+    ]);
+    await m.handle.dispose();
+  });
 });

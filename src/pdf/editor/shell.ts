@@ -1235,8 +1235,9 @@ function mount(
     const cuts = cutoutsPastEnd(paged, (id) => docs.get(id)?.numPages ?? null);
     const next = cuts.length > 0 ? removeAnnots(paged, cuts) : paged;
     if (next !== p) session.commit(() => next);
-    if (pagesRefused) toast.refuse("None of this project's pages are in its PDFs any more.");
+    // ONE notice for everything that happened: two at once hide each other
     const said: string[] = [];
+    if (pagesRefused) said.push("None of this project's pages are in its PDFs any more.");
     const n = gone.length;
     if (n > 0 && !pagesRefused) said.push(`${n} ${n === 1 ? "page wasn't" : "pages weren't"} in the PDF any more and ${n === 1 ? "was" : "were"} removed.`);
     const c = cuts.length;
@@ -1247,7 +1248,10 @@ function mount(
           : `${c} cut-outs came from pages that aren't in the PDF any more and were removed.`,
       );
     }
-    if (said.length > 0) toast.info(said.join(" "));
+    if (said.length === 0) return;
+    // a refusal when no page could go, whatever else was removed with it
+    if (pagesRefused) toast.refuse(said.join(" "));
+    else toast.info(said.join(" "));
   }
   const sourcesAsked = settle();
   if (issues.length > 0) {
