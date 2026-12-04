@@ -941,6 +941,19 @@ describe("sanitizeProject", () => {
     expect(sanitizeProject(p)).toBe(p);
   });
 
+  it("a video project keeps an elements key untouched", () => {
+    // Only the PDF and image editors read the shelf; a video project leaves
+    // one it finds exactly as it is, healthy or repaired, so a later version
+    // that writes one there loses nothing through this one.
+    const { p, clipId } = baseProject();
+    const elements = [{ id: "e1", t: "pdf", src: "s9", page: 4, cut: [1, 2, 3, 4], extra: "kept" }, "not even an element"];
+    const withShelf = { ...p, elements } as unknown as ProjectFile;
+    expect(sanitizeProject(withShelf)).toBe(withShelf);
+    const repaired = sanitizeProject(updateClip(withShelf, clipId, { speed: 0 }));
+    expect(repaired).not.toBe(withShelf);
+    expect((repaired as { elements?: unknown }).elements).toBe(elements);
+  });
+
   /* ---- speed: the confirmed bug, and the shape of the fix ---- */
 
   it("normalises a speed that cannot divide, exactly as de_speed does", () => {

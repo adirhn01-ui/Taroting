@@ -16,6 +16,7 @@ import type {
   FontFamily,
   MediaRef,
   PdfAnnot,
+  PdfElement,
   PdfExportPreset,
   PdfFormValue,
   PdfMeta,
@@ -27,7 +28,7 @@ import type {
   Timeline,
   Track,
 } from "./types";
-import { PDF_MAX_ANNOTS_PER_PAGE, PDF_MAX_PAGES, PDF_TEXT_MAX_RUNS } from "./types";
+import { ELEMENTS_MAX, PDF_MAX_ANNOTS_PER_PAGE, PDF_MAX_PAGES, PDF_TEXT_MAX_RUNS } from "./types";
 import { isFontId } from "./font-id";
 import { normalizeRuns, type PdfRunBase } from "./pdf-runs";
 import { cleanShapeLook, optOpacity } from "./shape-look";
@@ -673,6 +674,83 @@ export function sanitizePdfMeta(raw: unknown, media: readonly MediaRef[] = []): 
   return meta;
 }
 
+/**
+ * The Elements shelf of a PDF project (0.9.7), untrusted → fresh entries
+ * oldest first, or undefined (the key is left out). `sources` = the CLEANED
+ * source records by id; `budget` = the outline points the project's marks
+ * left over. Rules (any failure drops that entry alone, never repairs it into
+ * something else):
+ *  - an array, else undefined; only its last ELEMENTS_MAX entries are read,
+ *    so a crafted million-entry list costs one slice
+ *  - walked NEWEST first: of two equal ids the newer is kept, and the budget
+ *    goes to the newest outlines, so the oldest are the first to load as
+ *    their box (they are also the first a full shelf pushes out)
+ *  - `id` passes `isPdfId`; `t` is "pdf" (an image project's "photo" entry
+ *    never survives here); `src` names a kept source and `page` is within
+ *    its recorded count; `cut` per `cutRectOf`; `shape` per `cleanCutShape`
+ *    within what is left of the budget (a bad or over-budget outline is left
+ *    out: the element becomes its rectangle); `rot` 90/180/270 else absent
+ *  - any other key is not copied
+ */
+export function sanitizePdfElements(
+  raw: unknown,
+  sources: ReadonlyMap<string, PdfSource>,
+  budget: number,
+): PdfElement[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const tail = (raw as unknown[]).slice(-ELEMENTS_MAX);
+  const ids = new Set<string>();
+  const newestFirst: PdfElement[] = [];
+  let left = budget;
+  for (let i = tail.length - 1; i >= 0; i--) {
+    const e = tail[i];
+    if (!isRecord(e)) continue;
+    const { id, src } = e;
+    if (!isPdfId(id) || ids.has(id) || e.t !== "pdf" || !isPdfId(src)) continue;
+    const source = sources.get(src);
+    if (!source || !isCount(e.page, 0, source.pages - 1)) continue;
+    const cut = cutRectOf(e.cut);
+    if (!cut) continue;
+    const shape = cleanCutShape(e.shape, left);
+    left -= cutShapePoints(shape);
+    const rot = markTurnOf(e.rot);
+    ids.add(id);
+    newestFirst.push({
+      id,
+      t: "pdf",
+      src,
+      page: e.page,
+      cut,
+      ...(shape === undefined ? {} : { shape }),
+      ...(rot === null ? {} : { rot }),
+    });
+  }
+  return newestFirst.length > 0 ? newestFirst.reverse() : undefined;
+}
+
+const PDF_ELEMENT_KEYS: ReadonlySet<string> = new Set(["id", "t", "src", "page", "cut", "shape", "rot"]);
+
+/** A stored element against its cleaned form, by value: the scalars by `===`,
+ *  `cut` number by number, the outline by `sameCutShape`, and no key loading
+ *  would not copy. (A fresh object is never the stored one, so `!==` would
+ *  call every element changed.) */
+function samePdfElementData(was: Record<string, unknown>, now: PdfElement): boolean {
+  for (const k of Object.keys(was)) if (!PDF_ELEMENT_KEYS.has(k)) return false;
+  if (was.id !== now.id || was.t !== now.t || was.src !== now.src || was.page !== now.page || was.rot !== now.rot) return false;
+  const cut = was.cut as unknown[];
+  if (!now.cut.every((v, i) => cut[i] === v)) return false;
+  return sameCutShape(was.shape as CutShape | undefined, now.shape);
+}
+
+/** Outline points the cleaned cut-outs and fills of a document hold. */
+function markShapePoints(annots: Readonly<Record<string, readonly PdfAnnot[]>>): number {
+  let n = 0;
+  for (const key of Object.keys(annots)) {
+    for (const a of annots[key]!) if (a.t === "cutout" || a.t === "cutfill") n += cutShapePoints(a.shape);
+  }
+  return n;
+}
+
 /** The timeline every PDF project carries: no time, no clips — the shape is
  *  shared with video projects and the Rust loader types it. 1920×1080 at 30/1
  *  so the video canvas rule (even, 16..8192) holds unchanged: no PDF branch
@@ -722,7 +800,8 @@ function isPdfImageMedia(m: unknown): m is MediaRef {
 /** The PDF branch of `sanitizeProject`: media → only real stills on disk
  *  (unique ids), `pdf` → `sanitizePdfMeta` (throws when no page survives),
  *  timeline → kept when already the empty one, else `emptyPdfTimeline()`,
- *  `tempEdited` → the same rule as every project. Always a new object. */
+ *  `tempEdited` → the same rule as every project, `elements` (only when the
+ *  key is there) → `sanitizePdfElements`. Always a new object. */
 function sanitizePdfProject(p: ProjectFile): ProjectFile {
   const rawMedia: unknown = (p as { media?: unknown }).media;
   const media: MediaRef[] = [];
@@ -739,6 +818,16 @@ function sanitizePdfProject(p: ProjectFile): ProjectFile {
   const out: ProjectFile = { ...p, media, timeline, pdf };
   if ("tempEdited" in p && (p as { tempEdited?: unknown }).tempEdited !== true) {
     delete out.tempEdited;
+  }
+  // The shelf (0.9.7) spends what the marks left of the outline budget, so a
+  // piece never loses its outline to an element. A project without the key
+  // pays this one test and keeps exactly the graph it always had.
+  const rawElements = (p as { elements?: unknown }).elements;
+  if (rawElements !== undefined) {
+    const sources = new Map(pdf.sources.map((s) => [s.id, s] as const));
+    const elements = sanitizePdfElements(rawElements, sources, CUT_SHAPE_TOTAL_POINTS - markShapePoints(pdf.annots));
+    if (elements !== undefined) out.elements = elements;
+    else delete out.elements;
   }
   return out;
 }
@@ -817,6 +906,25 @@ export function checkPdfInvariants(p: ProjectFile): string[] {
       }
       if (annotIds.has(a.id)) errors.push(`mark ${a.id}: duplicate id`);
       annotIds.add(a.id);
+    }
+  }
+  // the shelf (0.9.7): absent, or 1..ELEMENTS_MAX entries with unique ids,
+  // each exactly what loading keeps (an outline is compared by value)
+  const elements: unknown = (p as { elements?: unknown }).elements;
+  if (elements !== undefined) {
+    if (!Array.isArray(elements) || elements.length < 1 || elements.length > ELEMENTS_MAX) {
+      errors.push(`elements: not a list of 1 to ${ELEMENTS_MAX}`);
+    } else {
+      const elementIds = new Set<string>();
+      for (const e of elements as unknown[]) {
+        const id = isRecord(e) ? String(e.id) : String(e);
+        if (elementIds.has(id)) errors.push(`element ${id}: duplicate id`);
+        elementIds.add(id);
+        const clean = sanitizePdfElements([e], sources, Infinity)?.[0];
+        if (clean === undefined || !samePdfElementData(e as Record<string, unknown>, clean)) {
+          errors.push(`element ${id}: invalid`);
+        }
+      }
     }
   }
   for (const key of Object.keys(pdf.forms)) {

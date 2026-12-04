@@ -1285,7 +1285,8 @@ export function nextMissingSet(set: ReadonlySet<string>, checked: readonly Media
 }
 
 /** Drop sources no page and no cut-out uses, with their form values. Refused
- *  when every source is in use. */
+ *  when every source is in use. Also count `project.elements` sources before
+ *  wiring this up: a kept piece still reads its source after its page goes. */
 export function dropUnusedSources(p: ProjectFile): ProjectFile {
   const pdf = pdfOf(p);
   if (!pdf) return p;

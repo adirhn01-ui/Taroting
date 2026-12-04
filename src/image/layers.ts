@@ -21,16 +21,19 @@ import type {
   ClipTransform,
   CutBox,
   CutShape,
+  ElementLook,
+  ElementMedia,
   Generator,
   ImageExportPreset,
   ImageMeta,
   MediaInfo,
   MediaRef,
+  PhotoElement,
   ProjectFile,
   Stroke,
   Track,
 } from "../core/types";
-import { STROKE_CHUNK } from "../core/types";
+import { ELEMENTS_MAX, STROKE_CHUNK } from "../core/types";
 import { clampImageCanvas, defaultAudio, defaultTransform, uid } from "../core/project";
 import { DEFAULT_FONT, isFontId, isLegacyFont } from "../core/font-id";
 import { textLabel } from "../core/media-name";
@@ -1300,6 +1303,162 @@ function dropDanglingHoles(tracks: Track[]): Track[] {
   return out ?? tracks;
 }
 
+/* ---- the Elements shelf (0.9.7) ---- */
+
+/** An element id: what `uid()` produces. Written out here rather than taken
+ *  from the PDF sanitizer, which loads only with a PDF project. The three
+ *  keys that can rewrite a prototype are refused. */
+const ELEMENT_ID = /^[A-Za-z0-9_-]{1,64}$/;
+const RESERVED_IDS: ReadonlySet<string> = new Set(["__proto__", "constructor", "prototype"]);
+/** Longest path Windows can name (the \\?\ form). */
+const ELEMENT_PATH_MAX = 32_767;
+const PATH_CONTROL = /[\u0000-\u001f\u007f]/;
+/** A scheme of two or more characters followed by `//`: a URL, never a file
+ *  (a drive letter is one character). */
+const PATH_URL = /^[a-z][a-z0-9+.-]+:\/\//i;
+const ELEMENT_SIDE_MAX = 65_535;
+
+const isStampValue = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v) && v >= 0;
+const isPictureSide = (v: unknown): v is number =>
+  typeof v === "number" && Number.isInteger(v) && v >= 1 && v <= ELEMENT_SIDE_MAX;
+
+/** The photo file an element names, or null (the element is dropped). Only
+ *  the identity fields are copied; the flags only as a literal `true`. */
+function cleanElementMedia(raw: unknown): ElementMedia | null {
+  if (!isObject(raw)) return null;
+  const { path, size, mtimeMs, width, height } = raw;
+  // the length first, so a crafted huge string is refused before a regex walks it
+  if (typeof path !== "string" || path.length < 1 || path.length > ELEMENT_PATH_MAX) return null;
+  if (PATH_CONTROL.test(path) || PATH_URL.test(path)) return null;
+  if (!isStampValue(size) || !isStampValue(mtimeMs) || !isPictureSide(width) || !isPictureSide(height)) return null;
+  const m: ElementMedia = { path, size, mtimeMs, width, height };
+  if (raw.oriented === true) m.oriented = true;
+  if (raw.noAutorotate === true) m.noAutorotate = true;
+  return m;
+}
+
+/** The window an element showed: four finite numbers with a positive size,
+ *  clipped to the box and to the picture; nothing left, or not a window →
+ *  undefined (the default, box ∩ picture, is used). */
+function cleanElementWindow(raw: unknown, box: CutBox, m: ElementMedia): ClipCrop | undefined {
+  if (!isObject(raw)) return undefined;
+  const { x, y, w, h } = raw;
+  const num = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
+  if (!num(x) || !num(y) || !num(w) || !num(h) || !(w > 0) || !(h > 0)) return undefined;
+  const x0 = Math.max(x, box[0], 0);
+  const y0 = Math.max(y, box[1], 0);
+  const x1 = Math.min(x + w, box[0] + box[2], m.width);
+  const y1 = Math.min(y + h, box[1] + box[3], m.height);
+  return x1 > x0 && y1 > y0 ? { x: x0, y: y0, w: x1 - x0, h: y1 - y0 } : undefined;
+}
+
+/** How the piece was drawn, or null (the element is dropped): a scale inside
+ *  IMAGE_SCALE_GUARD, the squish by the layer transform's rule, a quarter turn
+ *  (anything else reads as 0) and the flips only as a literal `true`. */
+function cleanElementLook(raw: unknown): ElementLook | null {
+  if (!isObject(raw)) return null;
+  const scale = raw.scale;
+  if (typeof scale !== "number" || !Number.isFinite(scale)) return null;
+  if (!(scale > 0 && scale >= IMAGE_SCALE_GUARD.min && scale <= IMAGE_SCALE_GUARD.max)) return null;
+  const r = raw.rotate;
+  const look: ElementLook = { scale, rotate: r === 90 || r === 180 || r === 270 ? r : 0 };
+  const sy = raw.sy;
+  if (
+    typeof sy === "number" &&
+    Number.isFinite(sy) &&
+    Math.abs(sy - 1) > 1e-9 &&
+    scale * sy >= IMAGE_SCALE_GUARD.min &&
+    scale * sy <= IMAGE_SCALE_GUARD.max
+  ) {
+    look.sy = sy;
+  }
+  if (raw.flipH === true) look.flipH = true;
+  if (raw.flipV === true) look.flipV = true;
+  return look;
+}
+
+/** Plain JSON data equal by value (key order aside). */
+function sameData(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (typeof a !== "object" || typeof b !== "object" || a === null || b === null) return false;
+  if (Array.isArray(a) !== Array.isArray(b)) return false;
+  const ka = Object.keys(a);
+  const kb = Object.keys(b);
+  if (ka.length !== kb.length) return false;
+  const ra = a as Record<string, unknown>;
+  const rb = b as Record<string, unknown>;
+  for (const k of ka) if (!Object.prototype.hasOwnProperty.call(rb, k) || !sameData(ra[k], rb[k])) return false;
+  return true;
+}
+
+/**
+ * The Elements shelf of an image project, untrusted → entries oldest first,
+ * or undefined (the key is left out). `budget` = the outline points the
+ * layers left over. Only the last ELEMENTS_MAX entries are read, walked
+ * NEWEST first (of two equal ids the newer is kept; the newest outlines get
+ * the budget, so the oldest are the first to load as their box). An entry is
+ * dropped, never repaired into another, when its id, kind ("photo" only),
+ * file, box or look cannot be used; a bad adjustment, outline or window is
+ * left out alone. Hands back the SAME array when every entry was already
+ * clean, so a clean project is not rewritten at load.
+ */
+export function cleanPhotoElements(raw: unknown, budget: number): PhotoElement[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const all = raw as unknown[];
+  const tail = all.length > ELEMENTS_MAX ? all.slice(-ELEMENTS_MAX) : all;
+  const ids = new Set<string>();
+  const newestFirst: PhotoElement[] = [];
+  let same = tail === all;
+  let left = budget;
+  for (let i = tail.length - 1; i >= 0; i--) {
+    const e = tail[i];
+    const kept = isObject(e) ? cleanPhotoElement(e, ids, left) : null;
+    if (kept === null) {
+      same = false;
+      continue;
+    }
+    left -= cutShapePoints(kept.shape);
+    ids.add(kept.id);
+    newestFirst.push(kept);
+    if (same && !sameData(e, kept)) same = false;
+  }
+  if (newestFirst.length === 0) return undefined;
+  return same ? (all as PhotoElement[]) : newestFirst.reverse();
+}
+
+function cleanPhotoElement(e: Record<string, unknown>, ids: ReadonlySet<string>, budget: number): PhotoElement | null {
+  const id = e.id;
+  if (typeof id !== "string" || !ELEMENT_ID.test(id) || RESERVED_IDS.has(id) || ids.has(id)) return null;
+  if (e.t !== "photo") return null;
+  const media = cleanElementMedia(e.media);
+  if (media === null) return null;
+  const rawBox = cleanCutBox(e.box);
+  if (rawBox === null) return null;
+  const look = cleanElementLook(e.look);
+  if (look === null) return null;
+  const box: CutBox = [rawBox[0], rawBox[1], rawBox[2], rawBox[3]];
+  const out: PhotoElement = { id, t: "photo", media, box, look };
+  const adjust = e.adjust === undefined ? undefined : sanitizeAdjust(e.adjust);
+  if (adjust !== undefined) out.adjust = adjust;
+  const shape = cleanCutShape(e.shape, budget);
+  if (shape !== undefined) out.shape = shape;
+  const win = cleanElementWindow(e.win, box, media);
+  if (win !== undefined) out.win = win;
+  return out;
+}
+
+/** Outline points the cleaned layers hold (every piece and every spot). */
+function layerShapePoints(tracks: readonly Track[]): number {
+  let n = 0;
+  for (const t of tracks) {
+    const c = t.clips[0];
+    if (c === undefined) continue;
+    n += cutShapePoints(c.piece?.shape);
+    if (c.holes !== undefined) for (const h of c.holes) n += cutShapePoints(h.shape);
+  }
+  return n;
+}
+
 /** Every stroke of a raw `chunks` value through `validateStroke`. Chunks that
  *  lost or repaired a stroke are rebuilt (split to STROKE_CHUNK if a crafted
  *  one is longer); untouched chunks are kept by reference; empty ones go.
@@ -1437,7 +1596,9 @@ function cleanImageMeta(raw: unknown): ImageMeta {
  * - every stroke goes through `validateStroke`, and the totals are held to the
  *   crafted-file caps (the numbers `image_rules.rs` refuses on save);
  * - `image.background` / `image.export` are normalized; the canvas is an
- *   integer in [1, 65535].
+ *   integer in [1, 65535];
+ * - `elements` (only when the key is there) through `cleanPhotoElements`,
+ *   after the layers, spending what they left of the outline budget.
  *
  * `notes` lists only what a user could miss — content that was removed — and
  * is what makes the editor tell them; silent repairs (a colour spelled
@@ -1559,6 +1720,16 @@ export function validateImageProject(p: ProjectFile): ImageValidation {
     changed = true;
   }
 
+  // The Elements shelf (0.9.7) spends what the cleaned layers left of the
+  // outline budget, so a layer never loses its outline to an element. A
+  // project without the key pays this one read.
+  const rawElements = (p as { elements?: unknown }).elements;
+  let elements: PhotoElement[] | undefined;
+  if (rawElements !== undefined) {
+    elements = cleanPhotoElements(rawElements, CUT_SHAPE_TOTAL_POINTS - layerShapePoints(tracks));
+    if (elements !== rawElements) changed = true;
+  }
+
   // Media: the layers' own, in file order, then the copies; orphans dropped.
   const media: MediaRef[] = [];
   const seen = new Set<string>();
@@ -1610,10 +1781,10 @@ export function validateImageProject(p: ProjectFile): ImageValidation {
   // keeps exactly the shape it always had.
   const extra = shortenedTexts > 0 ? { shortenedTexts } : {};
   if (!changed) return { project: p, droppedStrokes, notes, ...extra };
-  return {
-    project: { ...p, media, image, timeline: { ...tl, width, height, tracks } },
-    droppedStrokes,
-    notes,
-    ...extra,
-  };
+  const project: ProjectFile = { ...p, media, image, timeline: { ...tl, width, height, tracks } };
+  if (rawElements !== undefined) {
+    if (elements !== undefined) project.elements = elements;
+    else delete project.elements;
+  }
+  return { project, droppedStrokes, notes, ...extra };
 }

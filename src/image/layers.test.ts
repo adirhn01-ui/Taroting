@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { Clip, ClipHole, ClipTransform, CutBox, CutShape, MediaInfo, MediaRef, ProjectFile, Stroke, Track } from "../core/types";
 import { createBlankImageProject, createPhotoImageProject, createPhotosImageProject } from "../core/image-project";
 import { checkInvariants, defaultAudio } from "../core/project";
+import { ELEMENTS_MAX } from "../core/types";
 import { encodePoints, strokeCount } from "./strokes";
 import { layerCorners, layerToCanvas } from "./geom";
 import {
@@ -12,6 +13,7 @@ import {
   appendStrokeTo,
   cleanClip,
   cleanCutBox,
+  cleanPhotoElements,
   cropImage,
   drawingTarget,
   duplicateLayer,
@@ -1122,5 +1124,209 @@ describe("Cut out in the layer model", () => {
     clean(p);
     // An empty spot list is not written.
     expect("holes" in layerClip("m", tf(), { holes: [] })).toBe(false);
+  });
+});
+
+describe("the Elements shelf of an image project on load (0.9.7)", () => {
+  /** An outline of `n` points in the stored form, values differing on both axes. */
+  const outline = (n: number, k: "polygon" | "lasso" = "lasso"): Extract<CutShape, { p: string }> => {
+    const b = new Uint8Array(n * 4);
+    const dv = new DataView(b.buffer);
+    for (let i = 0; i < n; i++) {
+      dv.setUint16(i * 4, (i * 997 + 11) % 65536, true);
+      dv.setUint16(i * 4 + 2, (i * 313 + 7) % 65536, true);
+    }
+    let s = "";
+    for (const x of b) s += String.fromCharCode(x);
+    return { k, p: btoa(s) };
+  };
+  const ADJ = { exposure: 0, brightness: 20, contrast: 0, highlights: 0, shadows: 0, saturation: -30, hue: 45, warmth: 0, tint: 0 };
+  /** A clean element of a 400×300 photo: a box that is not square and not at
+   *  the origin, a window narrower than it, a squished, turned, flipped look. */
+  const el = (over: Record<string, unknown> = {}): Record<string, unknown> => ({
+    id: "e1",
+    t: "photo",
+    media: { path: "C:\\pics\\Cat on mat.jpg", size: 4321, mtimeMs: 7, width: 400, height: 300, oriented: true },
+    adjust: ADJ,
+    box: [30.5, 40, 120, 70],
+    shape: outline(9),
+    win: { x: 30.5, y: 40, w: 120, h: 60 },
+    look: { scale: 0.75, sy: 1.5, rotate: 90, flipH: true },
+    ...over,
+  });
+  const media = (over: Record<string, unknown>) => ({ ...(el().media as object), ...over });
+  const look = (over: Record<string, unknown>) => ({ ...(el().look as object), ...over });
+  /** One photo layer on a 641×361 canvas, as a file hands it over. */
+  const withElements = (elements: unknown, p: ProjectFile = addPhotoLayer(blank(), photo(400, 300)).project): ProjectFile =>
+    JSON.parse(JSON.stringify({ ...p, elements })) as ProjectFile;
+  const load = (elements: unknown, p?: ProjectFile): ProjectFile => validateImageProject(withElements(elements, p)).project;
+  const idsOf = (p: ProjectFile): string[] | undefined => p.elements?.map((e) => e.id);
+
+  it("validateImageProject returns the same project for a clean photo element", () => {
+    const raw = withElements([el(), el({ id: "e2", adjust: undefined, shape: { k: "ellipse" }, win: undefined, look: { scale: 2, rotate: 0 } })]);
+    const r = validateImageProject(raw);
+    expect(r.project).toBe(raw);
+    expect(r.project.elements).toBe(raw.elements);
+    // without the key: the same object, and no key appears
+    const plain = withElements(undefined);
+    expect(validateImageProject(plain).project).toBe(plain);
+    expect("elements" in validateImageProject(plain).project).toBe(false);
+  });
+
+  it("a repair elsewhere in the project carries a clean shelf over by reference", () => {
+    const raw = withElements([el()]);
+    raw.image = { background: "#ABC" } as ProjectFile["image"];
+    const r = validateImageProject(raw);
+    expect(r.project).not.toBe(raw);
+    expect(r.project.elements).toBe(raw.elements);
+  });
+
+  it.each([
+    ["a pdf entry", el({ t: "pdf" })],
+    ["an empty path", el({ media: media({ path: "" }) })],
+    ["a control character in the path", el({ media: media({ path: "C:\\pics\\a\u0007.jpg" }) })],
+    ["a URL path", el({ media: media({ path: "https://example.com/a.jpg" }) })],
+    ["a path past the longest Windows name", el({ media: media({ path: "C:\\" + "a".repeat(32_766) }) })],
+    ["zero width", el({ media: media({ width: 0 }) })],
+    ["a width that is not whole", el({ media: media({ width: 400.5 }) })],
+    ["a height past 65535", el({ media: media({ height: 65_536 }) })],
+    ["a negative size", el({ media: media({ size: -1 }) })],
+    ["no mtime", el({ media: media({ mtimeMs: undefined }) })],
+    ["no media", el({ media: undefined })],
+    ["a bad box", el({ box: [30.5, 40, 0, 70] })],
+    ["a box of 3", el({ box: [30.5, 40, 120] })],
+    ["a bad id", el({ id: "e 1" })],
+    ["a reserved id", el({ id: "constructor" })],
+    ["no look", el({ look: undefined })],
+    ["a scale of 0", el({ look: look({ scale: 0 }) })],
+    ["a non-record", 7],
+  ])("photo elements: drops %s", (_why, bad) => {
+    const r = validateImageProject(withElements([el({ id: "ok" }), bad]));
+    expect(idsOf(r.project)).toEqual(["ok"]);
+    expect(r.project.elements![0]).toStrictEqual(el({ id: "ok" }));
+    // nothing usable: the key goes, and the fix is written back
+    const only = validateImageProject(withElements([bad]));
+    expect(only.project).not.toBe(withElements([bad]));
+    expect("elements" in only.project).toBe(false);
+  });
+
+  it("photo elements: a list that is not an array, or empty, leaves no key", () => {
+    for (const raw of [{ 0: el() }, "x", null, []]) expect("elements" in load(raw)).toBe(false);
+  });
+
+  it("photo elements: of two equal ids the newer is kept; the newest 100 are read", () => {
+    const out = load([el({ look: look({ scale: 3 }) }), el({ id: "e2" }), el({ look: look({ scale: 4 }) })]);
+    expect(idsOf(out)).toEqual(["e2", "e1"]);
+    expect(out.elements![1]).toMatchObject({ look: { scale: 4 } });
+    const many = Array.from({ length: 1000 }, (_, i) => el({ id: `e${i}` }));
+    expect(idsOf(load(many))).toEqual(many.slice(-ELEMENTS_MAX).map((e) => e.id));
+    // the last 100 unusable: nothing before them is read
+    expect("elements" in load([...many.slice(0, 900), ...Array.from({ length: 100 }, () => null)])).toBe(false);
+  });
+
+  it("photo elements: a bad adjustment, outline or flag is left out alone, unknown keys are not copied", () => {
+    const out = load([
+      el({ adjust: { exposure: 0, brightness: 0 }, shape: { k: "star" }, look: look({ flipH: 1, flipV: "yes", rotate: 45 }), evil: 1, media: media({ oriented: 1, noAutorotate: true, kind: "video" }) }),
+    ]);
+    expect(out.elements).toStrictEqual([
+      {
+        id: "e1",
+        t: "photo",
+        media: { path: "C:\\pics\\Cat on mat.jpg", size: 4321, mtimeMs: 7, width: 400, height: 300, noAutorotate: true },
+        box: [30.5, 40, 120, 70],
+        win: { x: 30.5, y: 40, w: 120, h: 60 },
+        look: { scale: 0.75, sy: 1.5, rotate: 0 },
+      },
+    ]);
+  });
+
+  it("photo elements: win clamped into the picture and the box, a win outside the box left out", () => {
+    const winOf = (over: Record<string, unknown>) => (load([el(over)]).elements![0] as { win?: unknown }).win;
+    // past both: clipped to the box
+    expect(winOf({ win: { x: 0, y: 0, w: 1000, h: 1000 } })).toStrictEqual({ x: 30.5, y: 40, w: 120, h: 70 });
+    // a box reaching past the picture's corner: clipped to the picture too
+    expect(winOf({ box: [350, 250, 120, 70], win: { x: 340, y: 260, w: 500, h: 500 } })).toStrictEqual({ x: 350, y: 260, w: 50, h: 40 });
+    // outside the box, or no size, or not numbers: left out, the element kept
+    expect(winOf({ win: { x: 200, y: 200, w: 10, h: 10 } })).toBeUndefined();
+    expect(winOf({ win: { x: 30.5, y: 40, w: 0, h: 10 } })).toBeUndefined();
+    expect(winOf({ win: { x: "30.5", y: 40, w: 10, h: 10 } })).toBeUndefined();
+    expect(winOf({ win: [30.5, 40, 10, 10] })).toBeUndefined();
+  });
+
+  it("photo elements: sy within 1e-9 of 1 left out, scale outside the guard drops it", () => {
+    const lookOf = (l: Record<string, unknown>): unknown => {
+      const kept = load([el({ look: look(l) })]).elements?.[0];
+      return kept?.t === "photo" ? kept.look : undefined;
+    };
+    expect(lookOf({ sy: 1 + 1e-10 })).toStrictEqual({ scale: 0.75, rotate: 90, flipH: true });
+    expect(lookOf({ sy: 1 + 1e-6 })).toStrictEqual({ scale: 0.75, sy: 1 + 1e-6, rotate: 90, flipH: true });
+    // a squish that takes scale × sy out of the guard is left out, the element kept
+    expect(lookOf({ sy: 1e5 })).toStrictEqual({ scale: 0.75, rotate: 90, flipH: true });
+    expect(lookOf({ sy: -2 })).toStrictEqual({ scale: 0.75, rotate: 90, flipH: true });
+    // the scale itself outside the guard, or not a number: the element goes
+    for (const scale of [1e-5, 2e4, Number.NaN, "1", -0.75]) expect(lookOf({ scale })).toBeUndefined();
+    expect(lookOf({ scale: 1e-4 })).toMatchObject({ scale: 1e-4 });
+  });
+
+  it("photo elements: the budget left after the layers' pieces and holes is what they may spend", () => {
+    // four photo layers, each a piece with a 999-point lasso and 49 spots of
+    // the next layer's piece, each 999 points: 200 outlines, 199,800 points
+    const lasso = outline(999);
+    const box: CutBox = [30.5, 40, 120, 70];
+    const ids = ["t0", "t1", "t2", "t3"];
+    const tracks: Track[] = ids.map((id, i) => ({
+      id,
+      kind: "video",
+      name: `Cut-out ${i + 1}`,
+      muted: false,
+      clips: [
+        {
+          id: `c${i}`, mediaId: `m${i}`, timelineStart: 0, srcIn: 0, srcOut: 1, speed: 1, audio: defaultAudio(),
+          transform: { rotate: 0, flipH: false, flipV: false, scale: 1, x: 0, y: 0, opacity: 1, crop: { x: 30.5, y: 40, w: 120, h: 70 } },
+          piece: { box, shape: lasso },
+          holes: Array.from({ length: 49 }, (): ClipHole => ({ of: ids[(i + 1) % 4]!, box, shape: lasso })),
+        },
+      ],
+    }));
+    // a fifth layer holds a 100-point spot of a piece that does not exist:
+    // cleaning spends it, then drops it, so it leaves the shelf its points
+    tracks.push({
+      id: "t4", kind: "video", name: "Cat", muted: false,
+      clips: [{ id: "c4", mediaId: "m4", timelineStart: 0, srcIn: 0, srcOut: 1, speed: 1, audio: defaultAudio(),
+        transform: { rotate: 0, flipH: false, flipV: false, scale: 1, x: 0, y: 0, opacity: 1 },
+        holes: [{ of: "gone", box, shape: outline(100) }] }],
+    });
+    const base = blank();
+    const p = {
+      ...base,
+      media: [0, 1, 2, 3, 4].map((i) => ({ id: `m${i}`, ...photo(400, 300) })),
+      timeline: { ...base.timeline, tracks },
+    } as ProjectFile;
+    // three 80-point elements, oldest first: 200 left fits the newest two
+    const out = load([el({ id: "old", shape: outline(80) }), el({ id: "mid", shape: outline(80) }), el({ id: "new", shape: outline(80) })], p);
+    for (const l of layersOf(out).slice(0, 4)) {
+      expect(l.clip.piece!.shape).toStrictEqual(lasso);
+      expect(holesOf(l)).toHaveLength(49);
+      for (const h of holesOf(l)) expect(h.shape).toStrictEqual(lasso);
+    }
+    expect(holesOf(layersOf(out)[4]!)).toHaveLength(0);
+    expect(idsOf(out)).toEqual(["old", "mid", "new"]);
+    expect("shape" in out.elements![0]!).toBe(false);
+    expect((out.elements![1] as { shape?: CutShape }).shape).toStrictEqual(outline(80));
+    expect((out.elements![2] as { shape?: CutShape }).shape).toStrictEqual(outline(80));
+    // and the same element is otherwise kept whole
+    expect(out.elements![0]).toStrictEqual(JSON.parse(JSON.stringify(el({ id: "old", shape: undefined }))));
+  });
+
+  it("cleanPhotoElements alone: oldest first, fresh entries when anything changed", () => {
+    const a = el({ id: "a" });
+    const b = el({ id: "b", look: look({ sy: 1 }) });
+    const out = cleanPhotoElements([a, b], Infinity)!;
+    expect(out.map((e) => e.id)).toEqual(["a", "b"]);
+    expect(out[0]).not.toBe(a);
+    expect(out[1]!.look).toStrictEqual({ scale: 0.75, rotate: 90, flipH: true });
+    const clean = [a];
+    expect(cleanPhotoElements(clean, Infinity)).toBe(clean);
+    expect(cleanPhotoElements("x", Infinity)).toBeUndefined();
   });
 });

@@ -609,6 +609,12 @@ pub struct ProjectFile {
     /// carried as written.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pdf: Option<Value>,
+    /// (0.9.7) The Elements shelf (TS `ProjectElement[]`): opaque to Rust like
+    /// `image` and `pdf`; the PDF and image editors sanitize it on read.
+    /// Present only when the project keeps a piece (never written as `[]`),
+    /// carried as written; a video project never has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elements: Option<Value>,
     /// A TEMPORARY project (tmp-projects) the user has edited. Set by the
     /// frontend on the first save after a real edit and dropped when the user
     /// keeps the project, so it never reaches a permanent file. The startup
@@ -1450,5 +1456,61 @@ mod tests {
         assert_eq!(back, open);
         assert!(back["pdf"]["annots"]["pg1"][0].get("c").is_none(), "no c key appears on a fill without one");
         assert!(back["pdf"]["annots"]["pg1"][1].get("r").is_none(), "no r key appears on an unturned cut-out");
+    }
+
+    /// The 0.9.7 Elements shelf travels through the backend as written, for
+    /// both kinds of element, and a project without one (every 0.9.6 file)
+    /// gains no `elements` key: its saved JSON stays what 0.9.6 writes.
+    #[test]
+    fn elements_round_trip_as_written_and_are_omitted_when_absent() {
+        // A PDF shelf: a plain rectangle, then a lasso cut on a turned page.
+        let mut pdf = pdf_with_marks(serde_json::json!([]));
+        pdf["elements"] = serde_json::json!([
+            {"id": "e1", "t": "pdf", "src": "s1", "page": 2, "cut": [72.5, 100, 200, 120]},
+            {"id": "e2", "t": "pdf", "src": "s1", "page": 0, "cut": [10, 20, 300, 140],
+             "shape": {"k": "lasso", "p": "AAAA//8AAP//"}, "rot": 270}
+        ]);
+        let typed: ProjectFile = serde_json::from_value(pdf.clone()).unwrap();
+        assert_eq!(typed.elements.as_ref(), Some(&pdf["elements"]));
+        let back = serde_json::to_value(&typed).unwrap();
+        assert_eq!(back, pdf, "the PDF shelf comes back exactly");
+        assert_eq!(back["elements"][1]["shape"]["p"], "AAAA//8AAP//");
+
+        // A photo shelf on an image project: the file identity, its look and
+        // an ellipse cut, none of it read by Rust.
+        let mut image = pdf_with_marks(serde_json::json!([]));
+        let obj = image.as_object_mut().unwrap();
+        obj.remove("pdf");
+        image["schema"] = 3.into();
+        image["kind"] = "image".into();
+        image["image"] = serde_json::json!({"background": "#fafafa"});
+        image["elements"] = serde_json::json!([{
+            "id": "e3", "t": "photo",
+            "media": {"path": "C:\\Photos\\cat.jpg", "size": 48213, "mtimeMs": 1700000000456u64,
+                      "width": 4032, "height": 3024, "oriented": true},
+            "adjust": {"exposure": 12, "hue": -40},
+            "box": [120.5, 80, 900, 610], "shape": {"k": "ellipse"},
+            "win": {"x": 130, "y": 90, "w": 880, "h": 600},
+            "look": {"scale": 0.37, "sy": 1.6, "rotate": 90, "flipH": true}
+        }]);
+        let typed: ProjectFile = serde_json::from_value(image.clone()).unwrap();
+        let back = serde_json::to_value(&typed).unwrap();
+        assert_eq!(back, image, "the photo shelf comes back exactly");
+        assert_eq!(back["elements"][0]["look"]["sy"], serde_json::json!(1.6));
+
+        // No shelf: no key on the way out, and `null` (hand-edited) reads as
+        // absent rather than refusing the file.
+        let plain = pdf_with_marks(serde_json::json!([]));
+        let typed: ProjectFile = serde_json::from_value(plain.clone()).unwrap();
+        assert!(typed.elements.is_none());
+        let back = serde_json::to_value(&typed).unwrap();
+        assert_eq!(back, plain);
+        assert!(back.get("elements").is_none(), "no elements key appears on a project without a shelf");
+        assert!(!serde_json::to_string(&typed).unwrap().contains("\"elements\""));
+        let mut nulled = plain.clone();
+        nulled["elements"] = Value::Null;
+        let typed: ProjectFile = serde_json::from_value(nulled).expect("a null shelf must not refuse the file");
+        assert!(typed.elements.is_none());
+        assert_eq!(serde_json::to_value(&typed).unwrap(), plain);
     }
 }
