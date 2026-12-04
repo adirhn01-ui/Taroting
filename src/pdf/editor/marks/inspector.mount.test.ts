@@ -824,11 +824,54 @@ describe("cut-outs (0.9.6)", () => {
     expect(row.style.display).toBe("");
   });
 
-  it("the Cut out tool panel shows the tip and the export note", async () => {
+  /** the chooser is loaded the first time the Cut out panel is built */
+  const loaded = async (): Promise<void> => {
+    for (let i = 0; i < 6; i++) await new Promise((r) => setTimeout(r, 0));
+    await kit.flush();
+  };
+  const shapeRows = (): FakeElement[] => host().querySelectorAll(".ink-preset");
+  const RECT_HOW = "Drag a box. Hold Shift for a square.";
+
+  it("the Cut out tool panel shows the shape chooser, its how-to, the tip and the export note", async () => {
     await mount([]);
     await setTool("cutout");
+    await loaded();
     expect(title()).toBe("Cut out");
-    expect(host().querySelectorAll(".insp-note").map((n) => n.textContent)).toEqual([CUT_TIP, CUT_NOTE]);
+    expect(host().querySelectorAll(".insp-section__title").map((n) => n.textContent)).toEqual(["Style"]);
+    expect(fieldLabels(host())).toEqual(["Shape"]);
+    expect(shapeRows().map((b) => b.getAttribute("aria-label"))).toEqual(["Rectangle", "Ellipse", "Lasso", "Polygon"]);
+    expect(shapeRows().map((b) => b.getAttribute("aria-checked"))).toEqual(["true", "false", "false", "false"]);
+    expect(host().querySelectorAll(".insp-note").map((n) => n.textContent)).toEqual([RECT_HOW, CUT_TIP, CUT_NOTE]);
+    expect(CUT_TIP).toBe("Then move the piece, resize or squish it, or copy it to another page.");
+  });
+
+  it("a shape picked in the panel is the tool's and is written to Settings.cutShape", async () => {
+    await mount([]);
+    await setTool("cutout");
+    await loaded();
+    const lasso = shapeRows().find((b) => b.getAttribute("aria-label") === "Lasso")!;
+    lasso.click();
+    await kit.flush();
+    expect(kit.ctx.tools.get().cutShape).toBe("lasso");
+    expect(settingsStore.get().cutShape).toBe("lasso");
+    expect(shapeRows().map((b) => b.getAttribute("aria-checked"))).toEqual(["false", "false", "true", "false"]);
+    expect(host().querySelectorAll(".insp-note")[0]!.textContent).toBe("Draw around what you want. It closes when you let go.");
+    kit.ctx.tools.update((st) => ({ ...st, cutShape: "polygon" }));
+    await kit.flush();
+    // a shape changed elsewhere (the image editor shares it) shows here
+    expect(shapeRows().map((b) => b.getAttribute("aria-checked"))).toEqual(["false", "false", "false", "true"]);
+  });
+
+  it("a second build of the Cut out panel is synchronous", async () => {
+    await mount([]);
+    await setTool("cutout");
+    await loaded();
+    await setTool("select");
+    expect(shapeRows()).toHaveLength(0);
+    kit.ctx.tools.update((s) => ({ ...s, tool: "cutout" }));
+    await kit.flush();
+    expect(shapeRows()).toHaveLength(4);
+    expect(host().querySelectorAll(".insp-note").map((n) => n.textContent)).toEqual([RECT_HOW, CUT_TIP, CUT_NOTE]);
   });
 
   it("the export note names the command the way the pages menu and the export dialog do (Export pages as images)", () => {

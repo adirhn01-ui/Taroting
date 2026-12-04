@@ -1,25 +1,30 @@
-// The Cut out tool's gesture (0.9.6): drag a box over a page that comes from
-// a PDF and that part of the page is lifted out as a piece (a "cutout" mark,
-// drawn sharp from the source page) over a fill of the page's own colour (a
-// "cutfill" mark, on the spot it left). The two land as ONE history step and
-// the new piece is selected, with the tool still Cut out: a drag on the piece
-// then moves it (the controller's own-kind press), a drag elsewhere cuts
-// again (a tool picked while the piece renders leaves it unselected). The
-// colour is sampled and the piece drawn BEFORE the step lands, so the page
-// never flashes the hole; meanwhile the dashed box stays up.
+// The Cut out tool: a part of a page that comes from a PDF is lifted out as a
+// piece (a "cutout" mark, drawn sharp from the source page) over a fill of the
+// page's own colour (a "cutfill" mark, on the spot it left). The part is cut
+// with one of four shapes (0.9.7): a rectangle, an ellipse, a lasso or a
+// polygon, all drawn through the gesture both editors share
+// (src/image/ink/cut-gesture.ts); this file is the PDF side of it: where a cut
+// may start, what it draws while it is made, and how it lands. The two marks
+// land as ONE history step and the new piece is selected, with the tool still
+// Cut out: a drag on the piece then moves it (the controller's own-kind
+// press), a drag elsewhere cuts again (a tool picked while the piece renders
+// leaves it unselected). The colour is sampled and the piece drawn BEFORE the
+// step lands, so the page never flashes the hole; meanwhile the final outline
+// stays up, dashed.
 // Small and pdf.js-free: the sampling and drawing are the lazy renderer's
-// (cut-render.ts, reached through the mark layer).
+// (cut-render.ts, reached through the mark layer). The gesture and the
+// outline code are imported here for their types only: they load when Cut
+// out is picked, never with the editor.
 
-import type { PdfCutFill, PdfCutout, ProjectFile } from "../../../core/types";
+import type { CutShape, PdfCutFill, PdfCutout, PdfRotation, ProjectFile } from "../../../core/types";
+import type { CutOutline } from "../../../core/cut-outline";
+import type { CutPreview, CutTarget } from "../../../image/ink/cut-gesture";
 import { toast } from "../../../ui/toast";
 import { addCutout, canAddAnnots, newId, type Box } from "../../model";
-import { sameEdit, type Env, type Gesture } from "./env";
+import { sameEdit, type Env } from "./env";
 import { PAGE_FULL } from "./draw";
-import { boxFrom } from "./geom";
 import { SVG_NS, n2 } from "./render";
 
-/** A drag smaller than this on either side (screen px) cuts nothing. */
-export const CUT_MIN_CSS = 4;
 export const CUT_NOT_A_PDF_PAGE = "Cut out works on pages that come from a PDF.";
 export const CUT_SOURCE_GONE = "This page's PDF can't be opened, so nothing can be cut from it.";
 /** The fill a cut gets when its page's colour could not be sampled. */
@@ -33,42 +38,57 @@ interface Pending {
  *  for someone else's edit by the others (two quick cuts both land). */
 const pendingCuts = new WeakMap<object, Set<Pending>>();
 
-/** The region a drag from (x0, y0) to (x1, y1) cuts on a pageW × pageH page
- *  (page space): the box clamped onto the page; null when a side is under
- *  `min` points. Pure. */
-export function cutRegion(x0: number, y0: number, x1: number, y1: number, pageW: number, pageH: number, min: number): Box | null {
-  const clamp = (v: number, hi: number): number => Math.min(Math.max(v, 0), hi);
-  const ax = clamp(Math.min(x0, x1), pageW);
-  const bx = clamp(Math.max(x0, x1), pageW);
-  const ay = clamp(Math.min(y0, y1), pageH);
-  const by = clamp(Math.max(y0, y1), pageH);
-  const w = bx - ax;
-  const h = by - ay;
-  if (!(w >= min) || !(h >= min) || !(w > 0) || !(h > 0)) return null;
-  return [ax, ay, w, h];
+/** A piece: the part `cut` of page `page` of source `src` (that page's
+ *  space), cut to `shape` (absent = the rectangle), drawn into `box` with
+ *  content turn `r` (absent or 0 = upright). Pure. The one place a piece is
+ *  made, so every piece has the same fields in the same order. */
+export function makePiece(id: string, part: { src: string; page: number; cut: Box; shape?: CutShape }, box: Box, r?: PdfRotation): PdfCutout {
+  const [x, y, w, h] = box;
+  const [cx, cy, cw, ch] = part.cut;
+  return {
+    id,
+    t: "cutout",
+    x,
+    y,
+    w,
+    h,
+    src: part.src,
+    page: part.page,
+    cut: [cx, cy, cw, ch],
+    ...(r ? { r } : {}),
+    ...(part.shape ? { shape: part.shape } : {}),
+  };
 }
 
 /** The two marks of a cut, in place (pure): the piece over its own region
- *  with no turn, and the fill on the same box. `fill` null → white. */
+ *  with no turn, and the fill on the same box with the same outline (one
+ *  object, shared). `fill` null → white. */
 export function cutMarks(
   region: Box,
   src: string,
   page: number,
   fill: string | null,
   ids: { piece: string; fill: string },
+  shape?: CutShape,
 ): { piece: PdfCutout; fill: PdfCutFill } {
   const [x, y, w, h] = region;
   return {
-    piece: { id: ids.piece, t: "cutout", x, y, w, h, src, page, cut: [x, y, w, h] },
-    fill: { id: ids.fill, t: "cutfill", x, y, w, h, of: ids.piece, c: fill ?? CUT_FALLBACK_FILL },
+    piece: makePiece(ids.piece, { src, page, cut: region, ...(shape ? { shape } : {}) }, region),
+    fill: { id: ids.fill, t: "cutfill", x, y, w, h, of: ids.piece, c: fill ?? CUT_FALLBACK_FILL, ...(shape ? { shape } : {}) },
   };
 }
 
-/** Pointer-down with Cut out on page `key` (not on a piece: the controller
- *  gave that press to the piece). Null when nothing can be cut there (a
- *  toast says why). `alive` is the editor's: a cut that settles after it
- *  closed lands nothing. */
-export function startCut(env: Env, e: PointerEvent, key: string, alive: () => boolean = () => true): Gesture | null {
+/** Where a cut starting on page `key` is made (not on a piece: the
+ *  controller gave that press to the piece). Null when nothing can be cut
+ *  there: a blank or picture page, a source that is not open, a page at its
+ *  mark limit (a toast says why), or a page not measured yet (silently).
+ *  The target works in that page's unrotated space; its land() samples the
+ *  fill, draws the piece and lands both marks. `alive` is the editor's (a
+ *  cut that settles after it closed lands nothing); `onEnd` runs once when
+ *  the cut ends, landed or dropped; `ring` is the first corner's ring radii
+ *  in CSS px [normal, while a release there would close], handed in by the
+ *  controller, which has the gesture module loaded. */
+export function cutTarget(env: Env, key: string, alive: () => boolean, onEnd: () => void, ring: readonly [number, number]): CutTarget | null {
   const { ctx } = env;
   const project = ctx.session.project;
   const pg = project.pdf?.pages.find((x) => x.id === key);
@@ -88,46 +108,65 @@ export function startCut(env: Env, e: PointerEvent, key: string, alive: () => bo
     toast.refuse(PAGE_FULL);
     return null;
   }
-  const at = env.pt(key, e);
-  if (!at) return null;
-  const zoom = env.zoom();
-  let to = at;
-  let box = boxFrom(at.x, at.y, at.x, at.y);
-  let node: SVGRectElement | null = null;
-  let queued = false;
-  let ended = false; // a frame queued by the last move must not redraw it
+  const info = env.layer.info(key);
+  if (!info) return null;
 
-  const draw = (): void => {
+  // This target's own preview nodes: two cuts (one settling, one being made)
+  // never share them.
+  let outline: SVGPathElement | null = null;
+  let guide: SVGPathElement | null = null;
+  let first: SVGCircleElement | null = null;
+  let ended = false;
+  const end = (): void => {
+    if (ended) return;
+    ended = true;
+    onEnd();
+  };
+
+  /** `n` if it still hangs in this frame's live group, else a new one there
+   *  (the page was scrolled away and back: its frame is new). */
+  function node<T extends SVGElement>(n: T | null, tag: string, live: SVGGElement): T {
+    if (n && n.isConnected && n.parentNode === live) return n;
+    n?.remove();
+    const m = document.createElementNS(SVG_NS, tag) as T;
+    live.appendChild(m);
+    return m;
+  }
+  function clear(): void {
+    outline?.remove();
+    guide?.remove();
+    first?.remove();
+    outline = guide = first = null;
+  }
+  function paint(p: CutPreview | null): void {
+    if (!p) {
+      clear();
+      return;
+    }
     const f = env.layer.frame(key);
     if (!f) return;
-    if (!node || !node.isConnected) {
-      node = document.createElementNS(SVG_NS, "rect");
-      node.setAttribute("class", "pdfmk-marquee");
-      f.live.appendChild(node);
+    outline = node(outline, "path", f.live);
+    outline.setAttribute("class", "pdfmk-marquee");
+    outline.setAttribute("d", p.path);
+    if (p.guide) {
+      guide = node(guide, "path", f.live);
+      guide.setAttribute("class", "pdfmk-cut-guide");
+      guide.setAttribute("d", p.guide);
+    } else {
+      guide?.remove();
+      guide = null;
     }
-    node.setAttribute("x", n2(box[0]));
-    node.setAttribute("y", n2(box[1]));
-    node.setAttribute("width", n2(box[2]));
-    node.setAttribute("height", n2(box[3]));
-  };
-  const paint = (): void => {
-    queued = false;
-    if (!ended) draw();
-  };
-  const drop = (): void => {
-    node?.remove();
-    node = null;
-  };
-  const track = (ev: PointerEvent): void => {
-    const q = env.pt(key, ev);
-    if (!q) return;
-    to = q;
-    box = boxFrom(at.x, at.y, q.x, q.y);
-    if (!queued) {
-      queued = true;
-      env.frame(paint);
+    if (p.first) {
+      first = node(first, "circle", f.live);
+      first.setAttribute("class", p.first.hot ? "pdfmk-cut-first pdfmk-cut-first--hot" : "pdfmk-cut-first");
+      first.setAttribute("cx", n2(p.first.x));
+      first.setAttribute("cy", n2(p.first.y));
+      first.setAttribute("r", n2((p.first.hot ? ring[1] : ring[0]) / env.zoom()));
+    } else {
+      first?.remove();
+      first = null;
     }
-  };
+  }
 
   /** Still the same editor, mode and page as at the press? */
   const stillValid = (): boolean => {
@@ -136,29 +175,30 @@ export function startCut(env: Env, e: PointerEvent, key: string, alive: () => bo
     return !!now && now.src === src && now.page === index;
   };
 
-  /** `mine.released` is the project as the drag was let go (moved on by each
+  /** `mine.released` is the project as the cut was let go (moved on by each
    *  other cut that lands meanwhile): an undo, a redo or any other edit made
    *  while the piece renders drops the cut, so it never lands over that edit
    *  or clears the redo steps. An autosave's restamp does not count
    *  (sameEdit). */
-  async function settle(region: Box, mine: Pending): Promise<void> {
+  async function settle(o: CutOutline, mine: Pending): Promise<void> {
+    const region: Box = [o.box[0], o.box[1], o.box[2], o.box[3]];
     let fill: string | null = null;
     let r: Awaited<ReturnType<Env["layer"]["cutRenderer"]>> | null = null;
     const ids = { piece: newId(), fill: newId() };
     try {
       r = await env.layer.cutRenderer();
-      fill = await r.sampleFill(doc!, index, region);
+      fill = await r.sampleFill(doc!, index, region, o.shape);
     } catch {
       fill = null; // pdf.js could not sample: the cut gets white
     }
-    const m = cutMarks(region, src, index, fill, ids);
+    const m = cutMarks(region, src, index, fill, ids, o.shape);
     try {
       // the sharp canvas is ready before the step lands: no flash of the hole
       await r?.prime(m.piece);
     } catch {
       // the piece renders when its node attaches
     }
-    drop();
+    paint(null);
     if (!stillValid() || !sameEdit(ctx.session.project, mine.released)) {
       r?.forget(ids.piece);
       return;
@@ -172,7 +212,7 @@ export function startCut(env: Env, e: PointerEvent, key: string, alive: () => bo
     }
     // the other cuts let go on the same project now land on this one; one let
     // go before an undo or another edit stays behind it and is dropped
-    for (const o of pendingCuts.get(ctx.session) ?? []) if (o !== mine && sameEdit(o.released, before)) o.released = ctx.session.project;
+    for (const q of pendingCuts.get(ctx.session) ?? []) if (q !== mine && sameEdit(q.released, before)) q.released = ctx.session.project;
     // its page scrolled away meanwhile: nothing attaches the canvas until the
     // page shows again (then it is drawn afresh), so it is not held till then
     if (!env.layer.frame(key)) r?.forget(ids.piece);
@@ -180,28 +220,22 @@ export function startCut(env: Env, e: PointerEvent, key: string, alive: () => bo
   }
 
   return {
-    move: track,
-    up(ev) {
-      track(ev);
-      ended = true;
-      const info = env.layer.info(key);
-      const region = info ? cutRegion(at.x, at.y, to.x, to.y, info.w, info.h, CUT_MIN_CSS / zoom) : null;
-      if (!region) {
-        drop();
-        return;
-      }
-      // the box stays up, where it was let go, until the cut lands
-      box = region;
-      draw();
+    toLocal: (x, y) => env.pt(key, { clientX: x, clientY: y }),
+    w: info.w,
+    h: info.h,
+    paint,
+    land(o) {
+      end();
+      // the final outline stays up, where it was let go, until the cut lands
       const mine: Pending = { released: ctx.session.project };
       let set = pendingCuts.get(ctx.session);
       if (!set) pendingCuts.set(ctx.session, (set = new Set()));
       set.add(mine);
-      void settle(region, mine).finally(() => set.delete(mine));
+      void settle(o, mine).finally(() => set.delete(mine));
     },
-    cancel() {
-      ended = true;
-      drop();
+    dropped() {
+      clear();
+      end();
     },
   };
 }

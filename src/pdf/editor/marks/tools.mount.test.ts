@@ -130,13 +130,15 @@ describe("mounting", () => {
     for (const a of ["imgSelect", "imgPen", "imgPencil", "imgMarker", "imgEraser", "imgShape", "imgRuler", "imgSizeDown", "imgSizeUp", "pdfHighlight", "pdfText", "pdfWhiteout", "pdfCutOut", "delete"] as const) {
       expect(kit.keys.get(a)?.length, a).toBe(1);
     }
-    // Cut out (0.9.6): its chord picks it, its button names the chord, a cross cursor
+    // Cut out (0.9.6): its chord picks it, its button names the chord, a cross
+    // cursor — once its lazily loaded cut code is here (0.9.7)
     kit.action("pdfCutOut");
     expect(kit.ctx.tools.get().tool).toBe("cutout");
     await kit.flush();
     const cut = toolbarButtons().find((b) => b.dataset.tool === "cutout")!;
     expect(cut.title).toBe("Cut out (C)");
     expect(cut.getAttribute("aria-pressed")).toBe("true");
+    for (let i = 0; i < 6; i++) await new Promise((r) => setTimeout(r, 0));
     expect(kit.view.el.classList.contains("pdfmk-cur-cross")).toBe(true);
     expect(kit.view.textLayer[kit.view.textLayer.length - 1]).toBe(false);
     kit.action("imgPen");

@@ -82,6 +82,15 @@ describe("defaultToolState", () => {
     // a fresh object each time: no mount can change another's defaults
     expect(shell.defaultToolState().colors).not.toBe(s.colors);
     expect([s.textBg, s.textBorder]).toEqual([null, null]);
+    // Cut out cuts a rectangle until a shape is remembered (0.9.7)
+    expect(s.cutShape).toBe("rect");
+  });
+
+  it("defaultToolState takes the remembered cut shape, whatever the remembered styles", () => {
+    expect(shell.defaultToolState({}, "lasso").cutShape).toBe("lasso");
+    expect(shell.defaultToolState({ shape: "ellipse" }, "polygon")).toMatchObject({ cutShape: "polygon", shape: "ellipse", tool: "select" });
+    // the Shapes tool's kind and the cut's shape are two different things
+    expect(shell.defaultToolState({ shape: "ellipse" }).cutShape).toBe("rect");
   });
 
   it("brings back the remembered styles (Settings → pdfToolStyle), clamped; tool and ruler start fresh", () => {

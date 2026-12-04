@@ -38,7 +38,8 @@ import type { ActionId, FontFamily, FontId, InkKind, PdfAnnot, ProjectFile, Shap
 import { isFontId, isLegacyFont } from "../../core/font-id";
 import { mountFontPicker, onFontsChanged } from "../../fonts";
 import { registerBeforeClose } from "../../core/app-close";
-import { normalizeHexColor, settingsStore } from "../../core/session";
+import { normalizeHexColor, settingsStore, updateSettings } from "../../core/session";
+import { describeError } from "../../core/ipc";
 import { ROUND_FRACTION, fillable } from "../../core/shape-look";
 import { inkPresets, mountColorButton, pushRecentColor } from "../../ui/color-button";
 import { toast } from "../../ui/toast";
@@ -151,8 +152,8 @@ export const HIGHLIGHT_NOTE = "Select text on the page to highlight it, or hold 
 /** The Eraser panel's note while Part is chosen. */
 export const PART_ERASE_NOTE = "Part rubs out pen, pencil and marker lines. Other marks stay as they are.";
 
-/** The Cut out tool's tip. */
-export const CUT_TIP = "Drag a box around part of a page to lift it out. Move it, resize it, squish it, or copy it to another page.";
+/** The Cut out tool's tip, under the chosen shape's how-to. */
+export const CUT_TIP = "Then move the piece, resize or squish it, or copy it to another page.";
 /** What an exported cut-out carries (the tool's panel and a piece's). */
 export const CUT_NOTE =
   "An exported PDF still holds the whole page a cut-out came from, hidden, and what is under its fill. To share only what shows, export the pages as images.";
@@ -462,6 +463,11 @@ export function createGestures(
 /* ------------------------------------------------------------------ */
 
 const UNSET: unique symbol = Symbol("unset");
+
+/** The Cut out shape chooser, loaded the first time the tool's panel is
+ *  shown; from then on every build of that panel is synchronous. */
+type ChooserModule = typeof import("../../image/ink/cut-shape-panel");
+let chooser: ChooserModule | null = null;
 
 export const inspectorPart: PdfEditorPart = (ctx: PdfEditorCtx, hosts) => {
   const host = hosts.inspector;
@@ -1548,26 +1554,70 @@ export const inspectorPart: PdfEditorPart = (ctx: PdfEditorCtx, hosts) => {
     s.appendChild(panel.el);
   }
 
+  /** Cut out's panel: the shape to cut with (the shared chooser, with its
+   *  how-to), then what a piece can do and what an export carries. */
+  function buildCutOut(): void {
+    const s = section("Style");
+    const slot = el("div");
+    s.appendChild(slot);
+    s.append(el("div", "insp-note", CUT_TIP), el("div", "insp-note", CUT_NOTE));
+    root.appendChild(s);
+    const mount = (m: ChooserModule): void => {
+      const c = inkControl(
+        m.mountCutShapeChooser({
+          read: () => ctx.tools.get().cutShape,
+          write: (k) => {
+            ctx.tools.update((st) => (st.cutShape === k ? st : { ...st, cutShape: k }));
+            // one shape for both editors, remembered across restarts
+            void updateSettings({ cutShape: k }).catch((e: unknown) =>
+              toast.error("Couldn't remember the tool settings.", { detail: describeError(e), op: "Settings", title: "Save" }),
+            );
+          },
+        }),
+      );
+      s.insertBefore(c.el, slot);
+      slot.remove();
+    };
+    if (chooser) {
+      mount(chooser);
+      return;
+    }
+    // the first time: the chooser arrives a moment later, into this build
+    // only if it is still the one shown
+    let live = true;
+    cleanup.push(() => (live = false));
+    void import("../../image/ink/cut-shape-panel").then(
+      (m) => {
+        chooser = m;
+        if (live && !disposed) mount(m);
+      },
+      () => {
+        // the notes still show; the next build tries again
+      },
+    );
+  }
+
   function buildTool(tool: PdfToolId): void {
     const header = el("div", "insp-header");
     header.appendChild(el("div", "insp-header__name", isInkKind(tool) ? "Brush" : TOOL_LABEL[tool]));
     root.appendChild(header);
     const ck = toolColorKey(tool);
     const sk = toolSizeKey(tool);
-    if (!ck && !sk) {
+    if (!ck && !sk && tool !== "cutout") {
       const s = section("Tip");
       const tip =
         tool === "select"
           ? "Click a mark to change it. Drag to move it, or drag on the page to select several."
           : tool === "whiteout"
             ? "Drag a box to cover part of the page. Put a text box on top to replace what was there."
-            : tool === "cutout"
-              ? CUT_TIP
-              : "Use the tool row below the pages.";
+            : "Use the tool row below the pages.";
       s.appendChild(el("div", "insp-note", tip));
-      if (tool === "cutout") s.appendChild(el("div", "insp-note", CUT_NOTE));
       root.appendChild(s);
       if (tool === "select") buildDocument();
+      return;
+    }
+    if (tool === "cutout") {
+      buildCutOut();
       return;
     }
     const s = section("Style");

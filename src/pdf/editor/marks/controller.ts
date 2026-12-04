@@ -51,7 +51,8 @@ import { isInkKind } from "../../../image/ink/brush";
 import type { MarkLayer, PageInfo } from "./layer";
 import { openTextEditor, type CaretAt, type TextEditor } from "./text";
 import { copyMarks, duplicateMarks, pasteMarks } from "./clipboard";
-import { startCut } from "./cutout";
+import { cutTarget } from "./cutout";
+import type { CutGesture, CutTarget } from "../../../image/ink/cut-gesture";
 
 /** A placed signature's default width, points (aspect kept). */
 export const SIGNATURE_W = 160;
@@ -200,6 +201,16 @@ export function mountMarkTools(ctx: PdfEditorCtx, layer: MarkLayer): MarkTools {
   let editor: TextEditor | null = null;
   let armed: PdfSignature | null = null;
   let pendingHighlight = false;
+  // Cut out (0.9.7): the shared gesture, loaded the first time the tool is
+  // picked (with the outline code); until then a press with Cut out does
+  // nothing and the strip shows the ordinary pointer. `cutAt` is the page
+  // and target of the cut being made, so an open polygon can be continued
+  // (and dropped when its page goes).
+  let cut: CutGesture | null = null;
+  let ring: readonly [number, number] = [4, 6];
+  let cutLoad: Promise<void> | null = null;
+  let cutAt: { key: string; target: CutTarget } | null = null;
+  let lastCutShape = ctx.tools.get().cutShape;
 
   /* ---------- frame coalescing ---------- */
   const queue = new Set<() => void>();
@@ -396,6 +407,17 @@ export function mountMarkTools(ctx: PdfEditorCtx, layer: MarkLayer): MarkTools {
       }
     }
     if (!palm.mayDraw(e.pointerType, now())) return;
+    // an open polygon takes every press as its next corner, wherever it lands
+    // (on a piece, the ruler, a handle, off the page: the gesture keeps it on
+    // its own page)
+    if (cut?.open() && cutAt) {
+      const g = cut.press(e, ctx.tools.get().cutShape, cutAt.target);
+      if (g) {
+        e.preventDefault();
+        begin(g, e);
+      }
+      return;
+    }
     if (!hit) return;
     const key = hit.key;
 
@@ -428,9 +450,22 @@ export function mountMarkTools(ctx: PdfEditorCtx, layer: MarkLayer): MarkTools {
         case "whiteout":
           g = startBox(env, e, key, "whiteout");
           break;
-        case "cutout":
-          g = startCut(env, e, key, () => !disposed);
+        case "cutout": {
+          if (!cut) return; // the Cut out code is still loading: this press does nothing
+          const t = cutTarget(
+            env,
+            key,
+            () => !disposed,
+            () => {
+              if (cutAt?.target === t) cutAt = null;
+            },
+            ring,
+          );
+          if (!t) return;
+          g = cut.press(e, ctx.tools.get().cutShape, t);
+          if (g) cutAt = { key, target: t };
           break;
+        }
         case "highlight":
           if (onNativeTarget(e.target) && !e.altKey) {
             // the browser selects the text; release turns it into marks
@@ -576,6 +611,28 @@ export function mountMarkTools(ctx: PdfEditorCtx, layer: MarkLayer): MarkTools {
 
   /* ---------- tool / mode side effects ---------- */
 
+  /** The Cut out gesture and the outline code, loaded once (Cut out picked).
+   *  The crosshair appears only when they are here: a press can then cut. */
+  function loadCut(): void {
+    cutLoad ??= Promise.all([import("../../../image/ink/cut-gesture"), layer.outline()]).then(
+      ([m]) => {
+        if (disposed) return;
+        ring = [m.FIRST_RING_CSS, m.FIRST_RING_HOT_CSS];
+        cut = m.createCutGesture({
+          surface: view.el,
+          perCss: () => 1 / env.zoom(),
+          frame: env.frame,
+          // a key typed into a field or pressed in a dialog is not the cut's
+          ignoreKey: (e) => ctx.isTyping(e.target) || modalOpen(),
+        });
+        sync(); // the crosshair now says a press cuts
+      },
+      () => {
+        cutLoad = null; // picked again later, it tries again
+      },
+    );
+  }
+
   let lastTool: PdfToolId | null = null;
   let lastText: boolean | null = null;
   let lastCursor: string | null = null;
@@ -588,6 +645,7 @@ export function mountMarkTools(ctx: PdfEditorCtx, layer: MarkLayer): MarkTools {
       lastMode = mode;
       if (mode === "forms") {
         cancelGesture();
+        cut?.cancel();
         editor?.commit();
         armed = null;
         if (ctx.selection.get().length) ctx.selection.set([]);
@@ -600,7 +658,14 @@ export function mountMarkTools(ctx: PdfEditorCtx, layer: MarkLayer): MarkTools {
       if (s.tool !== "select" && ctx.selection.get().length) ctx.selection.set([]);
       if (s.tool !== "signature") armed = null;
       pendingHighlight = false;
+      // another tool drops the cut being made (an open polygon)
+      if (prev === "cutout") cut?.cancel();
     }
+    if (s.cutShape !== lastCutShape) {
+      lastCutShape = s.cutShape;
+      cut?.cancel();
+    }
+    if (s.tool === "cutout" && mode !== "forms") loadCut();
     const brushOn = BRUSH_TOOLS.has(s.tool) && mode !== "forms";
     hoverCursor(brushOn);
     if (brushOn) replaceCursor();
@@ -609,7 +674,8 @@ export function mountMarkTools(ctx: PdfEditorCtx, layer: MarkLayer): MarkTools {
       lastText = text;
       view.setTextLayer(text);
     }
-    const cur = mode === "forms" ? null : cursorClass(s.tool);
+    // Cut out shows its crosshair only once a press can cut (its code loaded)
+    const cur = mode === "forms" || (s.tool === "cutout" && !cut) ? null : cursorClass(s.tool);
     if (cur !== lastCursor) {
       if (lastCursor) view.el.classList.remove(lastCursor);
       if (cur) view.el.classList.add(cur);
@@ -674,6 +740,8 @@ export function mountMarkTools(ctx: PdfEditorCtx, layer: MarkLayer): MarkTools {
   // the project changed: drop selected marks that are gone, redraw the chrome
   cleanup.push(
     session.store.subscribe((p) => {
+      // the page an open polygon is on left the project: drop the polygon
+      if (cutAt && cut?.open() && !p.pdf?.pages.some((pg) => pg.id === cutAt!.key)) cut.cancel();
       const sel = ctx.selection.get();
       if (sel.length) {
         const live = selectedMarks(p, sel);
@@ -831,6 +899,9 @@ export function mountMarkTools(ctx: PdfEditorCtx, layer: MarkLayer): MarkTools {
     dispose() {
       if (disposed) return;
       cancelGesture();
+      cut?.dispose();
+      cut = null;
+      cutAt = null;
       editor?.commit();
       disposed = true;
       if (rafId) caf(rafId);

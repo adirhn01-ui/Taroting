@@ -37,7 +37,7 @@ import {
 import { Store } from "../../core/store";
 import { missingFontNotice } from "../../core/font-id";
 import { runFontRequests } from "../../core/pdf-runs";
-import type { ActionId, FontRequest, MediaRef, PdfFormValue, PdfPage, PdfToolStyle, ProjectFile } from "../../core/types";
+import type { ActionId, CutShapeKind, FontRequest, MediaRef, PdfFormValue, PdfPage, PdfToolStyle, ProjectFile } from "../../core/types";
 import { imgIcon } from "../../image/icons";
 import { clampInkSize } from "../../image/ink/sizes";
 import {
@@ -118,8 +118,9 @@ const rememberedOpacity = (v: unknown): number => (typeof v === "number" ? clamp
  *  each tool's colour, size (points) and opacity, the Brush's pressure and
  *  smoothing, the eraser's mode, the shape and its fill, dash and corners,
  *  the text font and the text box's fill and border. The tool, the Brush
- *  preset in hand and the ruler always start fresh. */
-export function defaultToolState(style: PdfToolStyle = {}): PdfToolState {
+ *  preset in hand and the ruler always start fresh. `cutShape` is the shape
+ *  Cut out last cut with (Settings → cutShape, already sanitized). */
+export function defaultToolState(style: PdfToolStyle = {}, cutShape: CutShapeKind = "rect"): PdfToolState {
   const colors = { highlight: "#ffd400", pen: "#000000", pencil: "#3a3a3a", marker: "#ffd400", shape: "#e5484d", text: "#000000" };
   const sizes = { pen: 4, pencil: 2, marker: 18, eraser: 16, shape: 4, text: 14 };
   for (const k of Object.keys(colors) as (keyof typeof colors)[]) {
@@ -160,6 +161,7 @@ export function defaultToolState(style: PdfToolStyle = {}): PdfToolState {
     shapeDashed: style.shapeDashed === true,
     shapeRounded: style.shapeRounded === true,
     ruler: null,
+    cutShape,
   };
 }
 
@@ -603,7 +605,7 @@ function mount(
     session,
     view,
     docs,
-    tools: new Store<PdfToolState>(defaultToolState(settingsStore.get().pdfToolStyle)),
+    tools: new Store<PdfToolState>(defaultToolState(settingsStore.get().pdfToolStyle, settingsStore.get().cutShape)),
     selection: new Store<{ key: string; id: string }[]>([]),
     pageSelection: new PageSelection(() => session.project.pdf?.pages ?? []),
     textEdit: new Store<PdfTextEditing | null>(null),

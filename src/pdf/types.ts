@@ -248,6 +248,9 @@ export interface PdfToolState {
   shapeRounded: boolean;
   /** null = hidden; page space of the page it lies on */
   ruler: { key: string; cx: number; cy: number; angle: number } | null;
+  /** (0.9.7) the shape the next cut is made with (Settings → cutShape, one
+   *  key shared with the image editor; never part of pdfToolStyle) */
+  cutShape: import("../core/types").CutShapeKind;
 }
 
 /** A text box open for typing (marks/text.ts). While one is open the

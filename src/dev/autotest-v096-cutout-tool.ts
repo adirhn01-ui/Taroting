@@ -230,7 +230,8 @@ export async function runBlocks(ctx: Wave1Ctx): Promise<void> {
       btn.click();
       await frames(2);
       assert(d.ctx.tools.get().tool === "cutout", `the tool after the click is ${d.ctx.tools.get().tool}`);
-      assert(d.view.el.classList.contains("pdfmk-cur-cross"), "the strip does not wear the cross cursor");
+      // the cut code loads when the tool is picked: the cross cursor says a press can cut
+      await until(() => d.view.el.classList.contains("pdfmk-cur-cross"), 2_000, () => "the strip to wear the cross cursor (the cut code loaded)");
 
       // drag over page 1's header (a little past each corner of the region)
       const a = d.view.pageToClient(p1, HEAD[0], HEAD[1])!;

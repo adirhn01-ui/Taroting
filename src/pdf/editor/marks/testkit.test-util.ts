@@ -187,6 +187,7 @@ export function defaultTools(): PdfToolState {
     shapeDashed: false,
     shapeRounded: false,
     ruler: null,
+    cutShape: "rect",
   };
 }
 

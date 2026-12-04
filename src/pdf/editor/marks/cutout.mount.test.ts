@@ -1,6 +1,9 @@
 // The Cut out tool (0.9.6) mounted with the real tool row, controller and
 // mark layer against the fake DOM; pdf.js and canvases are faked through
-// setCutIo (the page's own colour around a cut samples as #f0f0f0).
+// setCutIo (the page's own colour around a cut samples as #f0f0f0). Since
+// 0.9.7 every cut (the rectangle too) goes through the shared gesture, which
+// the controller loads when Cut out is picked: the modules are imported here
+// first so those loads resolve inside settle().
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
@@ -31,7 +34,10 @@ vi.mock("../../../core/session", async (orig) => {
 const { settingsStore } = await import("../../../core/session");
 const { toolsPart } = await import("../tools");
 const { setCutIo } = await import("./cut-render");
-const { CUT_MIN_CSS, CUT_NOT_A_PDF_PAGE, CUT_SOURCE_GONE, cutMarks, cutRegion } = await import("./cutout");
+const { CUT_NOT_A_PDF_PAGE, CUT_SOURCE_GONE, cutMarks, makePiece } = await import("./cutout");
+const { CUT_MIN_CSS, decodeOutline } = await import("../../../core/cut-outline");
+await import("../../../image/ink/cut-gesture");
+const { setOutlineKit } = await import("./geom");
 
 /** A pdf.js stand-in: renders resolve at once; a canvas read back is flat #f0f0f0. */
 function fakeIo() {
@@ -93,9 +99,11 @@ async function settle(): Promise<void> {
   await kit.flush();
 }
 const marks = (key = "P1"): readonly PdfAnnot[] => pageAnnots(kit.session.project, key);
+/** Pick a tool; Cut out is ready (its code loaded) once the crosshair shows. */
 const setTool = async (tool: Parameters<Kit["ctx"]["tools"]["set"]>[0]["tool"]): Promise<void> => {
   kit.ctx.tools.update((s) => ({ ...s, tool }));
-  await kit.flush();
+  await settle();
+  if (tool === "cutout") expect(kit.view.el.classList.contains("pdfmk-cur-cross")).toBe(true);
 };
 function drag(points: [number, number][]): void {
   const [first, ...rest] = points;
@@ -117,22 +125,38 @@ afterEach(() => {
   part?.dispose();
   part = null;
   setCutIo(null);
+  setOutlineKit(null);
   vi.unstubAllGlobals();
 });
 
 describe("the pure rules", () => {
-  it("cutRegion clamps the drag onto the page and refuses a side under the minimum", () => {
-    expect(cutRegion(300, 160, 100, 100, 612, 792, 3)).toEqual([100, 100, 200, 60]);
-    expect(cutRegion(500, 100, 700, 150, 612, 792, 3)).toEqual([500, 100, 112, 50]);
-    expect(cutRegion(-20, -10, 50, 30, 612, 792, 3)).toEqual([0, 0, 50, 30]);
-    expect(cutRegion(100, 100, 102, 300, 612, 792, 3)).toBeNull();
-    expect(cutRegion(700, 100, 800, 300, 612, 792, 3)).toBeNull();
-  });
   it("cutMarks puts the piece over its own region, unturned, and the fill on the same box", () => {
     const m = cutMarks([10, 20, 30, 40], "S", 2, null, { piece: "p", fill: "q" });
     expect(m.piece).toEqual({ id: "p", t: "cutout", x: 10, y: 20, w: 30, h: 40, src: "S", page: 2, cut: [10, 20, 30, 40] });
     expect(m.fill).toEqual({ id: "q", t: "cutfill", x: 10, y: 20, w: 30, h: 40, of: "p", c: "#ffffff" });
     expect(cutMarks([10, 20, 30, 40], "S", 2, "#f0f0f0", { piece: "p", fill: "q" }).fill.c).toBe("#f0f0f0");
+    // a rectangle carries no shape key at all (a 0.9.6 file stays byte for byte)
+    expect("shape" in m.piece || "shape" in m.fill).toBe(false);
+  });
+  it("cutMarks with a shape gives the piece and the fill the same outline object", () => {
+    const shape = { k: "polygon" as const, p: "AAAAAP//AAD//wAA" };
+    const m = cutMarks([10, 20, 30, 40], "S", 2, "#123456", { piece: "p", fill: "q" }, shape);
+    expect(m.piece).toEqual({ id: "p", t: "cutout", x: 10, y: 20, w: 30, h: 40, src: "S", page: 2, cut: [10, 20, 30, 40], shape });
+    expect(m.fill).toEqual({ id: "q", t: "cutfill", x: 10, y: 20, w: 30, h: 40, of: "p", c: "#123456", shape });
+    expect(m.piece.shape).toBe(shape);
+    expect(m.fill.shape).toBe(shape);
+    // the piece's cut is its own copy, not the region array
+    const region: [number, number, number, number] = [1, 2, 3, 4];
+    expect(cutMarks(region, "S", 0, null, { piece: "p", fill: "q" }).piece.cut).not.toBe(region);
+  });
+  it("makePiece draws a part of a source page into a box, with a turn and an outline when given", () => {
+    const shape = { k: "ellipse" as const };
+    expect(makePiece("e", { src: "S", page: 3, cut: [5, 6, 70, 30], shape }, [200, 300, 30, 70], 90)).toEqual({
+      id: "e", t: "cutout", x: 200, y: 300, w: 30, h: 70, src: "S", page: 3, cut: [5, 6, 70, 30], r: 90, shape,
+    });
+    const plain = makePiece("e", { src: "S", page: 3, cut: [5, 6, 70, 30] }, [200, 300, 70, 30], 0);
+    expect(plain).toEqual({ id: "e", t: "cutout", x: 200, y: 300, w: 70, h: 30, src: "S", page: 3, cut: [5, 6, 70, 30] });
+    expect("r" in plain || "shape" in plain).toBe(false);
   });
 });
 
@@ -533,5 +557,433 @@ describe("cutting", () => {
     const moved = marks("P2").find((a) => a.t === "cutout") as PdfCutout;
     expect("r" in moved).toBe(false);
     expect([moved.w, moved.h]).toEqual([200, 60]);
+  });
+});
+
+describe("shapes (0.9.7)", () => {
+  const overlay = (key = "P1"): FakeElement => kit.view.overlay(key) as unknown as FakeElement;
+  const previews = (key = "P1"): FakeElement[] => overlay(key).querySelectorAll(".pdfmk-marquee");
+  const setShape = async (k: "rect" | "ellipse" | "lasso" | "polygon"): Promise<void> => {
+    kit.ctx.tools.update((s) => ({ ...s, cutShape: k }));
+    await kit.flush();
+  };
+  /** one click (press + release) at client (x, y) at time t (ms) */
+  function click(x: number, y: number, t: number, extra: Record<string, unknown> = {}): void {
+    kit.pointer("pointerdown", x, y, { timeStamp: t, ...extra });
+    kit.pointer("pointerup", x, y, { timeStamp: t + 50, ...extra });
+  }
+  /** corners of the open polygon, read off its painted preview */
+  function corners(): number {
+    kit.runFrames();
+    const p = previews()[0];
+    return p ? (p.getAttribute("d")!.match(/[ML]/g) ?? []).length : 0;
+  }
+  /** a key on the focused element (or the body), through window's capture first */
+  const key = (k: string, extra: Record<string, unknown> = {}) => kit.keydown(k, extra);
+  const keyListeners = (): number => (window as unknown as FakeElement).listenerCount("keydown");
+  const cuts = (key = "P1"): PdfCutout[] => marks(key).filter((a): a is PdfCutout => a.t === "cutout");
+  const fills = (key = "P1"): PdfCutFill[] => marks(key).filter((a): a is PdfCutFill => a.t === "cutfill");
+
+  it("Escape during a rectangle drag cuts nothing and leaves no preview", async () => {
+    await mount();
+    await setTool("cutout");
+    kit.pointer("pointerdown", 100, 100);
+    kit.pointer("pointermove", 250, 150);
+    kit.runFrames();
+    expect(previews()).toHaveLength(1);
+    const esc = key("Escape");
+    expect(esc.defaultPrevented).toBe(true);
+    // the editor's own Escape (clear the selection) never saw it
+    expect(esc.stopped).toBe(true);
+    expect(previews()).toHaveLength(0);
+    kit.pointer("pointermove", 300, 160);
+    kit.pointer("pointerup", 300, 160);
+    kit.runFrames();
+    await settle();
+    expect(kit.session.steps).toBe(0);
+    expect(marks()).toEqual([]);
+    expect(previews()).toHaveLength(0);
+    expect(keyListeners()).toBe(0);
+  });
+
+  it("Shift makes the rectangle a square", async () => {
+    await mount();
+    await setTool("cutout");
+    kit.pointer("pointerdown", 100, 100);
+    kit.pointer("pointermove", 200, 130, { shiftKey: true });
+    kit.pointer("pointerup", 300, 160, { shiftKey: true });
+    await settle();
+    expect(cuts()).toHaveLength(1);
+    expect(cuts()[0]).toMatchObject({ x: 100, y: 100, w: 200, h: 200, cut: [100, 100, 200, 200] });
+    expect("shape" in cuts()[0]!).toBe(false);
+  });
+
+  it("an ellipse cut lands piece and fill with { k: \"ellipse\" } as ONE step, the piece selected", async () => {
+    await mount();
+    await setTool("cutout");
+    await setShape("ellipse");
+    const before = kit.session.project;
+    drag([
+      [100, 100],
+      [200, 130],
+      [300, 160],
+    ]);
+    // the final outline stays up, dashed, while the piece renders
+    expect(previews()).toHaveLength(1);
+    expect(previews()[0]!.getAttribute("d")).toMatch(/^M.*C/);
+    await settle();
+    expect(kit.session.steps).toBe(1);
+    expect(kit.session.history[0]).toBe(before);
+    const [c] = cuts();
+    const [f] = fills();
+    expect(c).toMatchObject({ x: 100, y: 100, w: 200, h: 60, cut: [100, 100, 200, 60], shape: { k: "ellipse" } });
+    expect(f).toMatchObject({ x: 100, y: 100, w: 200, h: 60, of: c!.id, c: "#f0f0f0", shape: { k: "ellipse" } });
+    expect(f!.shape).toBe(c!.shape);
+    expect(kit.ctx.selection.get()).toEqual([{ key: "P1", id: c!.id }]);
+    expect(previews()).toHaveLength(0);
+    // drawn clipped to its outline, the fill a path
+    const box = overlay().querySelector(`[data-id="${c!.id}"] .pdfmk-cutout__box`)!;
+    expect(box.style.clipPath).toMatch(/^path\(nonzero, "M/);
+    expect(overlay().querySelector(`[data-id="${f!.id}"]`)!.tagName.toLowerCase()).toBe("path");
+    // undo takes both away
+    kit.session.replace(kit.session.history.pop()!);
+    expect(marks()).toEqual([]);
+  });
+
+  it("a lasso cut lands with its outline and the tight box of what was drawn", async () => {
+    await mount();
+    await setTool("cutout");
+    await setShape("lasso");
+    // an octagon round (100..300, 100..180), ending short of where it began
+    const ring: [number, number][] = [
+      [140, 100], [260, 100], [300, 120], [300, 160], [260, 180], [140, 180], [100, 160], [100, 120], [130, 104],
+    ];
+    drag(ring);
+    // while drawn: the line so far and the guide back to the start (one frame)
+    await settle();
+    expect(kit.session.steps).toBe(1);
+    const [c] = cuts();
+    expect(c!.shape?.k).toBe("lasso");
+    expect([c!.x, c!.y, c!.w, c!.h]).toEqual([100, 100, 200, 80]);
+    expect(c!.cut).toEqual([100, 100, 200, 80]);
+    const pts = decodeOutline((c!.shape as { p: string }).p)!;
+    expect(pts.length / 2).toBeGreaterThanOrEqual(8);
+    expect(pts.length / 2).toBeLessThanOrEqual(9);
+    expect(fills()[0]!.shape).toBe(c!.shape);
+  });
+
+  it("a lasso shows its line and a guide back to the start while drawn", async () => {
+    await mount();
+    await setTool("cutout");
+    await setShape("lasso");
+    kit.pointer("pointerdown", 100, 100);
+    kit.pointer("pointermove", 200, 100);
+    kit.pointer("pointermove", 200, 200);
+    kit.runFrames();
+    expect(previews()[0]!.getAttribute("d")).toBe("M100 100L200 100L200 200");
+    expect(overlay().querySelector(".pdfmk-cut-guide")!.getAttribute("d")).toBe("M200 200L100 100");
+    kit.pointer("pointerup", 100, 200);
+    expect(overlay().querySelector(".pdfmk-cut-guide")).toBeNull();
+    await settle();
+    expect(cuts()).toHaveLength(1);
+  });
+
+  it("a polygon: four clicks and Enter cut; Escape drops it; nothing lands before it closes", async () => {
+    await mount();
+    await setTool("cutout");
+    await setShape("polygon");
+    click(100, 100, 0);
+    click(300, 110, 1000);
+    click(280, 200, 2000);
+    click(120, 190, 3000);
+    await settle();
+    expect(kit.session.steps).toBe(0);
+    expect(corners()).toBe(4);
+    expect(keyListeners()).toBe(1);
+    const enter = key("Enter");
+    expect(enter.defaultPrevented).toBe(true);
+    await settle();
+    expect(kit.session.steps).toBe(1);
+    const [c] = cuts();
+    expect(c).toMatchObject({ x: 100, y: 100, w: 200, h: 100, cut: [100, 100, 200, 100] });
+    expect(c!.shape?.k).toBe("polygon");
+    expect(decodeOutline((c!.shape as { p: string }).p)!.length).toBe(8);
+    expect(keyListeners()).toBe(0);
+    // a second polygon, three corners, then Escape: nothing
+    click(100, 400, 10_000);
+    click(200, 400, 11_000);
+    click(150, 500, 12_000);
+    expect(corners()).toBe(3);
+    key("Escape");
+    await settle();
+    expect(kit.session.steps).toBe(1);
+    expect(previews()).toHaveLength(0);
+    expect(keyListeners()).toBe(0);
+  });
+
+  it("a polygon closes on a click on its first corner and on a double-click", async () => {
+    await mount();
+    await setTool("cutout");
+    await setShape("polygon");
+    click(100, 100, 0);
+    click(300, 100, 1000);
+    click(300, 200, 2000);
+    click(102, 101, 3000); // within 8 px of the first corner
+    await settle();
+    expect(cuts()).toHaveLength(1);
+    click(100, 400, 10_000);
+    click(300, 400, 11_000);
+    click(300, 500, 12_000);
+    click(301, 501, 12_200); // the same spot again, quickly
+    await settle();
+    expect(cuts()).toHaveLength(2);
+    expect(decodeOutline((cuts()[1]!.shape as { p: string }).p)!.length / 2).toBe(3);
+  });
+
+  it("Delete and Ctrl+Z behind an open polygon take back a corner, not the selected piece or the last edit", async () => {
+    await mount(project({ P1: [fill(), piece()] }));
+    await setTool("cutout");
+    await setShape("polygon");
+    // the editor's own chords, as the window's bubble-phase shortcuts see them
+    const seen: string[] = [];
+    const shortcuts = (e: Event): void => {
+      seen.push((e as KeyboardEvent).key);
+    };
+    window.addEventListener("keydown", shortcuts);
+    try {
+      click(100, 400, 0);
+      click(300, 400, 1000);
+      click(300, 500, 2000);
+      kit.ctx.selection.set([{ key: "P1", id: "c" }]);
+      await kit.flush();
+      const before = kit.session.project;
+      expect(key("Delete").defaultPrevented).toBe(true);
+      expect(corners()).toBe(2);
+      expect(key("z", { ctrlKey: true }).defaultPrevented).toBe(true);
+      expect(corners()).toBe(1);
+      expect(key("Backspace").defaultPrevented).toBe(true);
+      // the only corner taken back: the polygon is gone
+      expect(previews()).toHaveLength(0);
+      expect(seen).toEqual([]);
+      expect(kit.session.project).toBe(before);
+      expect(marks()).toHaveLength(2);
+      // with nothing being cut the keys are the editor's again
+      key("Delete");
+      expect(seen).toEqual(["Delete"]);
+    } finally {
+      window.removeEventListener("keydown", shortcuts);
+    }
+  });
+
+  it("a press on a piece while a polygon is open is a corner, not a move", async () => {
+    await mount(project({ P1: [fill(), piece()] }));
+    await setTool("cutout");
+    await setShape("polygon");
+    click(50, 50, 0);
+    click(400, 50, 1000);
+    // on the piece (100..300 × 100..160)
+    click(200, 130, 2000);
+    kit.runFrames();
+    expect(corners()).toBe(3);
+    expect(cuts()[0]).toEqual(piece());
+    expect(kit.ctx.selection.get()).toEqual([]);
+    expect(kit.session.steps).toBe(0);
+    key("Enter");
+    await settle();
+    expect(cuts()).toHaveLength(2);
+    expect(cuts()[0]).toEqual(piece());
+  });
+
+  it("picking another tool or another shape drops an open polygon", async () => {
+    await mount();
+    await setTool("cutout");
+    await setShape("polygon");
+    click(100, 100, 0);
+    click(300, 100, 1000);
+    expect(corners()).toBe(2);
+    await setShape("lasso");
+    expect(previews()).toHaveLength(0);
+    expect(keyListeners()).toBe(0);
+    expect(kit.view.el.listenerCount("pointermove")).toBe(0);
+    await setShape("polygon");
+    click(100, 100, 5000);
+    click(300, 100, 6000);
+    click(300, 200, 7000);
+    expect(corners()).toBe(3);
+    await setTool("select");
+    expect(previews()).toHaveLength(0);
+    expect(keyListeners()).toBe(0);
+    key("Enter");
+    await settle();
+    expect(kit.session.steps).toBe(0);
+  });
+
+  it("deleting the page an open polygon is on drops it", async () => {
+    await mount();
+    await setTool("cutout");
+    await setShape("polygon");
+    click(100, 100, 0);
+    click(300, 100, 1000);
+    click(300, 200, 2000);
+    expect(corners()).toBe(3);
+    kit.session.commit((p) => ({ ...p, pdf: { ...p.pdf!, pages: p.pdf!.pages.filter((pg) => pg.id !== "P1") } }));
+    await kit.flush();
+    expect(keyListeners()).toBe(0);
+    key("Enter");
+    await settle();
+    expect(kit.session.steps).toBe(1); // the page deletion only
+    expect(marks()).toEqual([]);
+  });
+
+  it("a press inside a shaped piece's box but outside its outline starts a new cut", async () => {
+    const shape = { k: "ellipse" as const };
+    await mount(project({ P1: [fill({ shape }), piece({ shape })] }));
+    await setTool("cutout");
+    // the box's top-left corner (100, 100): outside the ellipse
+    drag([
+      [103, 103],
+      [140, 120],
+      [160, 140],
+    ]);
+    await settle();
+    expect(kit.session.steps).toBe(1);
+    expect(cuts()).toHaveLength(2);
+    expect(cuts()[0]).toEqual(piece({ shape }));
+    expect(cuts()[1]).toMatchObject({ x: 103, y: 103, w: 57, h: 37 });
+  });
+
+  it("a press inside the outline moves the piece; its fill stays", async () => {
+    const shape = { k: "ellipse" as const };
+    await mount(project({ P1: [fill({ shape }), piece({ shape })] }));
+    await setTool("cutout");
+    drag([
+      [200, 130],
+      [200, 160],
+      [200, 180],
+    ]);
+    kit.runFrames();
+    await settle();
+    expect(kit.session.steps).toBe(1);
+    expect(cuts()).toEqual([piece({ shape, y: 150 })]);
+    expect(fills()).toEqual([fill({ shape })]);
+    expect(kit.ctx.selection.get()).toEqual([{ key: "P1", id: "c" }]);
+  });
+
+  it("a press before the Cut out code has loaded does nothing, and the crosshair shows only once it has", async () => {
+    await mount();
+    kit.ctx.tools.update((s) => ({ ...s, tool: "cutout" }));
+    await kit.flush();
+    expect(kit.view.el.classList.contains("pdfmk-cur-cross")).toBe(false);
+    expect(kit.view.el.classList.contains("pdfmk-draw")).toBe(false);
+    drag([
+      [100, 100],
+      [300, 160],
+    ]);
+    await settle();
+    expect(kit.session.steps).toBe(0);
+    expect(kit.view.el.classList.contains("pdfmk-cur-cross")).toBe(true);
+    expect(kit.view.el.classList.contains("pdfmk-draw")).toBe(true);
+    drag([
+      [100, 100],
+      [300, 160],
+    ]);
+    await settle();
+    expect(kit.session.steps).toBe(1);
+  });
+
+  it("Backspace typed into a text field while a polygon is open edits the field, not the polygon", async () => {
+    await mount();
+    await setTool("cutout");
+    await setShape("polygon");
+    // the editor's rule: a text field is typing
+    kit.ctx.isTyping = (t) => String((t as { tagName?: unknown } | null)?.tagName ?? "").toUpperCase() === "INPUT";
+    const field = new FakeElement("input");
+    kit.doc.body.appendChild(field);
+    click(100, 100, 0);
+    click(300, 100, 1000);
+    click(300, 200, 2000);
+    field.focus();
+    const bs = key("Backspace");
+    expect(bs.defaultPrevented).toBe(false);
+    expect(bs.stopped).toBe(false);
+    expect(corners()).toBe(3);
+    const esc = key("Escape");
+    expect(esc.defaultPrevented).toBe(false);
+    expect(corners()).toBe(3);
+    field.blur();
+    key("Enter");
+    await settle();
+    expect(cuts()).toHaveLength(1);
+  });
+
+  it("the first-corner ring is 4 CSS px, 6 when a release there would close", async () => {
+    await mount();
+    await setTool("cutout");
+    await setShape("polygon");
+    kit.view.setZoom(2);
+    click(200, 200, 0);
+    click(400, 200, 1000);
+    click(400, 400, 2000);
+    kit.runFrames();
+    const ring = overlay().querySelector(".pdfmk-cut-first")!;
+    expect([ring.getAttribute("cx"), ring.getAttribute("cy"), ring.getAttribute("r")]).toEqual(["100", "100", "2"]);
+    expect(ring.classList.contains("pdfmk-cut-first--hot")).toBe(false);
+    // a hovering mouse near the first corner: a release there would close
+    kit.pointer("pointermove", 204, 203, { buttons: 0 });
+    kit.runFrames();
+    const hot = overlay().querySelector(".pdfmk-cut-first")!;
+    expect(hot.getAttribute("r")).toBe("3");
+    expect(hot.classList.contains("pdfmk-cut-first--hot")).toBe(true);
+    // the rubber band from the last corner to the pointer and on to the first
+    expect(overlay().querySelector(".pdfmk-cut-guide")!.getAttribute("d")).toBe("M200 200L102 101.5L100 100");
+    key("Escape");
+    expect(overlay().querySelector(".pdfmk-cut-first")).toBeNull();
+    expect(overlay().querySelector(".pdfmk-cut-guide")).toBeNull();
+  });
+
+  it("a cut ending while another is still settling keeps both previews apart", async () => {
+    await mount();
+    await setTool("cutout");
+    io.hold = true;
+    drag([
+      [100, 100],
+      [300, 160],
+    ]);
+    await settle();
+    expect(io.held).toHaveLength(1);
+    drag([
+      [350, 400],
+      [450, 470],
+    ]);
+    await settle();
+    expect(io.held).toHaveLength(2);
+    expect(previews()).toHaveLength(2);
+    const ds = previews().map((p) => p.getAttribute("d"));
+    // the first lands (its sample, then its piece): only its own preview goes
+    io.held[0]!();
+    await settle();
+    io.held[2]!();
+    await settle();
+    expect(cuts()).toHaveLength(1);
+    expect(previews().map((p) => p.getAttribute("d"))).toEqual([ds[1]]);
+    io.held[1]!();
+    await settle();
+    io.held[3]!();
+    await settle();
+    expect(cuts()).toHaveLength(2);
+    expect(previews()).toHaveLength(0);
+  });
+
+  it("the editor closing with a polygon open leaves no listener behind", async () => {
+    await mount();
+    await setTool("cutout");
+    await setShape("polygon");
+    click(100, 100, 0);
+    click(300, 100, 1000);
+    expect(keyListeners()).toBe(1);
+    part!.dispose();
+    part = null;
+    expect(keyListeners()).toBe(0);
+    expect(kit.view.el.listenerCount("pointermove")).toBe(0);
   });
 });
