@@ -1199,7 +1199,8 @@ function mount(
       (m) => {
         cutToolLoading = false;
         if (disposed || cutTool) return;
-        cutTool = m.mountCutTool(ctx, { select: selectTool });
+        // the Elements shelf sits at the foot of the right-hand panel
+        cutTool = m.mountCutTool(ctx, { select: selectTool, footer: (n) => inspector.setFooter(n) });
       },
       (e: unknown) => {
         cutToolLoading = false;

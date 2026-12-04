@@ -9,9 +9,12 @@
 // else: the surface (and its pointer listeners) exists only while Cut out is
 // the tool and the stage is in no mode; the gesture adds its key listener
 // from a press to the end of the draft; the preview exists only while an
-// outline is drawn.
+// outline is drawn. Every cut is also kept on the Elements shelf (in the same
+// step), which is shown at the foot of the right-hand panel only while Cut
+// out is the tool.
 
 import "./cut-tool.css";
+import { ELEMENTS_FULL_NOTICE } from "../../core/elements";
 import { describeError } from "../../core/ipc";
 import { isTypingTarget, shortcutsBlocked } from "../../core/shortcuts";
 import type { CutOutline } from "../../core/cut-outline";
@@ -23,6 +26,7 @@ import { findLayer, isPiece } from "../layers";
 import { cutDrawer, loadCutDraw } from "../render/cut-slot";
 import { withTool } from "../tool-state";
 import { cutLayer, isRefusal, pickCutTarget, type CutRefusal } from "./cut-model";
+import { keepPhotoElement, mountPhotoShelf, type PhotoShelf } from "./elements";
 
 export const CUT_NO_PHOTO = "Cut out works on photos. There's no photo inside that outline.";
 export const CUT_PIECE_AGAIN = "A cut-out can't be cut again. Draw around part of the photo instead.";
@@ -62,8 +66,19 @@ function refusalText(r: CutRefusal["refused"]): string | null {
   }
 }
 
-export function mountCutTool(ctx: ImageEditorCtx, deps: { select: CutSelectHooks }): CutTool {
+export interface CutToolDeps {
+  select: CutSelectHooks;
+  /** Put a node at the foot of the right-hand panel and keep it there (null
+   *  takes it away): where the Elements shelf goes. Absent = no shelf. */
+  footer?(node: HTMLElement | null): void;
+}
+
+export function mountCutTool(ctx: ImageEditorCtx, deps: CutToolDeps): CutTool {
   let disposed = false;
+  /** the Elements shelf, while Cut out is the tool */
+  let shelf: PhotoShelf | null = null;
+  /** "the oldest element was removed" is said once per editor */
+  let noticeShown = false;
   /** the drawer is loaded: presses may start */
   let ready = cutDrawer() !== null;
   let loading = false;
@@ -229,8 +244,18 @@ export function mountCutTool(ctx: ImageEditorCtx, deps: { select: CutSelectHooks
         refuse(made.refused);
         return;
       }
-      ctx.session.commit(() => made.project);
+      // The piece, its spot and its element: one step, one Undo.
+      let pushed = 0;
+      ctx.session.commit(() => {
+        const k = keepPhotoElement(made.project, made.trackId);
+        pushed = k.pushedOut;
+        return k.project;
+      });
       ctx.selection.set(made.trackId);
+      if (pushed > 0 && !noticeShown) {
+        noticeShown = true;
+        toast.info(ELEMENTS_FULL_NOTICE);
+      }
     } finally {
       clearPreview();
     }
@@ -411,6 +436,13 @@ export function mountCutTool(ctx: ImageEditorCtx, deps: { select: CutSelectHooks
     }
     if (s.tool === "cutout" && m === "idle") mountSurface();
     else unmountSurface();
+    // The shelf goes with the tool, not the mode: a crop makes the panel inert.
+    const footer = deps.footer;
+    if (s.tool === "cutout" && footer) shelf ??= mountPhotoShelf(ctx, { footer, cancelDraft: cancel });
+    else if (shelf) {
+      shelf.dispose();
+      shelf = null;
+    }
   };
 
   const unTools = ctx.tools.subscribe(sync);
@@ -425,11 +457,14 @@ export function mountCutTool(ctx: ImageEditorCtx, deps: { select: CutSelectHooks
   sync();
 
   return {
-    busy: () => drafting || press !== null || gesture.open(),
+    // a tile dragged from the shelf takes Escape too
+    busy: () => drafting || press !== null || gesture.open() || (shelf?.dragging() ?? false),
     dispose(): void {
       if (disposed) return;
       cancel();
       disposed = true;
+      shelf?.dispose();
+      shelf = null;
       gesture.dispose();
       unTools();
       unMode();

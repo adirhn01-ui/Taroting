@@ -348,6 +348,9 @@ export function mountImageInspector(
    *  dropping the colour it is previewing (synchronous: the window is
    *  closing, and its save reads the store). */
   dropPreview(): void;
+  /** Keep `node` at the end of the panel, below whatever it shows, across
+   *  every rebuild (null: none). The Elements shelf of Cut out lives there. */
+  setFooter(node: HTMLElement | null): void;
   dispose(): void;
 } {
   // The second class scopes this panel's own rules (inspector.css) over the
@@ -362,6 +365,8 @@ export function mountImageInspector(
   let syncs: (() => void)[] = [];
   /** The structure the DOM was built for. */
   let builtKey: string | null = null;
+  /** The node kept at the panel's foot (setFooter), or null. */
+  let foot: HTMLElement | null = null;
 
   /* -------- gestures (live edit → one commit) -------- */
 
@@ -1336,8 +1341,27 @@ export function mountImageInspector(
   function releaseFocus(): boolean {
     const a = document.activeElement;
     if (!(a instanceof HTMLElement) || !host.contains(a)) return false;
+    // The footer holds no field that commits on blur, and a placement from it
+    // rebuilds the panel: the keyboard stays where it is.
+    if (foot?.contains(a)) return false;
     a.blur();
     return true;
+  }
+
+  /** Empty the panel, but leave the footer attached: a focused node that is
+   *  taken out of the document loses the focus, even when it is put back. */
+  function clearHost(): void {
+    if (foot === null || foot.parentNode !== host) {
+      host.replaceChildren();
+      return;
+    }
+    for (const c of Array.from(host.children)) if (c !== foot) c.remove();
+  }
+
+  /** Add a node to the panel, above the footer. */
+  function put(node: Node): void {
+    if (foot !== null && foot.parentNode === host) host.insertBefore(node, foot);
+    else host.appendChild(node);
   }
 
   function rebuild(key: string): void {
@@ -1348,14 +1372,16 @@ export function mountImageInspector(
     // that commit may have changed what to build (a generator's stamp).
     if (releaseFocus()) key = structKey();
     clearBuild();
-    host.replaceChildren();
+    clearHost();
     builtKey = key;
+    // the footer stays the panel's last child, whatever is built above it
+    if (foot !== null && foot.parentNode !== host) host.appendChild(foot);
     const l = selected();
     if (!l) {
-      host.appendChild(buildCanvasPanel());
+      put(buildCanvasPanel());
       return;
     }
-    host.appendChild(buildHeader(l));
+    put(buildHeader(l));
     const body = el("div", "insp-body");
     if (l.kind === "text") {
       body.appendChild(
@@ -1389,7 +1415,7 @@ export function mountImageInspector(
     body.appendChild(buildLayerSection(l));
     if (isPiece(l)) body.appendChild(buildCutSection(l));
     body.appendChild(buildAdjustSection(l));
-    host.appendChild(body);
+    put(body);
   }
 
   /** Values only, unless the structure changed. */
@@ -1430,7 +1456,9 @@ export function mountImageInspector(
   // another layer rebuilds the panel around a field that never lost focus.
   const onPressOutside = (e: PointerEvent): void => {
     if (gestures.pending === 0 && typedCrop === null && !host.contains(document.activeElement)) return;
-    if (e.target instanceof Node && host.contains(e.target)) return;
+    // The footer counts as outside: a press there (placing an element) acts
+    // on the project, so what was typed above lands first.
+    if (e.target instanceof Node && host.contains(e.target) && !foot?.contains(e.target)) return;
     flushGestures();
     typedCrop?.();
     releaseFocus();
@@ -1466,6 +1494,12 @@ export function mountImageInspector(
       // a solid's or a text's picker: back to its last finished pick
       livePicker?.dropPreview();
     },
+    setFooter(node: HTMLElement | null): void {
+      if (disposed || node === foot) return;
+      if (foot !== null && foot.parentNode === host) foot.remove();
+      foot = node;
+      if (node !== null) host.appendChild(node);
+    },
     dispose(): void {
       if (disposed) return;
       // First: clearBuild's flush and the picker's close both commit, and a
@@ -1477,6 +1511,7 @@ export function mountImageInspector(
       unsubSession();
       unsubMode();
       host.inert = false;
+      foot = null;
       host.replaceChildren();
       host.classList.remove("inspector", "imged-inspector");
     },
