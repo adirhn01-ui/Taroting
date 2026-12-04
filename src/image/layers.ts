@@ -16,7 +16,11 @@ import type {
   Clip,
   ClipAdjust,
   ClipCrop,
+  ClipHole,
+  ClipPiece,
   ClipTransform,
+  CutBox,
+  CutShape,
   Generator,
   ImageExportPreset,
   ImageMeta,
@@ -44,7 +48,8 @@ import {
   validateStroke,
   type StrokeTotals,
 } from "./strokes";
-import { IMAGE_SCALE_GUARD, layerToCanvas } from "./geom";
+import { cleanCutShape, cutShapePoints, sameCutShape, CUT_SHAPE_TOTAL_POINTS } from "../core/cut-shape";
+import { IMAGE_SCALE_GUARD, layerToCanvas, syOf } from "./geom";
 
 export type LayerKind = "photo" | "drawing" | "text" | "solid";
 
@@ -173,10 +178,14 @@ function withMedia(p: ProjectFile, next: ReadonlyMap<string, MediaRef>): Project
   return { ...p, media: p.media.map((m) => next.get(m.id) ?? m) };
 }
 
+/** What a photo layer's clip may carry besides its transform: its adjust and
+ *  (Cut out) its piece outline and spots. Keys left out are not written. */
+export type LayerClipExtra = Partial<Pick<Clip, "adjust" | "piece" | "holes">>;
+
 /** A layer's one clip: pinned to 0..1 at speed 1 — an image project has no
  *  time, and these are the values every timeline helper accepts. */
-function layerClip(mediaId: string, transform: ClipTransform): Clip {
-  return {
+export function layerClip(mediaId: string, transform: ClipTransform, extra?: LayerClipExtra): Clip {
+  const clip: Clip = {
     id: uid(),
     mediaId,
     timelineStart: 0,
@@ -186,20 +195,25 @@ function layerClip(mediaId: string, transform: ClipTransform): Clip {
     transform,
     audio: defaultAudio(),
   };
+  if (extra?.adjust !== undefined) clip.adjust = extra.adjust;
+  if (extra?.piece !== undefined) clip.piece = extra.piece;
+  if (extra?.holes !== undefined && extra.holes.length > 0) clip.holes = extra.holes;
+  return clip;
 }
 
 /** Insert a new layer (its track and its MediaRef) directly above the layer
  *  whose track is `above`, or at the top when `above` is null, absent or not
  *  a layer. Drops the placeholder empty video track, if any: once a layer
  *  exists, the timeline's ">= 1 video track" invariant is met by it. */
-function insertLayer(
+export function insertLayer(
   p: ProjectFile,
   name: string,
   media: MediaRef,
   transform: ClipTransform,
   above: string | null | undefined,
+  extra?: LayerClipExtra,
 ): { project: ProjectFile; trackId: string } {
-  const clip = layerClip(media.id, transform);
+  const clip = layerClip(media.id, transform, extra);
   const track: Track = { id: uid(), kind: "video", name, muted: false, clips: [clip] };
   const kept = p.timeline.tracks.filter((t) => !(t.kind === "video" && t.clips.length === 0));
   let at = 0;
@@ -236,7 +250,9 @@ function side(v: number | undefined, fallback: number): number {
  *  side and the layer side have the same parity: a 200 px photo on a 641 px
  *  canvas starts at 220.5, and an export at 100% then filters every pixel
  *  between two source pixels — visibly soft for a screenshot or text. Read
- *  through `layerToCanvas`, so a rotation or a crop is accounted for. */
+ *  through `layerToCanvas`, so a rotation or a crop is accounted for. A
+ *  squished piece is resampled vertically whatever its scale, so it is left
+ *  where it is. */
 export function alignToPixels(
   t: ClipTransform,
   srcW: number,
@@ -244,7 +260,7 @@ export function alignToPixels(
   canvasW: number,
   canvasH: number,
 ): ClipTransform {
-  if (t.scale !== 1) return t;
+  if (t.scale !== 1 || syOf(t) !== 1) return t;
   const m = layerToCanvas(t, srcW, srcH, canvasW, canvasH);
   const dx = Math.round(m[4]) - m[4];
   const dy = Math.round(m[5]) - m[5];
@@ -501,14 +517,43 @@ export function addTextLayer(
   return insertLayer(p, "Text", media, alignToPixels(t, bw, bh, W, H), opts?.above);
 }
 
+/** `tracks` without any spot whose piece is one of `gone`: deleting a
+ *  cut-out brings the pixels under it back, on every layer that showed its
+ *  spot. Untouched tracks keep their reference; the same array when nothing
+ *  held such a spot (one `holes` read per clip). */
+function dropHolesOf(tracks: Track[], gone: ReadonlySet<string>): Track[] {
+  let out: Track[] | null = null;
+  for (let i = 0; i < tracks.length; i++) {
+    const t = tracks[i]!;
+    let clips: Clip[] | null = null;
+    for (let j = 0; j < t.clips.length; j++) {
+      const c = t.clips[j]!;
+      const holes = c.holes;
+      if (holes === undefined || !holes.some((h) => gone.has(h.of))) continue;
+      const kept = holes.filter((h) => !gone.has(h.of));
+      const next: Clip = { ...c, holes: kept };
+      if (kept.length === 0) delete next.holes;
+      clips ??= t.clips.slice();
+      clips[j] = next;
+    }
+    if (clips === null) continue;
+    out ??= tracks.slice();
+    out[i] = { ...t, clips };
+  }
+  return out ?? tracks;
+}
+
 /** Removes the layer's clip AND its MediaRef; drops the track unless it is
  *  the last video track (then leaves it empty — the ">= 1 video track"
- *  invariant). */
+ *  invariant). A removed cut-out takes its spots off every layer with it. */
 export function removeLayer(p: ProjectFile, trackId: string): ProjectFile {
   const track = p.timeline.tracks.find((t) => t.id === trackId && t.kind === "video");
   if (!track || track.clips.length === 0) return p;
   const doomed = new Set(track.clips.map((c) => c.mediaId));
-  const others = p.timeline.tracks.filter((t) => t !== track);
+  const others = dropHolesOf(
+    p.timeline.tracks.filter((t) => t !== track),
+    new Set([trackId]),
+  );
   // Never strand a MediaRef another clip still uses (1:1 makes that moot on a
   // validated project; this keeps a hand-built one intact).
   for (const t of others) for (const c of t.clips) doomed.delete(c.mediaId);
@@ -651,7 +696,8 @@ function sameCrop(a: ClipCrop | undefined, b: ClipCrop | undefined): boolean {
 }
 
 /** Patch a layer's transform. A `crop: undefined` in the patch removes the
- *  crop. Same reference when every patched value is already current. */
+ *  crop, and a `sy: undefined` the squish. Same reference when every patched
+ *  value is already current. */
 export function setLayerTransform(
   p: ProjectFile,
   trackId: string,
@@ -669,7 +715,101 @@ export function setLayerTransform(
   if (!changed) return p;
   const next: ClipTransform = { ...cur, ...patch };
   if ("crop" in patch && patch.crop === undefined) delete next.crop;
+  if ("sy" in patch && patch.sy === undefined) delete next.sy;
   return withClip(p, l, { ...l.clip, transform: next });
+}
+
+/* ------------------------------------------------------------------ */
+/* Cut out: pieces and the spots they leave                            */
+/* ------------------------------------------------------------------ */
+
+/** Spots one photo layer may hold. A cut on a full photo is refused; a file
+ *  holding more keeps the first ones. `image_rules.rs` refuses a save past it. */
+export const CUT_HOLES_MAX = 64;
+
+const NO_HOLES: readonly ClipHole[] = Object.freeze([]);
+
+/** Is this layer a Cut out piece? */
+export function isPiece(l: Layer): boolean {
+  return l.kind === "photo" && l.clip.piece !== undefined;
+}
+
+/** The spots on a layer, in cut order (empty for every layer without one). */
+export function holesOf(l: Layer): readonly ClipHole[] {
+  return l.clip.holes ?? NO_HOLES;
+}
+
+/** Does the project hold a piece or a spot anywhere? Reads only the raw keys
+ *  and never throws, so it may run on a project that has not been validated
+ *  yet (the editor asks before it mounts, to load the cut drawing first). */
+export function hasCuts(p: ProjectFile): boolean {
+  const tracks = (p as { timeline?: { tracks?: unknown } } | null)?.timeline?.tracks;
+  if (!Array.isArray(tracks)) return false;
+  for (const t of tracks as unknown[]) {
+    const clips = isObject(t) ? t.clips : undefined;
+    if (!Array.isArray(clips)) continue;
+    for (const c of clips as unknown[]) {
+      if (isObject(c) && (c.piece !== undefined || c.holes !== undefined)) return true;
+    }
+  }
+  return false;
+}
+
+/** Fill behind of a piece, as its first spot says: "transparent" (the pixels
+ *  are removed), "none" (the original shows) or a "#rrggbb". Null when no
+ *  layer holds a spot of that piece (a duplicated piece, or one whose source
+ *  was deleted): there is nothing to fill. */
+export function pieceFillOf(p: ProjectFile, pieceId: string): string | null {
+  for (const l of layersOf(p)) {
+    const holes = l.clip.holes;
+    if (holes === undefined) continue;
+    for (const h of holes) if (h.of === pieceId) return h.c ?? "transparent";
+  }
+  return null;
+}
+
+/** Set Fill behind on EVERY spot of the piece, on every layer (the source and
+ *  any later piece that carries it), so the spot looks the same wherever it
+ *  shows. `undefined` = Transparent, "none" = None, else a colour
+ *  `normalizeHexColor` reads (stored lower-case #rrggbb). An unreadable
+ *  colour, a piece without spots, or no change → same reference. */
+export function setPieceFill(p: ProjectFile, pieceId: string, c: "none" | string | undefined): ProjectFile {
+  let v: string | undefined = c;
+  if (c !== undefined && c !== "none") {
+    v = normalizeHexColor(c, "");
+    if (v === "") return p;
+  }
+  let changed = false;
+  const tracks = p.timeline.tracks.map((t) => {
+    let clips: Clip[] | null = null;
+    for (let j = 0; j < t.clips.length; j++) {
+      const clip = t.clips[j]!;
+      const holes = clip.holes;
+      if (holes === undefined || !holes.some((h) => h.of === pieceId && h.c !== v)) continue;
+      const next = holes.map((h) => {
+        if (h.of !== pieceId || h.c === v) return h;
+        const out: ClipHole = { ...h };
+        if (v === undefined) delete out.c;
+        else out.c = v;
+        return out;
+      });
+      clips ??= t.clips.slice();
+      clips[j] = { ...clip, holes: next };
+    }
+    if (clips === null) return t;
+    changed = true;
+    return { ...t, clips };
+  });
+  return changed ? withTracks(p, tracks) : p;
+}
+
+/** "Cut-out N" with the first N (from the piece count + 1) no layer uses. */
+export function nextPieceName(p: ProjectFile): string {
+  const layers = layersOf(p);
+  const names = new Set(layers.map((l) => l.name));
+  let n = layers.filter(isPiece).length + 1;
+  while (names.has(`Cut-out ${n}`)) n++;
+  return `Cut-out ${n}`;
 }
 
 function sameAdjust(a: ClipAdjust | undefined, b: ClipAdjust | undefined): boolean {
@@ -916,7 +1056,10 @@ const finiteOr = (v: unknown, fallback: number): number =>
  *  scale inside IMAGE_SCALE_GUARD (a scale that is not one reads as 1),
  *  finite offsets, an opacity in [0, 1] — `globalAlpha` IGNORES an assignment
  *  outside that and keeps the previous layer's value — and a crop that
- *  describes a rectangle (else none). Same reference when clean. */
+ *  describes a rectangle (else none). A squish `sy` stays only when it is a
+ *  finite number that keeps `scale × sy` inside the guard; one within 1e-9 of
+ *  1 is no squish and goes, so a squish dragged back writes nothing. Same
+ *  reference when clean. */
 function cleanTransform(t: ClipTransform): ClipTransform {
   const r = t.rotate as number;
   const rotate: ClipTransform["rotate"] = r === 90 || r === 180 || r === 270 ? r : 0;
@@ -942,6 +1085,17 @@ function cleanTransform(t: ClipTransform): ClipTransform {
       (c.h as number) > 0;
     if (!ok) crop = undefined;
   }
+  const syRaw = t.sy as unknown;
+  let sy: number | undefined;
+  if (syRaw !== undefined) {
+    const kept =
+      typeof syRaw === "number" &&
+      Number.isFinite(syRaw) &&
+      Math.abs(syRaw - 1) > 1e-9 &&
+      scale * syRaw >= IMAGE_SCALE_GUARD.min &&
+      scale * syRaw <= IMAGE_SCALE_GUARD.max;
+    if (kept) sy = syRaw;
+  }
   if (
     rotate === t.rotate &&
     scale === t.scale &&
@@ -950,21 +1104,120 @@ function cleanTransform(t: ClipTransform): ClipTransform {
     opacity === t.opacity &&
     flipH === t.flipH &&
     flipV === t.flipV &&
-    crop === t.crop
+    crop === t.crop &&
+    sy === syRaw
   ) {
     return t;
   }
   const out: ClipTransform = { ...t, rotate, scale, x, y, opacity, flipH, flipV };
   if (crop) out.crop = crop;
   else delete out.crop;
+  if (sy !== undefined) out.sy = sy;
+  else delete out.sy;
   return out;
+}
+
+/** Most a cut box's corner or side may measure, in source px: a 65535 px
+ *  canvas at the smallest scale the guard allows spans about 6.6e8. */
+const CUT_BOX_LIMIT = 1e9;
+
+/** A cut box from a file: exactly four finite numbers, `|x|, |y| <=` the
+ *  limit (a box may reach past the picture's edge) and sides above 0 and at
+ *  most the limit. The same array when it is one, else null. */
+export function cleanCutBox(raw: unknown): CutBox | null {
+  if (!Array.isArray(raw) || raw.length !== 4) return null;
+  const [x, y, w, h] = raw as unknown[];
+  const num = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
+  if (!num(x) || !num(y) || !num(w) || !num(h)) return null;
+  if (Math.abs(x) > CUT_BOX_LIMIT || Math.abs(y) > CUT_BOX_LIMIT) return null;
+  if (!(w > 0 && w <= CUT_BOX_LIMIT && h > 0 && h <= CUT_BOX_LIMIT)) return null;
+  return raw as CutBox;
+}
+
+/** Outline points the project may still hold: every outline its layers store
+ *  (pieces, then spots, top layer first) spends from one count, so a crafted
+ *  file cannot make the editor decode millions of points. */
+export interface CutBudget {
+  left: number;
+}
+
+export function newCutBudget(): CutBudget {
+  return { left: CUT_SHAPE_TOTAL_POINTS };
+}
+
+/** A shape through `cleanCutShape`, its points taken from the budget. `same`
+ *  when the raw value was already exactly the clean one (kept by reference,
+ *  so a clean project stays the same object). */
+function cleanShapeIn(raw: unknown, budget: CutBudget): { shape: CutShape | undefined; same: boolean } {
+  if (raw === undefined) return { shape: undefined, same: true };
+  const clean = cleanCutShape(raw, budget.left);
+  if (clean === undefined) return { shape: undefined, same: false };
+  budget.left -= cutShapePoints(clean);
+  const o = raw as Record<string, unknown>;
+  const same = Object.keys(o).length === (clean.k === "ellipse" ? 1 : 2) && sameCutShape(o as CutShape, clean);
+  return same ? { shape: raw as CutShape, same: true } : { shape: clean, same: false };
+}
+
+const onlyKeys = (o: Record<string, unknown>, keys: readonly string[]): boolean =>
+  Object.keys(o).every((k) => keys.includes(k));
+
+/** A piece from a file, or undefined (the layer is then a plain photo).
+ *  Fresh only when something was repaired. */
+function cleanPiece(raw: unknown, budget: CutBudget): ClipPiece | undefined {
+  if (!isObject(raw)) return undefined;
+  const box = cleanCutBox(raw.box);
+  if (box === null) return undefined;
+  const { shape, same } = cleanShapeIn(raw.shape, budget);
+  if (same && onlyKeys(raw, ["box", "shape"])) return raw as unknown as ClipPiece;
+  return shape === undefined ? { box } : { box, shape };
+}
+
+const HOLE_KEYS = ["of", "box", "shape", "c"] as const;
+
+/** Spots from a file: the first CUT_HOLES_MAX entries, each a plain object
+ *  with a track id, a box, an outline (a bad one leaves the spot as its box)
+ *  and Fill behind ("none", a lower-case #rrggbb, else Transparent). Bad
+ *  entries are dropped one by one; none left → undefined. */
+function cleanHoles(raw: unknown, budget: CutBudget): ClipHole[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  let out: ClipHole[] | null = raw.length > CUT_HOLES_MAX ? [] : null;
+  const n = Math.min(raw.length, CUT_HOLES_MAX);
+  for (let i = 0; i < n; i++) {
+    const h: unknown = raw[i];
+    let clean: ClipHole | null = null;
+    let same = false;
+    if (isObject(h) && typeof h.of === "string" && h.of.length >= 1 && h.of.length <= 64) {
+      const box = cleanCutBox(h.box);
+      if (box !== null) {
+        const s = cleanShapeIn(h.shape, budget);
+        const cRaw = h.c;
+        const c = cRaw === undefined ? undefined : cRaw === "none" ? "none" : normalizeHexColor(cRaw, "") || undefined;
+        same = s.same && c === cRaw && onlyKeys(h, HOLE_KEYS);
+        clean = same ? (h as unknown as ClipHole) : { of: h.of, box };
+        if (!same) {
+          if (s.shape !== undefined) clean.shape = s.shape;
+          if (c !== undefined) clean.c = c;
+        }
+      }
+    }
+    if (out === null && !same) out = (raw as ClipHole[]).slice(0, i);
+    if (out !== null && clean !== null) out.push(clean);
+  }
+  const result = out ?? (raw as ClipHole[]);
+  return result.length > 0 ? result : undefined;
 }
 
 /** The one clip of a layer: time pinned to 0..1 at speed 1, no keyframes, a
  *  clean transform, and adjustments only on a photo (sanitized; identity or
- *  garbage deletes the key). Same reference when clean. */
-function cleanClip(c: Clip, photo: boolean): Clip {
-  const transform = cleanTransform(c.transform ?? defaultTransform());
+ *  garbage deletes the key). Cut out's `piece` and `holes` only on a photo
+ *  too (`media` is the layer's MediaRef, null for any other kind), their
+ *  outlines spending `budget`; a piece without a crop gets its box clipped to
+ *  the picture, and a piece whose box misses the picture becomes a plain
+ *  photo. Same reference when clean: a clip without cut keys reads two absent
+ *  keys and is cleaned exactly as before. */
+export function cleanClip(c: Clip, media: MediaRef | null, budget: CutBudget): Clip {
+  const photo = media !== null;
+  let transform = cleanTransform(c.transform ?? defaultTransform());
   const rawAdjust = (c as { adjust?: unknown }).adjust;
   let adjust: ClipAdjust | undefined;
   let adjustSame = rawAdjust === undefined;
@@ -972,6 +1225,27 @@ function cleanClip(c: Clip, photo: boolean): Clip {
     adjust = sanitizeAdjust(rawAdjust);
     adjustSame = isObject(rawAdjust) && sameAdjust(rawAdjust as unknown as ClipAdjust, adjust);
   }
+  const rawPiece = (c as { piece?: unknown }).piece;
+  const rawHoles = (c as { holes?: unknown }).holes;
+  let piece: ClipPiece | undefined;
+  let holes: ClipHole[] | undefined;
+  if (photo && rawPiece !== undefined) {
+    piece = cleanPiece(rawPiece, budget);
+    if (piece !== undefined && transform.crop === undefined) {
+      // The piece's window is its box on the picture; an older Taroting (or a
+      // hand edit) may have left none.
+      const [bx, by, bw, bh] = piece.box;
+      const mw = typeof media.width === "number" && media.width > 0 ? media.width : Infinity;
+      const mh = typeof media.height === "number" && media.height > 0 ? media.height : Infinity;
+      const x0 = Math.max(bx, 0);
+      const y0 = Math.max(by, 0);
+      const x1 = Math.min(bx + bw, mw);
+      const y1 = Math.min(by + bh, mh);
+      if (x1 > x0 && y1 > y0) transform = { ...transform, crop: { x: x0, y: y0, w: x1 - x0, h: y1 - y0 } };
+      else piece = undefined;
+    }
+  }
+  if (photo && rawHoles !== undefined) holes = cleanHoles(rawHoles, budget);
   if (
     c.timelineStart === 0 &&
     c.srcIn === 0 &&
@@ -979,7 +1253,9 @@ function cleanClip(c: Clip, photo: boolean): Clip {
     c.speed === 1 &&
     c.keyframes === undefined &&
     transform === c.transform &&
-    adjustSame
+    adjustSame &&
+    piece === rawPiece &&
+    holes === rawHoles
   ) {
     return c;
   }
@@ -987,7 +1263,41 @@ function cleanClip(c: Clip, photo: boolean): Clip {
   delete out.keyframes;
   if (adjust) out.adjust = adjust;
   else delete out.adjust;
+  if (piece) out.piece = piece;
+  else delete out.piece;
+  if (holes) out.holes = holes;
+  else delete out.holes;
   return out;
+}
+
+/** Spots whose piece is gone (no layer of that id holds a `piece`; also a
+ *  0.9.6 deletion of the piece) or that sit on their own piece (a hole of
+ *  itself would erase it) are dropped. Same array when none was. */
+function dropDanglingHoles(tracks: Track[]): Track[] {
+  const pieces = new Set<string>();
+  let anyHoles = false;
+  for (const t of tracks) {
+    const c = t.clips[0];
+    if (c === undefined) continue;
+    if (c.piece !== undefined) pieces.add(t.id);
+    if (c.holes !== undefined) anyHoles = true;
+  }
+  if (!anyHoles) return tracks;
+  let out: Track[] | null = null;
+  for (let i = 0; i < tracks.length; i++) {
+    const t = tracks[i]!;
+    const c = t.clips[0];
+    const holes = c?.holes;
+    if (c === undefined || holes === undefined) continue;
+    const ok = (h: ClipHole): boolean => h.of !== t.id && pieces.has(h.of);
+    if (holes.every(ok)) continue;
+    const kept = holes.filter(ok);
+    const clip: Clip = { ...c, holes: kept };
+    if (kept.length === 0) delete clip.holes;
+    out ??= tracks.slice();
+    out[i] = { ...t, clips: [clip] };
+  }
+  return out ?? tracks;
 }
 
 /** Every stroke of a raw `chunks` value through `validateStroke`. Chunks that
@@ -1184,7 +1494,9 @@ export function validateImageProject(p: ProjectFile): ImageValidation {
   const cleanMedia = new Map<string, MediaRef>();
   const copies: MediaRef[] = [];
   const used = new Set<string>();
-  const tracks: Track[] = [];
+  let tracks: Track[] = [];
+  // One count of outline points for the whole project, spent top layer first.
+  const cutBudget = newCutBudget();
   for (const track of layerTracks) {
     const raw = track.clips[0]!;
     let media = cleanMedia.get(raw.mediaId);
@@ -1215,7 +1527,7 @@ export function validateImageProject(p: ProjectFile): ImageValidation {
       }
       cleanMedia.set(raw.mediaId, media);
     }
-    let clip = cleanClip(raw, !media.generator);
+    let clip = cleanClip(raw, media.generator ? null : media, cutBudget);
     if (used.has(raw.mediaId)) {
       const copy: MediaRef = { ...media, id: uid() };
       copies.push(copy);
@@ -1242,6 +1554,7 @@ export function validateImageProject(p: ProjectFile): ImageValidation {
     }
     tracks.push(keep ?? { id: uid(), kind: "video", name: "Layer", muted: false, clips: [] });
   }
+  tracks = dropDanglingHoles(tracks);
   if (tracks.length !== tl.tracks.length || tracks.some((t, i) => t !== tl.tracks[i])) {
     changed = true;
   }

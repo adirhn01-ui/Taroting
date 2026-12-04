@@ -392,6 +392,10 @@ pub struct ClipCrop {
     pub h: f64,
 }
 
+/// Image projects also write `sy` here (0.9.7, the squish of a Cut out
+/// piece), which is not a typed field: like a clip's `piece` and `holes` it
+/// travels in the raw value `save_project` writes, is checked there
+/// (`image_rules::check_cuts`), and the video exporter never reads it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ClipTransform {
@@ -438,6 +442,13 @@ pub struct ClipKeyframes {
     pub opacity: Option<Vec<Keyframe>>,
 }
 
+/// Image projects, photo layers only, carry two more keys that are not typed
+/// fields (0.9.7, Cut out): `piece` (this layer is a cut-out of another:
+/// `{box, shape?}`) and `holes` (the spots cuts left on it: `[{of, box,
+/// shape?, c?}]`), plus `transform.sy`. serde ignores them here and the save
+/// path writes the raw value, so they travel untouched; `image_rules::check_cuts`
+/// checks them on that raw value. Typing them would add fields to every clip
+/// the video exporter builds, for nothing it reads.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Clip {
@@ -592,7 +603,9 @@ pub struct ProjectFile {
     /// by being opaque — the 0.9.5 page picture's `bg: true` on an image mark,
     /// the 0.9.6 mark opacity `o` and shape look (`f`, `d`, `r`), and the
     /// 0.9.6 cut-out (`t: "cutout"`, `src`, `page`, `cut`) and its fill
-    /// (`t: "cutfill"`, `of`, optional `c`) included: present only when set,
+    /// (`t: "cutfill"`, `of`, optional `c`) included, and the 0.9.7 cut
+    /// outline (`shape` on a cut-out and on its fill: `{"k":"ellipse"}`, or
+    /// `{"k":"polygon"|"lasso","p":"<base64>"}`): present only when set,
     /// carried as written.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pdf: Option<Value>,

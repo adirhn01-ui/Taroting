@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { ClipTransform } from "../core/types";
-import { canvasToLayer, hitLayer, layerCorners, layerToCanvas } from "./geom";
+import { canvasToLayer, hitLayer, layerCorners, layerDensity, layerToCanvas, syOf } from "./geom";
 
 const W = 641;
 const H = 361;
@@ -116,5 +116,79 @@ describe("hitLayer", () => {
     // The window (100×100) is centred on the canvas; the rest of the photo is not there.
     expect(hitLayer(t, 200, 100, W, H, W / 2 + 49, H / 2)).toBe(true);
     expect(hitLayer(t, 200, 100, W, H, W / 2 + 60, H / 2)).toBe(false);
+  });
+});
+
+describe("squish (sy)", () => {
+  it("layerToCanvas squishes vertically by sy before the turn", () => {
+    // A 200×100 photo at scale 0.5, sy 2, a quarter turn: its own height
+    // (100 × 0.5 × 2 = 100) becomes the canvas width, its width (100) the
+    // canvas height. Without the squish the canvas width would be 50.
+    const c = layerCorners(xf({ rotate: 90, scale: 0.5, sy: 2, x: 30, y: -10 }), 200, 100, W, H);
+    const xs = c.map((p) => p[0]);
+    const ys = c.map((p) => p[1]);
+    expect(Math.max(...xs) - Math.min(...xs)).toBeCloseTo(100, 9);
+    expect(Math.max(...ys) - Math.min(...ys)).toBeCloseTo(100, 9);
+    // The crop window's centre still lands on (W/2 + x, H/2 + y).
+    expect((Math.max(...xs) + Math.min(...xs)) / 2).toBeCloseTo(W / 2 + 30, 9);
+    expect((Math.max(...ys) + Math.min(...ys)) / 2).toBeCloseTo(H / 2 - 10, 9);
+  });
+
+  it("upright, the squish scales the vertical axis only", () => {
+    const m = layerToCanvas(xf({ scale: 0.75, sy: 3 }), 100, 60, W, H);
+    expect(m.slice(0, 4)).toEqual([0.75, 0, 0, 2.25]);
+  });
+
+  it("canvasToLayer inverts a squished, turned, flipped transform", () => {
+    const probes: [number, number][] = [
+      [10, 5],
+      [159, 84],
+      [73.25, 41.5],
+    ];
+    for (const sy of [0.5, 3]) {
+      for (const rotate of [0, 90, 180, 270] as const) {
+        for (const flipH of [false, true]) {
+          for (const flipV of [false, true]) {
+            const t = xf({ rotate, flipH, flipV, sy, scale: 0.73, x: 37, y: -19, crop: { x: 10, y: 5, w: 150, h: 80 } });
+            const m = layerToCanvas(t, 200, 100, W, H);
+            for (const [lx, ly] of probes) {
+              const [cx, cy] = apply(m, lx, ly);
+              const back = canvasToLayer(t, 200, 100, W, H, cx, cy);
+              const tag = `sy ${sy} ${rotate} ${flipH} ${flipV} (${lx},${ly})`;
+              expect(back.x, tag).toBeCloseTo(lx, 9);
+              expect(back.y, tag).toBeCloseTo(ly, 9);
+            }
+            // The squish acts in the layer's own frame: a vertical step of
+            // one source px measures scale × sy on the canvas, whatever the pose.
+            const [ax, ay] = apply(m, 50, 40);
+            const [bx, by] = apply(m, 50, 41);
+            expect(Math.hypot(bx - ax, by - ay)).toBeCloseTo(0.73 * sy, 9);
+          }
+        }
+      }
+    }
+  });
+
+  it("hitLayer follows the squished box", () => {
+    // 200×100 upright at scale 1, sy 0.5: 200 wide, 50 tall on the canvas.
+    const t = xf({ sy: 0.5 });
+    expect(hitLayer(t, 200, 100, W, H, W / 2, H / 2 + 24)).toBe(true);
+    expect(hitLayer(t, 200, 100, W, H, W / 2, H / 2 + 26)).toBe(false);
+  });
+
+  it("syOf reads an unusable squish as 1", () => {
+    expect(syOf(xf({}))).toBe(1);
+    expect(syOf(xf({ sy: 2.5 }))).toBe(2.5);
+    for (const sy of [0, -2, NaN, Infinity, "2" as unknown as number]) expect(syOf(xf({ sy })), String(sy)).toBe(1);
+    // ...and so the map stays finite and invertible.
+    const p = canvasToLayer(xf({ sy: NaN }), 100, 60, W, H, W / 2, H / 2);
+    expect(p).toEqual({ x: 50, y: 30 });
+  });
+
+  it("layerDensity uses the larger axis", () => {
+    expect(layerDensity(xf({ scale: 0.5, sy: 3 }))).toBe(1.5);
+    expect(layerDensity(xf({ scale: 0.5, sy: 0.25 }))).toBe(0.5);
+    expect(layerDensity(xf({ scale: 0.8 }))).toBe(0.8);
+    expect(layerDensity(xf({ scale: NaN }))).toBe(1);
   });
 });

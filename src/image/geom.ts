@@ -18,6 +18,11 @@
 // OUTSIDE the flip (the preview writes `rotate(θ) scale(±1, ±1)`), which is
 // what the whole-image rotate/flip formulas in layers.ts rely on.
 //
+// A Cut out piece may also be squished (0.9.7): `sy` scales the layer's own
+// vertical axis on top of k, inside S, so the turn and the flips act on the
+// squished box: S = diag(k, k·sy). Every other layer has no `sy` and maps
+// exactly as before.
+//
 // Rotation is one of four quarter turns, so the sines and cosines come from a
 // table: exact zeros, never 6e-17, so a layer that should sit on whole pixels
 // does.
@@ -77,6 +82,21 @@ function magnitude(scale: number): number {
   return Number.isFinite(scale) && scale > 0 ? scale : 1;
 }
 
+/** The layer's squish: `sy` when it can describe one (finite, > 0), else 1.
+ *  validateImageProject repairs the stored value; this keeps a render or a hit
+ *  test from going NaN before it has run. */
+export function syOf(t: ClipTransform): number {
+  const v = t.sy;
+  return typeof v === "number" && Number.isFinite(v) && v > 0 ? v : 1;
+}
+
+/** Source px per canvas px along the layer's denser axis: the density a photo
+ *  must be decoded at so neither axis of a squished piece is drawn from too
+ *  few pixels. `scale` for every layer without a squish. */
+export function layerDensity(t: ClipTransform): number {
+  return magnitude(t.scale) * Math.max(1, syOf(t));
+}
+
 /** Layer-local source px → canvas px, native-pixel (k = transform.scale).
  *  Returns [a,b,c,d,e,f] (DOMMatrix order: x' = a·x + c·y + e,
  *  y' = b·x + d·y + f). Crop window centred on (W/2+x, H/2+y). */
@@ -89,8 +109,10 @@ export function layerToCanvas(
 ): Affine {
   const [cos, sin] = turn(t.rotate);
   const k = magnitude(t.scale);
+  // Read only when present: a layer without a squish multiplies by nothing.
+  const ky = t.sy === undefined ? k : k * syOf(t);
   const fx = t.flipH ? -k : k;
-  const fy = t.flipV ? -k : k;
+  const fy = t.flipV ? -ky : ky;
   // `+ 0` turns a −0 (0 × −k) into 0, so equal poses compare equal.
   const a = cos * fx + 0;
   const b = sin * fx + 0;
@@ -113,7 +135,8 @@ export function canvasToLayer(
   py: number,
 ): { x: number; y: number } {
   const [a, b, c, d, e, f] = layerToCanvas(t, srcW, srcH, canvasW, canvasH);
-  // The linear part is ±k times a rotation or reflection: det = ±k², never 0.
+  // The linear part is a rotation or reflection times diag(k, k·sy): det =
+  // ±k²·sy, never 0 (both factors are positive by construction).
   const det = a * d - b * c;
   const dx = px - e;
   const dy = py - f;

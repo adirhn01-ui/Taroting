@@ -222,6 +222,24 @@ fn validate_with(raw: &Value, typed: &ProjectFile, caps: Caps) -> Result<()> {
         }
     }
 
+    // Cut out (0.9.7): pieces, the spots they left and the squish live on the
+    // raw clips only (no typed field), so they are checked there.
+    if let Some(tracks) = raw.get("timeline").and_then(|t| t.get("tracks")).and_then(Value::as_array) {
+        for track in tracks {
+            let Some(clips) = track.get("clips").and_then(Value::as_array) else { continue };
+            for clip in clips {
+                let is_photo = || {
+                    let id = clip.get("mediaId").and_then(Value::as_str).unwrap_or_default();
+                    typed.media.iter().any(|m| m.id == id && m.generator.is_none())
+                };
+                check_cuts(clip, is_photo).map_err(|why| {
+                    let name = track.get("name").and_then(Value::as_str).unwrap_or_default();
+                    AppError::BadInput(format!("layer '{name}': {why}"))
+                })?;
+            }
+        }
+    }
+
     let mut totals = Totals::default();
     let Some(media) = raw.get("media").and_then(Value::as_array) else {
         return Ok(()); // the typed parse already proved `media` is a list
@@ -480,6 +498,159 @@ fn check_text_runs(runs: &Value, text: &str) -> std::result::Result<(), String> 
                 return Err(format!("style {n}'s {k} is not on or off"));
             }
         }
+    }
+    Ok(())
+}
+
+/// Cut out outline caps (0.9.7): the SAME numbers as `CUT_SHAPE_MAX_CHARS`,
+/// `CUT_SHAPE_MIN_POINTS` and `CUT_SHAPE_MAX_POINTS` in src/core/cut-shape.ts,
+/// whose cleaner turns an outline outside them back into its box on the next
+/// open. Change them together or not at all.
+pub const CUT_SHAPE_MAX_CHARS: usize = 5_336;
+pub const CUT_SHAPE_MIN_POINTS: usize = 3;
+pub const CUT_SHAPE_MAX_POINTS: usize = 1_000;
+/// The most spots one photo layer keeps: `CUT_HOLES_MAX` in
+/// src/image/layers.ts, whose loader keeps only the first ones.
+pub const CUT_HOLES_MAX: usize = 64;
+/// Largest cut box coordinate or side, in a photo's own source px: the
+/// loader's `cleanCutBox` bound (a 65535 px canvas at the smallest layer
+/// scale spans about 6.6e8 source px).
+const CUT_BOX_MAX: f64 = 1e9;
+/// Longest track id a spot may name, in UTF-16 units, as the loader counts.
+const CUT_OF_MAX_UNITS: usize = 64;
+
+/// The Cut out fields of one layer's clip (0.9.7), on the raw value, without
+/// decoding any outline: `transform.sy` (the squish), `piece` (this layer is a
+/// cut-out of another) and `holes` (the spots cuts left on it). Only a photo
+/// layer holds a piece or spots; `is_photo` is asked only when one is present.
+/// Everything refused here is something the loader would drop or repair on
+/// the next open, and the editor only holds what that loader cleaned, so a
+/// refusal can only come from a crafted call. None of these
+/// values reaches a path, an FFmpeg argument or a filter graph: the image
+/// editor draws them.
+fn check_cuts(clip: &Value, is_photo: impl FnOnce() -> bool) -> std::result::Result<(), String> {
+    if let Some(sy) = clip.get("transform").and_then(|t| t.get("sy")) {
+        // A JSON number is always finite; the check is for a string or null.
+        if !sy.as_f64().is_some_and(|v| v.is_finite() && v > 0.0) {
+            return Err("the squish must be a number above 0".into());
+        }
+    }
+    let piece = clip.get("piece");
+    let holes = clip.get("holes");
+    if piece.is_none() && holes.is_none() {
+        return Ok(());
+    }
+    if !is_photo() {
+        return Err("only a photo layer can hold a cut".into());
+    }
+    if let Some(piece) = piece {
+        let Value::Object(o) = piece else {
+            return Err("the cut-out is not a record".into());
+        };
+        check_cut_box(o.get("box")).map_err(|why| format!("the cut-out's box {why}"))?;
+        if let Some(s) = o.get("shape") {
+            check_cut_shape(s).map_err(|why| format!("the cut-out's outline {why}"))?;
+        }
+    }
+    if let Some(holes) = holes {
+        let Value::Array(list) = holes else {
+            return Err("the cut spots are not a list".into());
+        };
+        if list.len() > CUT_HOLES_MAX {
+            return Err(format!("more than {CUT_HOLES_MAX} cut spots"));
+        }
+        for (i, h) in list.iter().enumerate() {
+            let n = i + 1;
+            let Value::Object(o) = h else {
+                return Err(format!("cut spot {n} is not a record"));
+            };
+            let of_ok = o
+                .get("of")
+                .and_then(Value::as_str)
+                .is_some_and(|s| (1..=CUT_OF_MAX_UNITS).contains(&s.encode_utf16().count()));
+            if !of_ok {
+                return Err(format!("cut spot {n} names no cut-out"));
+            }
+            check_cut_box(o.get("box")).map_err(|why| format!("cut spot {n}'s box {why}"))?;
+            if let Some(s) = o.get("shape") {
+                check_cut_shape(s).map_err(|why| format!("cut spot {n}'s outline {why}"))?;
+            }
+            if let Some(c) = o.get("c") {
+                if !(c.as_str() == Some("none") || is_hex_colour(c.as_str())) {
+                    return Err(format!("cut spot {n}'s fill is not none or #rrggbb"));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `[x, y, w, h]`: exactly four numbers, `|x|, |y| <= 1e9`, `0 < w, h <= 1e9`.
+fn check_cut_box(v: Option<&Value>) -> std::result::Result<(), &'static str> {
+    let Some(Value::Array(a)) = v else {
+        return Err("is not four numbers");
+    };
+    let [x, y, w, h] = a.as_slice() else {
+        return Err("is not four numbers");
+    };
+    let (Some(x), Some(y), Some(w), Some(h)) = (x.as_f64(), y.as_f64(), w.as_f64(), h.as_f64()) else {
+        return Err("is not four numbers");
+    };
+    // `abs() <= MAX` and `> 0.0` are both false for NaN.
+    let side = |s: f64| s > 0.0 && s <= CUT_BOX_MAX;
+    if !(x.abs() <= CUT_BOX_MAX && y.abs() <= CUT_BOX_MAX && side(w) && side(h)) {
+        return Err("is out of range");
+    }
+    Ok(())
+}
+
+/// One stored outline (src/core/cut-shape.ts `cleanCutShape`, check for
+/// check): a record; `k` "ellipse", or "polygon" / "lasso" with `p` a padded
+/// base64 string whose LENGTH is checked before anything walks it, a whole
+/// number of 4-character groups, the standard alphabet with at most two `=`
+/// at the end, and a byte count of whole [u, v] Uint16 pairs (4 bytes a
+/// point) from 3 to 1000 points. Never decodes: every Uint16 is a valid
+/// coordinate.
+fn check_cut_shape(v: &Value) -> std::result::Result<(), &'static str> {
+    let Value::Object(o) = v else {
+        return Err("is not a record");
+    };
+    match o.get("k").and_then(Value::as_str) {
+        Some("ellipse") => Ok(()),
+        Some("polygon" | "lasso") => {
+            let Some(p) = o.get("p").and_then(Value::as_str) else {
+                return Err("has no points");
+            };
+            check_outline_points(p)
+        }
+        _ => Err("is not an ellipse, a polygon or a lasso"),
+    }
+}
+
+fn check_outline_points(p: &str) -> std::result::Result<(), &'static str> {
+    // Bytes, not UTF-16 units: never fewer, and anything that is not ASCII
+    // fails the alphabet below anyway.
+    if p.len() > CUT_SHAPE_MAX_CHARS {
+        return Err("holds more than 1000 points");
+    }
+    if p.len() % 4 != 0 {
+        return Err("is not whole base64 groups");
+    }
+    let body = p.trim_end_matches('=');
+    let pad = p.len() - body.len();
+    if body.is_empty() || pad > 2 || !body.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/') {
+        return Err("is not base64");
+    }
+    let bytes = 3 * p.len() / 4 - pad;
+    if bytes % 4 != 0 {
+        return Err("is not whole points");
+    }
+    let points = bytes / 4;
+    if points < CUT_SHAPE_MIN_POINTS {
+        return Err("has fewer than 3 points");
+    }
+    if points > CUT_SHAPE_MAX_POINTS {
+        return Err("holds more than 1000 points");
     }
     Ok(())
 }
@@ -944,6 +1115,250 @@ mod tests {
         // The real caps are strokes.ts's MAX_STROKE_POINTS / MAX_TOTAL_POINTS /
         // MAX_TOTAL_STROKES.
         assert_eq!((MAX_POINTS_PER_STROKE, MAX_POINTS_TOTAL, MAX_STROKES_TOTAL), (1_000_000, 20_000_000, 2_000_000));
+    }
+
+    /// Three points (12 bytes, no padding) and four points (16 bytes, two
+    /// `=`): the two padding cases a real outline meets.
+    const LASSO_3: &str = "AAECAwQFBgcICQoL";
+    const POLYGON_4: &str = "AAECAwQFBgcICQoLDA0ODw==";
+
+    /// A layer transform as the image editor writes it, plus a squish.
+    fn photo_clip(id: &str, media: &str, sy: f64) -> Value {
+        let mut c = clip(id, media);
+        c["transform"] = json!({ "rotate": 90, "flipH": true, "flipV": false, "scale": 0.75, "x": 40.0, "y": -12.0,
+                                 "opacity": 0.8, "sy": sy, "crop": { "x": 120.5, "y": 40.0, "w": 300.0, "h": 180.0 } });
+        c
+    }
+
+    /// The image fixture as 0.9.7 writes it after three cuts of the photo:
+    /// three piece layers (a lasso, a polygon, an ellipse), each with its own
+    /// copy of the photo's media, and the photo holding the three spots, one
+    /// per Fill behind (Transparent, None, a colour). Every box differs from
+    /// the others on every axis and none is square or at 0.
+    fn with_cuts() -> Value {
+        let mut p = image_project();
+        let photo = p["media"][0].clone();
+        for id in ["pa", "pb", "pc"] {
+            let mut m = photo.clone();
+            m["id"] = id.into();
+            p["media"].as_array_mut().unwrap().push(m);
+        }
+        let pieces = [
+            ("t9", "Cut-out 1", "pa", 1.25, json!([120.5, 40.0, 300.0, 180.0]), json!({ "k": "lasso", "p": LASSO_3 })),
+            ("t8", "Cut-out 2", "pb", 0.5, json!([-20.0, 610.0, 64.0, 48.0]), json!({ "k": "polygon", "p": POLYGON_4 })),
+            ("t7", "Cut-out 3", "pc", 3.0, json!([700.0, -35.5, 150.0, 90.0]), json!({ "k": "ellipse" })),
+        ];
+        let fills = [None, Some("none"), Some("#a1b2c3")];
+        let mut holes = vec![];
+        for (i, (tid, name, media, sy, bx, shape)) in pieces.into_iter().enumerate() {
+            let mut c = photo_clip(&format!("c{tid}"), media, sy);
+            c["piece"] = json!({ "box": bx, "shape": shape });
+            p["timeline"]["tracks"].as_array_mut().unwrap().insert(
+                0,
+                json!({ "id": tid, "kind": "video", "name": name, "muted": false, "clips": [c] }),
+            );
+            let mut h = json!({ "of": tid, "box": bx, "shape": shape });
+            if let Some(fill) = fills[i] {
+                h["c"] = fill.into();
+            }
+            holes.push(h);
+        }
+        // The photo is the last track now (index 4).
+        p["timeline"]["tracks"][4]["clips"][0]["holes"] = json!(holes);
+        p
+    }
+
+    /// A 1000-point outline: 4000 bytes = 5336 characters with two `=`.
+    fn outline_of(points: usize) -> String {
+        let bytes = points * 4;
+        let pad = (3 - bytes % 3) % 3;
+        let chars = (bytes + pad) / 3 * 4;
+        format!("{}{}", "A".repeat(chars - pad), "=".repeat(pad))
+    }
+
+    #[test]
+    fn a_project_with_cuts_is_accepted_up_to_every_cap() {
+        check(&with_cuts()).expect("pieces, spots and squishes as the editor writes them");
+        assert_eq!(outline_of(1000).len(), 5336);
+        // The caps are cut-shape.ts's and layers.ts's numbers.
+        assert_eq!((CUT_SHAPE_MIN_POINTS, CUT_SHAPE_MAX_POINTS, CUT_SHAPE_MAX_CHARS, CUT_HOLES_MAX), (3, 1000, 5336, 64));
+        assert_eq!(outline_of(4).len(), POLYGON_4.len());
+
+        let at = |f: &dyn Fn(&mut Value)| {
+            let mut p = with_cuts();
+            f(&mut p);
+            p
+        };
+        let edges: [(&str, Value); 8] = [
+            ("1000 points", at(&|p| p["timeline"]["tracks"][2]["clips"][0]["piece"]["shape"]["p"] = outline_of(1000).into())),
+            ("3 points", at(&|p| p["timeline"]["tracks"][4]["clips"][0]["holes"][1]["shape"]["p"] = outline_of(3).into())),
+            ("64 spots", at(&|p| {
+                let one = p["timeline"]["tracks"][4]["clips"][0]["holes"][2].clone();
+                p["timeline"]["tracks"][4]["clips"][0]["holes"] = json!(vec![one; 64]);
+            })),
+            ("the box bound, either sign", at(&|p| {
+                p["timeline"]["tracks"][1]["clips"][0]["piece"]["box"] = json!([-1e9, 1e9, 1e9, 1e-9]);
+            })),
+            ("a whole-number box", at(&|p| p["timeline"]["tracks"][4]["clips"][0]["holes"][0]["box"] = json!([3, 4, 5, 6]))),
+            ("a tiny squish", at(&|p| p["timeline"]["tracks"][2]["clips"][0]["transform"]["sy"] = json!(1e-6))),
+            ("an upper-case fill", at(&|p| p["timeline"]["tracks"][4]["clips"][0]["holes"][2]["c"] = "#A1B2C3".into())),
+            ("a 64-unit id", at(&|p| p["timeline"]["tracks"][4]["clips"][0]["holes"][0]["of"] = "é".repeat(64).into())),
+        ];
+        for (what, p) in edges {
+            check(&p).unwrap_or_else(|e| panic!("{what} is kept by the loader, so it saves: {e}"));
+        }
+        // An empty spot list and an ellipse carrying a stray key lose nothing
+        // on the next open (the loader tidies them), so they save.
+        let mut p = with_cuts();
+        p["timeline"]["tracks"][4]["clips"][0]["holes"] = json!([]);
+        p["timeline"]["tracks"][0]["clips"][0]["piece"]["shape"]["p"] = "@".into();
+        check(&p).expect("tidied, not lost");
+    }
+
+    /// Each bad cut differs from `with_cuts` on ONE field, and each refusal
+    /// names the layer and that field, so a check that fired for the wrong
+    /// field cannot pass for the right one. The outline rows are
+    /// src/core/cut-shape.ts `cleanCutShape`'s checks, one by one.
+    #[test]
+    fn every_bad_cut_is_refused_by_layer_and_field() {
+        type Edit = Box<dyn Fn(&mut Value)>;
+        let piece = |field: &'static str, v: Value| -> Edit {
+            Box::new(move |p: &mut Value| p["timeline"]["tracks"][2]["clips"][0]["piece"][field] = v.clone())
+        };
+        let shape = |v: Value| -> Edit { piece("shape", v) };
+        let points = |s: String| -> Edit {
+            Box::new(move |p: &mut Value| p["timeline"]["tracks"][2]["clips"][0]["piece"]["shape"]["p"] = s.clone().into())
+        };
+        let hole = |i: usize, field: &'static str, v: Value| -> Edit {
+            Box::new(move |p: &mut Value| p["timeline"]["tracks"][4]["clips"][0]["holes"][i][field] = v.clone())
+        };
+        let sy = |track: usize, v: Value| -> Edit {
+            Box::new(move |p: &mut Value| p["timeline"]["tracks"][track]["clips"][0]["transform"]["sy"] = v.clone())
+        };
+        let cases: Vec<(Edit, &str)> = vec![
+            // The squish.
+            (sy(0, json!("1.5")), "layer 'Cut-out 3': the squish must be a number above 0"),
+            (sy(1, json!(0)), "layer 'Cut-out 2': the squish must be"),
+            (sy(2, json!(-0.5)), "layer 'Cut-out 1': the squish must be"),
+            (sy(1, Value::Null), "layer 'Cut-out 2': the squish must be"),
+            // The piece and its box.
+            (Box::new(|p: &mut Value| p["timeline"]["tracks"][0]["clips"][0]["piece"] = json!([1, 2])), "layer 'Cut-out 3': the cut-out is not a record"),
+            (piece("box", json!([700.0, -35.5, 150.0])), "layer 'Cut-out 1': the cut-out's box is not four numbers"),
+            (piece("box", json!([700.0, -35.5, 150.0, 90.0, 1.0])), "layer 'Cut-out 1': the cut-out's box is not four numbers"),
+            (piece("box", json!([700.0, "-35.5", 150.0, 90.0])), "layer 'Cut-out 1': the cut-out's box is not four numbers"),
+            (piece("box", json!([700.0, -35.5, 0.0, 90.0])), "layer 'Cut-out 1': the cut-out's box is out of range"),
+            (piece("box", json!([700.0, -35.5, 150.0, -90.0])), "layer 'Cut-out 1': the cut-out's box is out of range"),
+            (piece("box", json!([1.000001e9, -35.5, 150.0, 90.0])), "layer 'Cut-out 1': the cut-out's box is out of range"),
+            (piece("box", json!([700.0, -1.000001e9, 150.0, 90.0])), "layer 'Cut-out 1': the cut-out's box is out of range"),
+            (piece("box", json!([700.0, -35.5, 150.0, 1.000001e9])), "layer 'Cut-out 1': the cut-out's box is out of range"),
+            (Box::new(|p: &mut Value| {
+                p["timeline"]["tracks"][2]["clips"][0]["piece"].as_object_mut().unwrap().remove("box");
+            }), "layer 'Cut-out 1': the cut-out's box is not four numbers"),
+            // The outline, check by check.
+            (shape(Value::Null), "layer 'Cut-out 1': the cut-out's outline is not a record"),
+            (shape(json!({ "k": "rect" })), "layer 'Cut-out 1': the cut-out's outline is not an ellipse"),
+            (shape(json!({ "p": LASSO_3 })), "layer 'Cut-out 1': the cut-out's outline is not an ellipse"),
+            (shape(json!({ "k": "lasso" })), "layer 'Cut-out 1': the cut-out's outline has no points"),
+            (shape(json!({ "k": "polygon", "p": 7 })), "layer 'Cut-out 1': the cut-out's outline has no points"),
+            (points(outline_of(1001)), "layer 'Cut-out 1': the cut-out's outline holds more than 1000 points"),
+            // Over the length cap with characters the alphabet refuses: the
+            // length answers first.
+            (points("@".repeat(CUT_SHAPE_MAX_CHARS + 4)), "layer 'Cut-out 1': the cut-out's outline holds more than 1000"),
+            (points("AAECAwQFBgcICQo".into()), "layer 'Cut-out 1': the cut-out's outline is not whole base64 groups"),
+            (points("AAEC-wQF_gcICQoL".into()), "layer 'Cut-out 1': the cut-out's outline is not base64"),
+            (points("AAECAwQFBgcI=QoL".into()), "layer 'Cut-out 1': the cut-out's outline is not base64"),
+            (points("AAECAwQFBgcICQ===".into()), "layer 'Cut-out 1': the cut-out's outline is not whole base64 groups"),
+            (points("AAECAwQFBgcIC===".into()), "layer 'Cut-out 1': the cut-out's outline is not base64"),
+            (points("====".into()), "layer 'Cut-out 1': the cut-out's outline is not base64"),
+            (points("AAECAwQFBgcI".into()), "layer 'Cut-out 1': the cut-out's outline is not whole points"),
+            (points("AAECAwQFBgc=".into()), "layer 'Cut-out 1': the cut-out's outline has fewer than 3 points"),
+            // The spots.
+            (Box::new(|p: &mut Value| p["timeline"]["tracks"][4]["clips"][0]["holes"] = json!({ "of": "t9" })), "layer 'Photo': the cut spots are not a list"),
+            (Box::new(|p: &mut Value| {
+                let one = p["timeline"]["tracks"][4]["clips"][0]["holes"][0].clone();
+                p["timeline"]["tracks"][4]["clips"][0]["holes"] = json!(vec![one; 65]);
+            }), "layer 'Photo': more than 64 cut spots"),
+            (Box::new(|p: &mut Value| p["timeline"]["tracks"][4]["clips"][0]["holes"][1] = json!("t8")), "layer 'Photo': cut spot 2 is not a record"),
+            (hole(0, "of", json!("")), "layer 'Photo': cut spot 1 names no cut-out"),
+            (hole(1, "of", json!(8)), "layer 'Photo': cut spot 2 names no cut-out"),
+            (hole(2, "of", json!("x".repeat(65))), "layer 'Photo': cut spot 3 names no cut-out"),
+            (hole(1, "box", json!([-20.0, 610.0, 64.0])), "layer 'Photo': cut spot 2's box is not four numbers"),
+            (hole(2, "box", json!([700.0, -35.5, 150.0, 0.0])), "layer 'Photo': cut spot 3's box is out of range"),
+            (hole(0, "shape", json!({ "k": "lasso", "p": "AAECAwQFBgcI" })), "layer 'Photo': cut spot 1's outline is not whole points"),
+            (hole(2, "shape", json!({ "k": "star" })), "layer 'Photo': cut spot 3's outline is not an ellipse"),
+            (hole(2, "c", json!("red")), "layer 'Photo': cut spot 3's fill is not none or #rrggbb"),
+            (hole(2, "c", json!("#a1b2c")), "layer 'Photo': cut spot 3's fill"),
+            (hole(1, "c", json!("None")), "layer 'Photo': cut spot 2's fill"),
+            (hole(0, "c", json!(null)), "layer 'Photo': cut spot 1's fill"),
+            (hole(2, "c", json!("#aaaa\u{c0}a")), "layer 'Photo': cut spot 3's fill"),
+            // Only a photo layer holds a cut: the drawing layer is "Drawing 1".
+            (Box::new(|p: &mut Value| p["timeline"]["tracks"][3]["clips"][0]["holes"] = json!([])), "layer 'Drawing 1': only a photo layer can hold a cut"),
+            (Box::new(|p: &mut Value| {
+                p["timeline"]["tracks"][3]["clips"][0]["piece"] = json!({ "box": [1.0, 2.0, 3.0, 4.0] });
+            }), "layer 'Drawing 1': only a photo layer can hold a cut"),
+        ];
+        for (i, (edit, want)) in cases.into_iter().enumerate() {
+            let mut p = with_cuts();
+            edit(&mut p);
+            let got = match check(&p) {
+                Err(AppError::BadInput(m)) => m,
+                other => panic!("case {}: expected a refusal starting '{want}', got {other:?}", i + 1),
+            };
+            assert!(got.starts_with(want), "case {}: got '{got}', want '{want}…'", i + 1);
+        }
+    }
+
+    /// A clip with none of the cut fields is checked exactly as before (the
+    /// 0.9.6 fixture), and a video or PDF project carrying them, even
+    /// malformed, is not the image editor's: it saves as before.
+    #[test]
+    fn layers_without_cuts_and_other_project_kinds_are_untouched() {
+        check(&image_project()).expect("a 0.9.6 image project");
+        let mut v = image_project();
+        v["schema"] = json!(2);
+        v.as_object_mut().unwrap().remove("kind");
+        v["media"].as_array_mut().unwrap().remove(1);
+        v["timeline"]["tracks"].as_array_mut().unwrap().remove(0);
+        v["timeline"]["tracks"][0]["clips"][0]["piece"] = json!("junk");
+        v["timeline"]["tracks"][0]["clips"][0]["holes"] = json!(7);
+        check(&v).expect("video projects are not held to the image rules");
+        let mut p = pdf_project();
+        p["pdf"]["annots"] = json!({ "pg1": [{ "id": "c1", "t": "cutout", "shape": { "k": "lasso", "p": "@" } }] });
+        check(&p).expect("a PDF project's pdf value stays opaque to the save check");
+    }
+
+    /// What `save_project` does with a project, in its order: the typed
+    /// parse, the three checks, then the RAW value is what gets written.
+    /// The bytes the file gets back must be the bytes it was opened from.
+    fn saved_bytes(file: &[u8]) -> Vec<u8> {
+        let value: Value = serde_json::from_slice(file).expect("the file parses");
+        let typed = ProjectFile::deserialize(&value).expect("the typed parse tolerates every 0.9.7 key");
+        refuse_misplaced_drawings(&typed).expect("no misplaced drawing");
+        check_schema_kind(&typed).expect("schema and kind agree");
+        validate_image_project(&value, &typed).expect("the save check passes");
+        serde_json::to_vec_pretty(&value).unwrap()
+    }
+
+    #[test]
+    fn a_0_9_6_image_project_round_trips_byte_for_byte_through_the_save_path() {
+        let file = serde_json::to_vec_pretty(&image_project()).unwrap();
+        assert_eq!(saved_bytes(&file), file);
+        let text = String::from_utf8(file).unwrap();
+        for key in ["\"piece\"", "\"holes\"", "\"sy\""] {
+            assert!(!text.contains(key), "no {key} appears in a project without cuts");
+        }
+    }
+
+    #[test]
+    fn a_0_9_7_image_project_with_cuts_round_trips_byte_for_byte_through_the_save_path() {
+        let project = with_cuts();
+        let file = serde_json::to_vec_pretty(&project).unwrap();
+        let back = saved_bytes(&file);
+        assert_eq!(back, file);
+        let back: Value = serde_json::from_slice(&back).unwrap();
+        assert_eq!(back["timeline"]["tracks"][0]["clips"][0]["piece"], project["timeline"]["tracks"][0]["clips"][0]["piece"]);
+        assert_eq!(back["timeline"]["tracks"][4]["clips"][0]["holes"][2]["c"], json!("#a1b2c3"));
+        assert_eq!(back["timeline"]["tracks"][2]["clips"][0]["transform"]["sy"], json!(1.25));
     }
 
     /// The exporter's own pre-check, reached the way a crafted `.trt` would

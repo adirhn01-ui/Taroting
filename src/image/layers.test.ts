@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { Clip, ClipTransform, MediaInfo, MediaRef, ProjectFile, Stroke, Track } from "../core/types";
+import type { Clip, ClipHole, ClipTransform, CutBox, CutShape, MediaInfo, MediaRef, ProjectFile, Stroke, Track } from "../core/types";
 import { createBlankImageProject, createPhotoImageProject, createPhotosImageProject } from "../core/image-project";
 import { checkInvariants, defaultAudio } from "../core/project";
 import { encodePoints, strokeCount } from "./strokes";
@@ -10,16 +10,26 @@ import {
   addPhotoLayer,
   alignToPixels,
   appendStrokeTo,
+  cleanClip,
+  cleanCutBox,
   cropImage,
   drawingTarget,
   duplicateLayer,
   eraseStrokes,
   findLayer,
   flipImage,
+  hasCuts,
+  holesOf,
+  insertLayer,
+  isPiece,
+  layerClip,
   layersOf,
   moveLayer,
+  newCutBudget,
+  nextPieceName,
   nextSelectionAfterRemove,
   opacityOf,
+  pieceFillOf,
   removeLayer,
   renameLayer,
   resizeCanvas,
@@ -28,6 +38,7 @@ import {
   setLayerAdjust,
   setLayerHidden,
   setLayerTransform,
+  setPieceFill,
   validateImageProject,
   type Layer,
 } from "./layers";
@@ -773,5 +784,343 @@ describe("validateImageProject", () => {
     const out = validateImageProject(project([solid], [track("t0", "Layer", []), track("t1", "Solid", [clip("c1", "m-s")])]));
     expect(out.project.media[0]).toMatchObject({ width: W, height: H });
     expect(out.project.timeline.tracks.map((t) => t.id)).toEqual(["t1"]);
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/* Cut out (0.9.7): pieces, spots, squish                              */
+/* ------------------------------------------------------------------ */
+
+describe("Cut out in the layer model", () => {
+  /** An outline of `n` points in the stored form (little-endian Uint16 pairs,
+   *  base64), with values that differ on both axes. */
+  const outline = (n: number, k: "polygon" | "lasso" = "polygon"): Extract<CutShape, { p: string }> => {
+    const b = new Uint8Array(n * 4);
+    const dv = new DataView(b.buffer);
+    for (let i = 0; i < n; i++) {
+      dv.setUint16(i * 4, (i * 997 + 11) % 65536, true);
+      dv.setUint16(i * 4 + 2, (i * 313 + 7) % 65536, true);
+    }
+    let s = "";
+    for (const x of b) s += String.fromCharCode(x);
+    return { k, p: btoa(s) };
+  };
+  const tf = (patch: Partial<ClipTransform> = {}): ClipTransform => ({
+    rotate: 0, flipH: false, flipV: false, scale: 1, x: 0, y: 0, opacity: 1, ...patch,
+  });
+  const photoClip = (patch: Partial<Clip> = {}): Clip => ({
+    id: "c", mediaId: "m", timelineStart: 0, srcIn: 0, srcOut: 1, speed: 1, transform: tf(), audio: defaultAudio(), ...patch,
+  });
+  /** A 400×300 photo; not the canvas size, not square. */
+  const pic: MediaRef = { id: "m", ...photo(400, 300) };
+
+  /** A photo with a piece cut from it above it: the piece's box is not at
+   *  the origin and not square, its outline a lasso, the source's spot the
+   *  same box and outline. */
+  function cutProject(): { p: ProjectFile; srcId: string; pieceId: string; shape: CutShape } {
+    const a = addPhotoLayer(blank(), photo(400, 300));
+    const src = findLayer(a.project, a.trackId)!;
+    const shape = outline(5, "lasso");
+    const box: CutBox = [30.5, 40, 120, 70];
+    const ins = insertLayer(
+      a.project,
+      "Cut-out 1",
+      { ...src.media, id: "piece-media" },
+      { ...src.transform, crop: { x: 30.5, y: 40, w: 120, h: 70 } },
+      a.trackId,
+      { piece: { box, shape } },
+    );
+    const s = findLayer(ins.project, a.trackId)!;
+    const p = withClipOf(ins.project, a.trackId, { ...s.clip, holes: [{ of: ins.trackId, box, shape }] });
+    return { p, srcId: a.trackId, pieceId: ins.trackId, shape };
+  }
+  function withClipOf(p: ProjectFile, trackId: string, clip: Clip): ProjectFile {
+    return {
+      ...p,
+      timeline: { ...p.timeline, tracks: p.timeline.tracks.map((t) => (t.id === trackId ? { ...t, clips: [clip] } : t)) },
+    };
+  }
+
+  it("a 0.9.6 image project cleans to the same object, with no new key", () => {
+    const { p: posedP, photoId, drawId } = posed();
+    let p = appendStrokeTo(posedP, drawId, pen(3, 4));
+    p = setLayerAdjust(p, photoId, { exposure: 0, brightness: 20, contrast: 0, highlights: 0, shadows: 0, saturation: -30, hue: 45, warmth: 0, tint: 0 });
+    p = addGeneratorLayer(p, { type: "solid", color: "#336699" }, 90, 40, "Solid").project;
+    const raw = JSON.parse(JSON.stringify(p)) as ProjectFile;
+    const r = validateImageProject(raw);
+    expect(r.project).toBe(raw);
+    expect(JSON.stringify(r.project)).toBe(JSON.stringify(p));
+    expect(JSON.stringify(r.project)).not.toMatch(/"(piece|holes|sy)"/);
+    expect(hasCuts(raw)).toBe(false);
+  });
+
+  it("a clean project with a piece and its spot is handed back as the same reference", () => {
+    const { p } = cutProject();
+    const raw = JSON.parse(JSON.stringify(p)) as ProjectFile;
+    const r = validateImageProject(raw);
+    expect(r.project).toBe(raw);
+    expect(r.notes).toEqual([]);
+    expect(hasCuts(raw)).toBe(true);
+  });
+
+  it("cleanClip keeps a valid piece and holes and fixes a missing crop", () => {
+    const shape = outline(4);
+    const c = photoClip({
+      piece: { box: [-20, 250, 100, 80], shape },
+      holes: [{ of: "t-1", box: [5, 6, 7, 8], c: "none" }, { of: "t-2", box: [1, 2, 3, 4], shape: { k: "ellipse" }, c: "#a0b0c0" }],
+    });
+    const out = cleanClip(c, pic, newCutBudget());
+    // The window is the box clipped to the 400×300 picture: x from 0 (not
+    // −20), y up to 300 (not 330).
+    expect(out.transform!.crop).toEqual({ x: 0, y: 250, w: 80, h: 50 });
+    expect(out.piece).toBe(c.piece);
+    expect(out.holes).toBe(c.holes);
+    // Already windowed: same reference.
+    expect(cleanClip(out, pic, newCutBudget())).toBe(out);
+  });
+
+  it("a piece whose box misses the picture becomes a plain photo", () => {
+    const out = cleanClip(photoClip({ piece: { box: [500, 10, 50, 50] } }), pic, newCutBudget());
+    expect(out.piece).toBeUndefined();
+    expect("piece" in out).toBe(false);
+    expect(out.transform!.crop).toBeUndefined();
+  });
+
+  it("cleanClip keeps a box of 6e8 source px and drops one of 2e9", () => {
+    const big = cleanClip(photoClip({ transform: tf({ crop: { x: 0, y: 0, w: 10, h: 10 } }), piece: { box: [-6e8, 0, 6e8, 6e8] } }), pic, newCutBudget());
+    expect(big.piece!.box).toEqual([-6e8, 0, 6e8, 6e8]);
+    expect(cleanCutBox([0, 0, 2e9, 5])).toBeNull();
+    expect(cleanCutBox([2e9, 0, 5, 5])).toBeNull();
+    expect(cleanCutBox([0, -2e9, 5, 5])).toBeNull();
+    const huge = cleanClip(photoClip({ piece: { box: [0, 0, 2e9, 5] } }), pic, newCutBudget());
+    expect(huge.piece).toBeUndefined();
+    for (const bad of [[1, 2, 3], [1, 2, 3, 4, 5], [1, 2, 0, 4], [1, 2, 3, -4], [1, NaN, 3, 4], ["1", 2, 3, 4], { 0: 1, 1: 2, 2: 3, 3: 4, length: 4 }, null]) {
+      expect(cleanCutBox(bad), JSON.stringify(bad)).toBeNull();
+    }
+  });
+
+  it("validateImageProject drops a hole whose piece is gone, and a hole of the layer it sits on", () => {
+    const { p, srcId, pieceId } = cutProject();
+    // The piece also holds a spot of itself; the source a spot of a piece
+    // that no longer exists (deleted in an older Taroting).
+    const piece = findLayer(p, pieceId)!;
+    const src = findLayer(p, srcId)!;
+    let q = withClipOf(p, pieceId, { ...piece.clip, holes: [{ of: pieceId, box: [1, 2, 3, 4] }] });
+    q = withClipOf(q, srcId, { ...src.clip, holes: [{ of: "gone", box: [9, 9, 9, 9] }, ...src.clip.holes!] });
+    const out = validateImageProject(JSON.parse(JSON.stringify(q)) as ProjectFile).project;
+    expect(findLayer(out, pieceId)!.clip.holes).toBeUndefined();
+    expect("holes" in findLayer(out, pieceId)!.clip).toBe(false);
+    expect(findLayer(out, srcId)!.clip.holes!.map((h) => h.of)).toEqual([pieceId]);
+    // A spot whose piece is a photo without `piece` is dangling too.
+    const plain = withClipOf(p, pieceId, (() => { const c = { ...piece.clip }; delete c.piece; return c; })());
+    expect(findLayer(validateImageProject(plain).project, srcId)!.clip.holes).toBeUndefined();
+  });
+
+  it("cleanClip caps holes at 64 and drops bad entries one by one", () => {
+    const good = (i: number): ClipHole => ({ of: `t${i}`, box: [i, i, 10, 10] });
+    const holes: unknown[] = [];
+    for (let i = 0; i < 70; i++) holes.push(good(i));
+    holes[3] = { of: "", box: [1, 1, 1, 1] };
+    holes[4] = { of: "x".repeat(65), box: [1, 1, 1, 1] };
+    holes[5] = { of: "t5", box: [1, 1, 0, 1] };
+    holes[6] = "nope";
+    holes[7] = { of: "t7", box: [1, 1, 1, 1], c: "red" };
+    holes[8] = { of: "t8", box: [1, 1, 1, 1], c: "#ABCDEF", extra: 1 };
+    const out = cleanClip(photoClip({ holes: holes as ClipHole[] }), pic, newCutBudget()).holes!;
+    // 64 kept, of which 4 were bad: 60 left; nothing past the 64th survives.
+    expect(out).toHaveLength(60);
+    expect(out.map((h) => h.of)).not.toContain("t64");
+    expect(out.find((h) => h.of === "t7")).toEqual({ of: "t7", box: [1, 1, 1, 1] });
+    expect(out.find((h) => h.of === "t8")).toEqual({ of: "t8", box: [1, 1, 1, 1], c: "#abcdef" });
+    expect(out[0]).toBe(holes[0]);
+    expect(cleanClip(photoClip({ holes: [] }), pic, newCutBudget()).holes).toBeUndefined();
+    expect(cleanClip(photoClip({ holes: "x" as unknown as ClipHole[] }), pic, newCutBudget()).holes).toBeUndefined();
+  });
+
+  it("cleanClip leaves out a bad outline and keeps the cut as its box", () => {
+    const box: CutBox = [10, 20, 30, 40];
+    for (const shape of [{ k: "lasso", p: "a" }, { k: "star" }, { k: "polygon", p: outline(2).p }, "x", { k: "lasso", p: "!".repeat(8) }]) {
+      const out = cleanClip(photoClip({ piece: { box, shape: shape as CutShape }, holes: [{ of: "t", box, shape: shape as CutShape }] }), pic, newCutBudget());
+      expect(out.piece, JSON.stringify(shape)).toEqual({ box });
+      expect(out.holes, JSON.stringify(shape)).toEqual([{ of: "t", box }]);
+    }
+    // An ellipse is cleaned to exactly its kind.
+    const e = cleanClip(photoClip({ piece: { box, shape: { k: "ellipse", p: "junk" } as unknown as CutShape } }), pic, newCutBudget());
+    expect(e.piece).toEqual({ box, shape: { k: "ellipse" } });
+  });
+
+  it("the outline budget is shared by the whole project, top layer first", () => {
+    const { p, pieceId } = cutProject();
+    // Four more photos, each with 64 spots of the piece, every spot holding a
+    // 1000-point outline: 256,000 points against a budget of 200,000.
+    const big = outline(1000);
+    let q = p;
+    const ids: string[] = [];
+    for (let i = 0; i < 4; i++) {
+      const a = addPhotoLayer(q, photo(400, 300, `C:\\pics\\p${i}.jpg`));
+      const l = findLayer(a.project, a.trackId)!;
+      const holes: ClipHole[] = [];
+      for (let j = 0; j < 64; j++) holes.push({ of: pieceId, box: [j, 0, 10, 10], shape: big });
+      q = withClipOf(a.project, a.trackId, { ...l.clip, holes });
+      ids.push(a.trackId);
+    }
+    const out = validateImageProject(JSON.parse(JSON.stringify(q)) as ProjectFile).project;
+    const shaped = (id: string): number => findLayer(out, id)!.clip.holes!.filter((h) => h.shape !== undefined).length;
+    // Layers were added on top, so ids[3] is the topmost and spends first.
+    expect([shaped(ids[3]!), shaped(ids[2]!), shaped(ids[1]!), shaped(ids[0]!)]).toEqual([64, 64, 64, 8]);
+    // Every spot is kept; the ones past the budget as their box.
+    expect(findLayer(out, ids[0]!)!.clip.holes).toHaveLength(64);
+    // The piece's own 5-point lasso sits below the four photos: spent out.
+    expect(findLayer(out, pieceId)!.clip.piece!.shape).toBeUndefined();
+    // cleanClip with an explicit budget spends from it.
+    const budget = { left: 1500 };
+    expect(cleanClip(photoClip({ piece: { box: [0, 0, 5, 5], shape: big } }), pic, budget).piece!.shape).toBe(big);
+    expect(budget.left).toBe(500);
+    expect(cleanClip(photoClip({ piece: { box: [0, 0, 5, 5], shape: big } }), pic, budget).piece!.shape).toBeUndefined();
+    expect(budget.left).toBe(500);
+  });
+
+  it("cleanClip removes piece and holes from text, drawing and colour layers", () => {
+    const c = photoClip({ piece: { box: [1, 2, 3, 4] }, holes: [{ of: "t", box: [1, 2, 3, 4] }] });
+    const out = cleanClip(c, null, newCutBudget());
+    expect("piece" in out || "holes" in out).toBe(false);
+    // Through the loader: a solid layer carrying both comes out without them.
+    const solid: MediaRef = { id: "m-s", path: "Solid", size: 0, mtimeMs: 0, kind: "image", duration: 0, hasAudio: false, width: 50, height: 60, generator: { type: "solid", color: "#000000" } };
+    const proj = { ...blank(), media: [solid], timeline: { ...blank().timeline, tracks: [{ id: "t1", kind: "video", name: "S", muted: false, clips: [{ ...c, mediaId: "m-s" }] }] } } as ProjectFile;
+    const v = validateImageProject(proj).project.timeline.tracks[0]!.clips[0]!;
+    expect("piece" in v || "holes" in v).toBe(false);
+  });
+
+  it("cleanTransform keeps a finite sy and deletes 1 and garbage", () => {
+    const sy = (raw: unknown, scale = 1): unknown =>
+      cleanClip(photoClip({ transform: { ...tf({ scale }), sy: raw as number } }), pic, newCutBudget()).transform!.sy;
+    expect(sy(1.6)).toBe(1.6);
+    expect(sy(0.25, 2)).toBe(0.25);
+    for (const bad of [1, 1 + 1e-12, 0, -2, NaN, Infinity, "2", null]) expect(sy(bad), String(bad)).toBeUndefined();
+    // Outside the guard once multiplied by the scale.
+    expect(sy(2e4)).toBeUndefined();
+    expect(sy(1e-3, 0.01)).toBeUndefined();
+    expect(sy(1e-3, 1)).toBe(1e-3);
+    // A clean squish keeps the clip's reference.
+    const c = photoClip({ transform: tf({ sy: 3 }) });
+    expect(cleanClip(c, pic, newCutBudget())).toBe(c);
+  });
+
+  it("removeLayer of a piece takes its spots off every layer", () => {
+    const { p, srcId, pieceId } = cutProject();
+    // A later layer that carries the piece's spot as well, beside a spot of
+    // some other piece that must stay.
+    const a = addPhotoLayer(p, photo(400, 300));
+    const l = findLayer(a.project, a.trackId)!;
+    const q = withClipOf(a.project, a.trackId, { ...l.clip, holes: [{ of: pieceId, box: [1, 1, 5, 5] }, { of: "other", box: [2, 2, 5, 5] }] });
+    const out = removeLayer(q, pieceId);
+    expect(findLayer(out, pieceId)).toBeUndefined();
+    expect("holes" in findLayer(out, srcId)!.clip).toBe(false);
+    expect(findLayer(out, a.trackId)!.clip.holes).toEqual([{ of: "other", box: [2, 2, 5, 5] }]);
+    // Removing the source keeps the piece (it has its own MediaRef).
+    const noSrc = removeLayer(p, srcId);
+    expect(findLayer(noSrc, pieceId)!.clip.piece).toBeDefined();
+    expect(noSrc.media.some((m) => m.id === "piece-media")).toBe(true);
+    clean(out);
+  });
+
+  it("duplicateLayer of a piece keeps its outline and makes no spot", () => {
+    const { p, srcId, pieceId, shape } = cutProject();
+    const d = duplicateLayer(p, pieceId);
+    const copy = findLayer(d.project, d.trackId)!;
+    expect(copy.clip.piece).toEqual({ box: [30.5, 40, 120, 70], shape });
+    expect(isPiece(copy)).toBe(true);
+    expect(findLayer(d.project, srcId)!.clip.holes!.map((h) => h.of)).toEqual([pieceId]);
+    expect(pieceFillOf(d.project, d.trackId)).toBeNull();
+  });
+
+  it("setPieceFill sets every spot of the piece, also on a later piece", () => {
+    const { p, srcId, pieceId } = cutProject();
+    // A second piece cut across the first one's spot carries it.
+    const ins = insertLayer(p, "Cut-out 2", { ...findLayer(p, srcId)!.media, id: "m2" }, tf(), srcId, {
+      piece: { box: [20, 30, 50, 50] },
+      holes: [{ of: pieceId, box: [30.5, 40, 120, 70] }, { of: "other", box: [1, 1, 1, 1], c: "none" }],
+    });
+    // (The second piece needs a spot of its own for the loader; not here.)
+    expect(pieceFillOf(ins.project, pieceId)).toBe("transparent");
+    const red = setPieceFill(ins.project, pieceId, "#FF0000");
+    expect(findLayer(red, srcId)!.clip.holes![0]!.c).toBe("#ff0000");
+    expect(findLayer(red, ins.trackId)!.clip.holes!.map((h) => h.c)).toEqual(["#ff0000", "none"]);
+    expect(pieceFillOf(red, pieceId)).toBe("#ff0000");
+    const none = setPieceFill(red, pieceId, "none");
+    expect(pieceFillOf(none, pieceId)).toBe("none");
+    const back = setPieceFill(none, pieceId, undefined);
+    expect("c" in findLayer(back, srcId)!.clip.holes![0]!).toBe(false);
+    expect(pieceFillOf(back, pieceId)).toBe("transparent");
+    // No change, an unreadable colour, a piece without spots: same reference.
+    expect(setPieceFill(back, pieceId, undefined)).toBe(back);
+    expect(setPieceFill(back, pieceId, "not a colour")).toBe(back);
+    expect(setPieceFill(back, ins.trackId, "#00ff00")).toBe(back);
+    // The other piece's spot was never touched.
+    expect(findLayer(back, ins.trackId)!.clip.holes![1]).toEqual({ of: "other", box: [1, 1, 1, 1], c: "none" });
+  });
+
+  it("pieceFillOf is null for a piece without a spot", () => {
+    const { p, srcId, pieceId } = cutProject();
+    const src = findLayer(p, srcId)!;
+    const c = { ...src.clip };
+    delete c.holes;
+    expect(pieceFillOf(withClipOf(p, srcId, c), pieceId)).toBeNull();
+    expect(pieceFillOf(p, "nobody")).toBeNull();
+  });
+
+  it("setLayerTransform with sy undefined removes sy", () => {
+    const { p, pieceId } = cutProject();
+    const squished = setLayerTransform(p, pieceId, { sy: 1.75 });
+    expect(transformOf(squished, pieceId).sy).toBe(1.75);
+    const back = setLayerTransform(squished, pieceId, { sy: undefined, scale: 1 });
+    expect("sy" in transformOf(back, pieceId)).toBe(false);
+    // Asking to remove a squish that is not there changes nothing.
+    expect(setLayerTransform(back, pieceId, { sy: undefined })).toBe(back);
+  });
+
+  it("alignToPixels leaves a squished layer alone", () => {
+    // 200 px wide on a 641 px canvas at 100% sits on a half pixel; unsquished
+    // it is nudged, squished it is not.
+    const t = { ...setRot(), sy: 1.5 };
+    expect(alignToPixels(setRot(), 200, 101, W, H)).not.toEqual(setRot());
+    expect(alignToPixels(t, 200, 101, W, H)).toBe(t);
+  });
+
+  it("hasCuts is false for every 0.9.6 fixture and does not throw on garbage", () => {
+    expect(hasCuts(blank())).toBe(false);
+    expect(hasCuts(posed().p)).toBe(false);
+    expect(hasCuts(createPhotoImageProject("Ph", photo()))).toBe(false);
+    for (const g of [null, undefined, 5, "x", {}, { timeline: null }, { timeline: { tracks: 3 } }, { timeline: { tracks: [null, 4, { clips: "x" }, { clips: [null, 7] }] } }]) {
+      expect(hasCuts(g as unknown as ProjectFile), JSON.stringify(g)).toBe(false);
+    }
+    expect(hasCuts({ timeline: { tracks: [{ clips: [{ holes: [] }] }] } } as unknown as ProjectFile)).toBe(true);
+    expect(hasCuts(cutProject().p)).toBe(true);
+  });
+
+  it("nextPieceName skips a name in use", () => {
+    const { p, pieceId } = cutProject();
+    // One piece, already named "Cut-out 1": the next is 2 unless 2 is taken.
+    expect(nextPieceName(p)).toBe("Cut-out 2");
+    const a = addPhotoLayer(p, photo());
+    const taken = renameLayer(a.project, a.trackId, "Cut-out 2");
+    expect(nextPieceName(taken)).toBe("Cut-out 3");
+    expect(nextPieceName(blank())).toBe("Cut-out 1");
+    expect(isPiece(findLayer(p, pieceId)!)).toBe(true);
+  });
+
+  it("insertLayer places a piece directly above its source with its cut keys", () => {
+    const { p, srcId, pieceId } = cutProject();
+    const ls = layersOf(p);
+    expect(ls.map((l) => l.trackId)).toEqual([pieceId, srcId]);
+    const piece = ls[0]!;
+    expect(piece.clip.piece!.box).toEqual([30.5, 40, 120, 70]);
+    expect("holes" in piece.clip || "adjust" in piece.clip).toBe(false);
+    expect(holesOf(piece)).toEqual([]);
+    expect(holesOf(ls[1]!)).toHaveLength(1);
+    expect(isPiece(ls[1]!)).toBe(false);
+    clean(p);
+    // An empty spot list is not written.
+    expect("holes" in layerClip("m", tf(), { holes: [] })).toBe(false);
   });
 });
