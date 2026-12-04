@@ -99,6 +99,17 @@ describe("sanitizeSettings", () => {
     expect(sanitizeSettings({ autosaveSeconds: "10" }).autosaveSeconds).toBe(10);
   });
 
+  it("keeps each Cut out shape and turns anything else into the rectangle", () => {
+    for (const k of ["ellipse", "lasso", "polygon"] as const) {
+      expect(sanitizeSettings({ cutShape: k }).cutShape, k).toBe(k);
+    }
+    for (const raw of ["rect", undefined, 5, "Lasso", "star"]) {
+      expect(sanitizeSettings({ cutShape: raw }).cutShape, String(raw)).toBe("rect");
+    }
+    expect(sanitizeSettings({}).cutShape).toBe("rect");
+    expect(DEFAULT_SETTINGS.cutShape).toBe("rect");
+  });
+
   it("keeps at most six distinct, validated ink colours, newest first", () => {
     const s = sanitizeSettings({
       inkColors: [
@@ -2761,7 +2772,7 @@ describe("0.9.6's new shortcuts", () => {
     const out = sanitizeShortcuts(shortcuts095());
     expect([out.closeGaps, out.editorMedia, out.editorProperties, out.pdfCutOut]).toEqual(["G", "F4", "Shift+F4", "C"]);
     expect(Object.keys(shortcuts095())).toHaveLength(Object.keys(DEFAULT_SHORTCUTS).length - ADDED_IN_096.length);
-    expect([ACTION_MODES.closeGaps, ACTION_MODES.editorMedia, ACTION_MODES.pdfCutOut]).toEqual([["editor"], ["editor"], ["pdf"]]);
+    expect([ACTION_MODES.closeGaps, ACTION_MODES.editorMedia, ACTION_MODES.pdfCutOut]).toEqual([["editor"], ["editor"], ["pdf", "image"]]);
     expect(findConflicts(DEFAULT_SHORTCUTS)).toEqual([]);
   });
   it("stay unbound rather than take a chord the user put on an action of the same screen", () => {

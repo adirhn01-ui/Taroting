@@ -254,6 +254,11 @@ export interface ClipTransform {
   x: number;
   y: number;
   opacity: number;
+  /** (0.9.7) Squish: the layer's own vertical size relative to `scale`
+   *  (drawn at scale × w by scale × sy × h, before the turn). Absent = 1.
+   *  Written only for Cut out pieces (side handles). An older Taroting
+   *  ignores it: the piece shows unsquished. */
+  sy?: number;
 }
 
 export interface ClipAudio {
@@ -304,6 +309,33 @@ export interface Clip {
   keyframes?: ClipKeyframes;
   /** image projects, photo layers only */
   adjust?: ClipAdjust;
+  /** (0.9.7) photo layers only */
+  piece?: ClipPiece;
+  /** (0.9.7) photo layers only; at most CUT_HOLES_MAX, in cut order */
+  holes?: ClipHole[];
+}
+
+/** (0.9.7) A Cut out piece: this photo layer is part of another one. */
+export interface ClipPiece {
+  /** the cut's box in this layer's own source px; may reach past the picture
+   *  (an outline drawn past its edge); the crop is this box clipped to what
+   *  the source showed */
+  box: CutBox;
+  /** the outline in `box` (a CutShape); absent = the box itself */
+  shape?: CutShape;
+}
+
+/** (0.9.7) A spot a cut left on a photo layer (the source, or a later piece
+ *  that was cut across it). */
+export interface ClipHole {
+  /** the piece layer's track id */
+  of: string;
+  /** the same box as the piece's, in this layer's own source px */
+  box: CutBox;
+  shape?: CutShape;
+  /** Fill behind: absent = Transparent (the pixels are removed), "none" =
+   *  None (the original shows; the piece is a copy), "#rrggbb" = that colour */
+  c?: string;
 }
 
 export interface Track {
@@ -520,7 +552,10 @@ export type PdfAnnot =
    *  the page's own content and its cut fills and under every other mark,
    *  whatever its place in the list, and always written into the exported
    *  page's content. An older Taroting drops it. */
-  | { id: string; t: "cutout"; x: number; y: number; w: number; h: number; src: string; page: number; cut: [number, number, number, number]; r?: PdfRotation }
+  | { id: string; t: "cutout"; x: number; y: number; w: number; h: number; src: string; page: number; cut: [number, number, number, number]; r?: PdfRotation;
+      /** (0.9.7) the outline in `cut`; absent = the box (every 0.9.6 cut). An
+       *  older Taroting drops it. */
+      shape?: CutShape }
   /** the spot a cut-out left behind (0.9.6): its box on the page it was cut
    *  from, filled with `c` (#rrggbb; absent = no fill — the original shows
    *  and the piece is a copy). `of` = that cut-out's id (it may sit on any
@@ -528,7 +563,9 @@ export type PdfAnnot =
    *  tool, removed with its cut-out. A cut-out has none (a pasted or
    *  duplicated copy), one, or several (its page duplicated). An older
    *  Taroting drops it. */
-  | { id: string; t: "cutfill"; x: number; y: number; w: number; h: number; of: string; c?: string };
+  | { id: string; t: "cutfill"; x: number; y: number; w: number; h: number; of: string; c?: string;
+      /** (0.9.7) the same outline as its piece's */
+      shape?: CutShape };
 
 /* `r` on text, image and signature marks: the page's DISPLAY turn when the
  * mark was placed (source /Rotate + PdfPage.rotate, clockwise). The mark's
@@ -539,6 +576,25 @@ export type PdfAnnot =
 export type PdfAnnotKind = PdfAnnot["t"];
 export type PdfCutout = Extract<PdfAnnot, { t: "cutout" }>;
 export type PdfCutFill = Extract<PdfAnnot, { t: "cutfill" }>;
+
+/** The four shapes Cut out cuts with (0.9.7). */
+export type CutShapeKind = "rect" | "ellipse" | "lasso" | "polygon";
+
+/** (0.9.7) The outline of a cut that is not a rectangle, in the cut's OWN
+ *  box: (0, 0) is the box's top-left, (1, 1) its bottom-right, y down, in the
+ *  space the cut was made in (source page space / picture px), before any
+ *  turn. Absent on a mark = the box itself (a rectangle: every 0.9.6 cut).
+ *  - ellipse: the ellipse inscribed in the box
+ *  - polygon: straight edges through the corners in `p`, closed
+ *  - lasso:   a smooth closed curve through the points in `p`
+ *  `p` = standard padded base64 of little-endian Uint16 pairs [u, v], each
+ *  value/65535 of the box's width / height; 3..CUT_SHAPE_MAX_POINTS points.
+ *  An older Taroting drops it: the cut shows as its box. */
+export type CutShape = { k: "ellipse" } | { k: "polygon"; p: string } | { k: "lasso"; p: string };
+
+/** [x, y, w, h] in the cut's own space: source page points (PDF) or a
+ *  photo layer's own source px (image). */
+export type CutBox = [number, number, number, number];
 
 /** A typed form value: text / choice (selected export values) / checkbox or
  *  radio (on = true). Keyed per SOURCE by the pdf.js annotation id of the
@@ -703,6 +759,8 @@ export interface Settings {
    *  into (PDF text boxes, image and video text, Fill forms fields), with the
    *  WebView's own checker. Read when a box is built (core/spell-check.ts). */
   spellCheck: boolean;
+  /** (0.9.7) the shape Cut out cuts with, in both editors; remembered */
+  cutShape: CutShapeKind;
   /** where a media file opened from File Explorer lands (see `OpenWith`).
    *  Replaces 0.8's `tempOpenWith` boolean, which the sanitizer still reads
    *  once as a migration hint and never writes back. */
@@ -939,7 +997,7 @@ export const ACTION_MODES: Readonly<Record<ActionId, readonly ShortcutMode[]>> =
   closeGaps: ["editor"],
   editorMedia: ["editor"],
   editorProperties: ["editor"],
-  pdfCutOut: ["pdf"],
+  pdfCutOut: ["pdf", "image"],
 };
 
 /** The stock DARK palette's --bg-app, --accent and --text-1 — so switching to
@@ -972,6 +1030,7 @@ export const DEFAULT_SETTINGS: Settings = {
   proxyMedia: true,
   snapCenterGuides: true,
   spellCheck: true,
+  cutShape: "rect",
   openWith: "viewer",
   monitorVolume: 1,
   timelineHeight: 280,

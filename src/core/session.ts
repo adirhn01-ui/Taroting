@@ -1040,6 +1040,7 @@ export function sanitizeSettings(raw: unknown): Settings {
     proxyMedia: asBool(o.proxyMedia, DEFAULT_SETTINGS.proxyMedia),
     snapCenterGuides: asBool(o.snapCenterGuides, DEFAULT_SETTINGS.snapCenterGuides),
     spellCheck: asBool(o.spellCheck, DEFAULT_SETTINGS.spellCheck),
+    cutShape: o.cutShape === "ellipse" || o.cutShape === "lasso" || o.cutShape === "polygon" ? o.cutShape : "rect",
     // 0.8's boolean is read ONCE as a migration hint (true meant "open as a
     // temporary project", i.e. the editor) and never written back: this object
     // has no tempOpenWith field, so the next save drops it.

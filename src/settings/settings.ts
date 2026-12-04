@@ -90,7 +90,7 @@ export const ACTION_LABELS: Record<ActionId, string> = {
   pdfHighlight: "Highlight text (PDF)",
   pdfText: "Text box (PDF)",
   pdfWhiteout: "Whiteout (PDF)",
-  pdfCutOut: "Cut out (PDF)",
+  pdfCutOut: "Cut out (image, PDF)",
   pdfFillForms: "Fill forms on/off (PDF)",
   find: "Find in PDF",
   duplicate: "Duplicate (PDF)",

@@ -41,6 +41,8 @@ const SHARED_WITH_PDF: ReadonlySet<string> = new Set([
   "src/image/ink/ink-cursor.ts",
   "src/image/ink/ink-panel.ts",
   "src/image/ink/brush-sample.ts",
+  "src/image/ink/cut-gesture.ts",
+  "src/image/ink/cut-shape-panel.ts",
 ]);
 /** Every VALUE import specifier in `src` (type-only imports are erased). */
 function valueImports(src: string): string[] {
