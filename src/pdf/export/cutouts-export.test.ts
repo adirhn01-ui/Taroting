@@ -8,7 +8,7 @@
 import { PDFArray, PDFDict, PDFDocument, PDFName, PDFNumber, PDFObjectCopier, PDFRawStream, PDFRef, PDFStream, StandardFonts, decodePDFRawStream } from "pdf-lib";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { encodeOutline } from "../../core/cut-outline";
-import type { CutShape, PdfAnnot, PdfCutFill, PdfCutout, PdfSource } from "../../core/types";
+import type { CutShape, PdfAnnot, PdfCutFill, PdfCutout, PdfElement, PdfSource, ProjectFile } from "../../core/types";
 import { PdfExportError, buildPdf, type PdfExportOptions } from "./export";
 import type { ExportDeps, PdfjsLike } from "./deps";
 import { encodePts, hasFixture, nodeDeps, pg, project, source, uid } from "./testkit";
@@ -549,5 +549,82 @@ describe.skipIf(!HAVE)("a cut-out with an outline in the exported PDF", () => {
     const clip = ops.pieces[0]!.clips[1]!;
     expect(clip.codes.filter((c) => c === DRAW.curveTo)).toHaveLength(n);
     expect(ops.fills.filter((f) => f.codes.filter((c) => c === DRAW.curveTo).length === n)).toHaveLength(1);
+  });
+});
+
+/* ---------------- Elements (0.9.7) ---------------- */
+
+const sameBytes = (a: Uint8Array, b: Uint8Array): boolean => a.length === b.length && a.every((v, i) => v === b[i]);
+
+describe.skipIf(!HAVE)("Elements and the exported PDF", () => {
+  // Three elements, none placed: one from a page the document shows, one
+  // from a page it no longer shows (an outline), one from a source no page
+  // uses at all (a lasso, cut on a turned page).
+  const shelf = (a: PdfSource, b: PdfSource): PdfElement[] => {
+    const n = 24;
+    const uv: number[] = [];
+    for (let k = 0; k < n; k++) uv.push(0.5 + 0.45 * Math.cos((2 * Math.PI * k) / n), 0.5 + 0.4 * Math.sin((2 * Math.PI * k) / n));
+    return [
+      { id: "el-shown", t: "pdf", src: a.id, page: 0, cut: [60, 300, 240, 90] },
+      { id: "el-deleted", t: "pdf", src: a.id, page: 2, cut: [...HEADER], shape: { k: "ellipse" } },
+      { id: "el-unused", t: "pdf", src: b.id, page: 1, cut: [40, 120, 300, 200], shape: { k: "lasso", p: encodeOutline(uv, n) }, rot: 90 },
+    ];
+  };
+
+  it("an element nobody placed changes no byte of the export", async () => {
+    const s = source("plain_3p.pdf");
+    const r = source("rotated.pdf");
+    const pages = [pg(s, 0), pg(s, 1)];
+    const w: PdfAnnot = { id: uid("w"), t: "whiteout", x: 400, y: 600, w: 80, h: 30, c: "#ffffff" };
+    const without = project([s, r], pages, { [pages[0]!.id]: [w] });
+    const withShelf: ProjectFile = { ...without, elements: shelf(s, r) };
+    for (const opts of [PLAIN, { flattenMarks: true, flattenForms: true }] as PdfExportOptions[]) {
+      // nodeDeps fixes the clock, so two exports of one project are equal byte for byte
+      const a = await buildPdf(without, opts, nodeDeps());
+      const again = await buildPdf(without, opts, nodeDeps());
+      expect(sameBytes(again, a), "two exports of one project differ: the comparison below would prove nothing").toBe(true);
+      const b = await buildPdf(withShelf, opts, nodeDeps());
+      expect(b.length).toBe(a.length);
+      expect(sameBytes(b, a)).toBe(true);
+    }
+    // the same export with a piece on its page does change: the compare can see one
+    const placed: PdfCutout = { id: uid("cut"), t: "cutout", x: 300, y: 400, w: 220, h: 40, src: s.id, page: 2, cut: [...HEADER] };
+    const withPiece = await buildPdf({ ...withShelf, pdf: { ...withShelf.pdf!, annots: { [pages[0]!.id]: [w, placed] } } }, PLAIN, nodeDeps());
+    expect(sameBytes(withPiece, await buildPdf(without, PLAIN, nodeDeps()))).toBe(false);
+  });
+
+  it("a placed element exports as a piece: sharp, from a page the document no longer shows", async () => {
+    const { pieceForElement } = await import("../editor/marks/elements");
+    const s = source("plain_3p.pdf");
+    const r = source("rotated.pdf");
+    const pages = [pg(s, 0), pg(s, 1)];
+    const els = shelf(s, r);
+    const el = els[1]!;
+    // placed on page 1 (612 × 792, not turned), centred at (300, 450)
+    const piece = pieceForElement(el, 612, 792, 0, 300, 450);
+    expect([piece.src, piece.page, piece.cut]).toEqual([el.src, el.page, el.cut]);
+    expect(piece.shape).toEqual(el.shape);
+    expect(piece.x + piece.w / 2).toBeCloseTo(300, 6);
+    expect(piece.y + piece.h / 2).toBeCloseTo(450, 6);
+    const p: ProjectFile = { ...project([s, r], pages, { [pages[0]!.id]: [piece] }), elements: els };
+    const out = await buildPdf(p, PLAIN, nodeDeps());
+
+    // one form of page 3's content, drawn with Do inside the ellipse; no picture
+    const { doc, streams, xobjects } = await contents(out, 0);
+    const forms = cutForms(doc, xobjects);
+    expect(forms.size).toBe(1);
+    const [name] = [...forms.keys()];
+    expect(streams[streams.length - 1]).toContain(`/${name} Do Q`);
+    expect(imageCount(doc)).toBe(0);
+    const ops = await opsOf(out, 0);
+    expect(ops.pieces).toHaveLength(1);
+    expect(ops.pieces[0]!.clips).toHaveLength(2);
+    expect(ops.pieces[0]!.clips[1]!.codes.filter((c) => c === DRAW.curveTo)).toHaveLength(4);
+    // the deleted page's header, as text at the cut's size, where it was placed
+    const t = await textItems(out);
+    expect(t.numPages).toBe(2);
+    const header = t.pages[0]!.filter((x) => x[0] === "Page 3 of 3");
+    expect(header).toHaveLength(1);
+    expect(header[0]!.slice(1, 3)).toEqual([24, 24]);
   });
 });

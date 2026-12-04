@@ -316,3 +316,84 @@ describe("Cut out stays out of the image editor's start", () => {
     expect(src).not.toMatch(/^\s*import\s+(?!type\b)[^;]*?from\s+["']\.\/cut\/cut-tool["']/m);
   });
 });
+
+/** Elements (0.9.7): every piece cut is kept on a shelf. The list rules, the
+ *  shelf and each editor's adapter load only when Cut out is picked: an
+ *  editor where nobody cuts, and Home, load none of them. Nothing at start
+ *  and nothing in an editor's own chunk names them except by `import()`. */
+const ELEMENTS_CORE = "src/core/elements.ts";
+const ELEMENTS_SHELF = "src/ui/elements-shelf.ts";
+const ELEMENTS_PDF = "src/pdf/editor/marks/elements.ts";
+const ELEMENTS_IMAGE = "src/image/cut/elements.ts";
+const ELEMENTS_LAZY = [ELEMENTS_CORE, ELEMENTS_SHELF, ELEMENTS_PDF, ELEMENTS_IMAGE] as const;
+const ELEMENTS_ADAPTERS: ReadonlySet<string> = new Set([ELEMENTS_PDF, ELEMENTS_IMAGE]);
+
+describe("Elements stay lazy", () => {
+  /** Where a project is opened from: the boot screen, the video editor (the
+   *  prefetched editor chunk), the PDF editor and the image editor. */
+  const ENTRIES = [...BOOT_PATH, DISPATCH, "src/pdf/editor/index.ts", "src/image/image-editor.ts"];
+  const closures = new Map(ENTRIES.map((e) => [e, staticClosure(e)] as const));
+  /** Every app module and the "src/…" files it loads statically. */
+  const statics = (): [string, (string | null)[]][] =>
+    readdirSync(resolve(root, "src"), { recursive: true })
+      .map((p) => `src/${p.replace(/\\/g, "/")}`)
+      .filter((p) => p.endsWith(".ts") && !p.endsWith(".test.ts") && !p.endsWith(".d.ts") && !p.startsWith("src/dev/"))
+      .map((f) => [f, staticSpecifiers(read(f)).map((s) => resolveRel(f, s))]);
+
+  it("finds the files it is guarding, and the walker reaches into each editor", () => {
+    for (const f of ELEMENTS_LAZY) expect(() => read(f), f).not.toThrow();
+    // a walker that stopped at the entry would pass everything below
+    expect(closures.get("src/pdf/editor/index.ts")).toContain("src/pdf/editor/shell.ts");
+    expect(closures.get("src/pdf/editor/index.ts")).toContain("src/pdf/editor/marks/controller.ts");
+    expect(closures.get("src/image/image-editor.ts")).toContain("src/image/inspector.ts");
+    expect(closures.get("src/main.ts")).toContain("src/core/session.ts");
+    // and the lazy side, walked on its own, does reach the list rules and the shelf
+    expect(staticClosure(ELEMENTS_PDF)).toContain(ELEMENTS_CORE);
+    expect(staticClosure(ELEMENTS_PDF)).toContain(ELEMENTS_SHELF);
+    expect(staticClosure(ELEMENTS_IMAGE)).toContain(ELEMENTS_CORE);
+    expect(staticClosure(ELEMENTS_IMAGE)).toContain(ELEMENTS_SHELF);
+  });
+
+  it("no boot module and no editor loads an Elements module statically", () => {
+    for (const [entry, closure] of closures) {
+      for (const lazy of ELEMENTS_LAZY) expect(closure.has(lazy), `${entry} reaches ${lazy}`).toBe(false);
+    }
+  });
+
+  it("the shelf and the list rules are loaded only by the lazy Cut out code", () => {
+    for (const [file, targets] of statics()) {
+      // the image cut tool is itself loaded only by import() (checked above)
+      if (ELEMENTS_ADAPTERS.has(file) || file === "src/image/cut/cut-tool.ts") continue;
+      expect(targets, file).not.toContain(ELEMENTS_SHELF);
+      expect(targets, file).not.toContain(ELEMENTS_CORE);
+    }
+  });
+
+  it("each editor reaches its adapter only through the Cut out code it loads lazily", () => {
+    // PDF: the mark controller fetches it with the cut gesture
+    expect(read("src/pdf/editor/marks/controller.ts")).toMatch(/import\(\s*["']\.\/elements["']\s*\)/);
+    for (const [file, targets] of statics()) {
+      // the image adapter may be loaded statically only by the lazy cut tool
+      if (file !== "src/image/cut/cut-tool.ts") expect(targets, file).not.toContain(ELEMENTS_IMAGE);
+      expect(targets, file).not.toContain(ELEMENTS_PDF);
+    }
+    expect(read("src/image/cut/cut-tool.ts")).toMatch(/["']\.\/elements["']/);
+  });
+
+  it("the list rules read only the types and the outline counts", () => {
+    expect(staticSpecifiers(read(ELEMENTS_CORE)).sort()).toEqual(["./cut-shape", "./types"]);
+  });
+
+  it("the shelf knows nothing of PDFs or photos, and each adapter nothing of the other editor", () => {
+    const shelf = [...staticClosure(ELEMENTS_SHELF)];
+    expect(shelf.filter((f) => f.startsWith("src/pdf/") || f.startsWith("src/image/") || f.startsWith("src/core/"))).toEqual([]);
+    // the image adapter: no PDF module, directly or through what it loads
+    expect([...staticClosure(ELEMENTS_IMAGE)].filter((f) => f.startsWith("src/pdf/"))).toEqual([]);
+    expect(valueImports(read(ELEMENTS_IMAGE)).map((s) => resolveRel(ELEMENTS_IMAGE, s)).filter((t) => t?.startsWith("src/pdf/"))).toEqual([]);
+    // the PDF adapter: nothing of its own from src/image; what it loads
+    // through the cut-out code stays inside the primitives shared with PDF
+    expect(valueImports(read(ELEMENTS_PDF)).map((s) => resolveRel(ELEMENTS_PDF, s)).filter((t) => t?.startsWith("src/image/"))).toEqual([]);
+    const reached = [...staticClosure(ELEMENTS_PDF)].filter((f) => f.startsWith("src/image/") && !f.endsWith(".css"));
+    expect(reached.filter((f) => !SHARED_WITH_PDF.has(f))).toEqual([]);
+  });
+});
