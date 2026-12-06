@@ -276,6 +276,10 @@ export function createShelf(deps: ShelfDeps): Shelf {
     const end = (): void => {
       if (drag !== self) return;
       drag = null;
+      // A mouse press focused the tile. Give the focus back: a drag sends no
+      // click to do it, and in an editor a focused button takes the next
+      // Space (hold to pan) as a click, which would place one more copy.
+      nodes.get(id)?.place.blur();
       ghost?.remove();
       ghost = null;
       window.removeEventListener("pointermove", onMove);
@@ -321,6 +325,10 @@ export function createShelf(deps: ShelfDeps): Shelf {
       if (e.pointerType === "mouse" && e.button === 0) startPress(id, e);
     });
     place.addEventListener("click", (e) => {
+      // A pointer click (a tap too) gives the focus back, for the reason the
+      // drag's end does; a keyboard click keeps it where the user put it, so
+      // Enter places again.
+      if (e.detail > 0) place.blur();
       // A keyboard click (detail 0) always places; a pointer click that
       // ended a drag does not.
       if (dragged && e.detail !== 0) {

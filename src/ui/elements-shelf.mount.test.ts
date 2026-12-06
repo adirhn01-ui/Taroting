@@ -299,6 +299,38 @@ describe("the Elements shelf", () => {
     expect(r.deps.place).toHaveBeenCalledTimes(4);
   });
 
+  it("a mouse click, a drag and a tap leave no focus on the tile; a keyboard click keeps it", () => {
+    const r = rig([tile("a")]);
+    const shelf = mount(r);
+    const place = placeOf(tiles(shelf)[0]!);
+    // A mouse press focuses a button. Left there, the next Space (hold to
+    // pan in an editor) would press the tile again and place one more copy.
+    place.focus();
+    press(place, 100, 100);
+    release(100, 100);
+    place.click();
+    expect(doc.activeElement).toBe(doc.body);
+    expect(r.deps.place).toHaveBeenCalledTimes(1);
+    // a drag that ends over the picture sends the tile no click
+    place.focus();
+    press(place, 100, 100);
+    move(250, 100);
+    release(250, 100);
+    expect(doc.activeElement).toBe(doc.body);
+    expect(r.deps.place).toHaveBeenCalledTimes(2);
+    // a tap starts no drag: its click gives the focus back
+    place.focus();
+    press(place, 100, 100, "touch");
+    place.click();
+    expect(doc.activeElement).toBe(doc.body);
+    expect(r.deps.place).toHaveBeenCalledTimes(3);
+    // the keyboard stays where the user put it, so Enter places again
+    place.focus();
+    place.dispatchEvent(new FakeEvent("click", { detail: 0 }));
+    expect(doc.activeElement).toBe(place);
+    expect(r.deps.place).toHaveBeenCalledTimes(4);
+  });
+
   it("a touch press never starts a drag", () => {
     const r = rig([tile("a")]);
     const shelf = mount(r);

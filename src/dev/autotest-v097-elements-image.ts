@@ -234,6 +234,24 @@ export async function runBlocks(ctx: Wave1Ctx): Promise<void> {
     return c;
   };
 
+  /** The tile shows as things stand, with nothing scrolled: the settings of a
+   *  selected piece are taller than the panel, and the shelf still rests in
+   *  sight on the panel's bottom edge instead of starting below the fold. */
+  const inSight = (tile: HTMLElement, when: string): void => {
+    const panel = $("#imged-inspector")!;
+    const over = panel.scrollHeight - panel.clientHeight;
+    // else this proves nothing: everything would fit in the panel anyway
+    assert(over > 40, `${when}: the panel's content is only ${over} px taller than the panel, so the shelf was never at risk`);
+    assert(panel.scrollTop === 0, `${when}: the panel is already scrolled to ${panel.scrollTop}`);
+    const pr = panel.getBoundingClientRect();
+    const floor = Math.min(pr.bottom, window.innerHeight);
+    const tr = tile.getBoundingClientRect();
+    assert(tr.top >= pr.top - 1 && tr.bottom <= floor + 1, `${when}: the tile (y ${f1(tr.top)}..${f1(tr.bottom)}) is outside the panel's view (y ${f1(pr.top)}..${f1(floor)}) with nothing scrolled`);
+    const c = { x: tr.left + tr.width / 2, y: tr.top + tr.height / 2 };
+    const hit = document.elementFromPoint(c.x, c.y);
+    assert(hit === tile || (hit !== null && tile.contains(hit)), `${when}: a press on the tile lands on ${describeEl(hit)}`);
+  };
+
   try {
     // ~2.5 s: a picture written and probed, one project opened, a lasso, two
     // exports, one placement (the photo is already decoded for the stage).
@@ -319,7 +337,9 @@ export async function runBlocks(ctx: Wave1Ctx): Promise<void> {
       assert(elementCount(d) === 1, `the cut kept ${elementCount(d)} elements, not 1`);
       await frames(2);
       const one = await until(() => (tiles().length === 1 && rendered(tiles()[0]!) ? tiles() : null), 2_000, () => `one rendered tile (${tiles().length} tiles)`);
-      // the tile is a real target once scrolled to: a press on it lands on it
+      // the new piece is selected, so its settings fill the panel: the shelf
+      // is in sight all the same, and a press on the tile lands on it
+      inSight(one[0]!, "right after the cut");
       await reveal(one[0]!);
 
       // The piece deleted: the element stays.

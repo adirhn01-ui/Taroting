@@ -4,6 +4,25 @@
    the drag ghost is the video editor's media drag ghost (editor.css). Only
    what is new is here. Tokens only; no z-index of its own. */
 
+/* The shelf stays in sight. It is the panel's last section; when what is
+   above it is taller than the panel, it rests on the panel's bottom edge and
+   the sections above scroll behind it, instead of starting below the fold.
+   With room to spare it sits where it falls, right under them. It is the
+   last positioned node of the panel, so it paints over the sections before
+   it without a z-index. `flex: none`: the panel is a flex column, and a
+   section whose tiles can scroll would otherwise be the one item it may
+   shrink, down to its title. The top line lies on the line of the section
+   above, so there is one line whether it rests or not. */
+.elem-shelf {
+  position: sticky;
+  bottom: 0;
+  flex: none;
+  max-height: 45vh;
+  margin-top: -1px;
+  border-top: 1px solid var(--border);
+  background: var(--bg-panel);
+}
+
 .elem-shelf__head {
   display: flex;
   align-items: center;
@@ -18,10 +37,17 @@
   font-size: var(--fs-12);
 }
 
+/* A shelf taller than its share of the window scrolls its own tiles. The
+   3 px all round (taken back by the margin, so the tiles stay where they
+   were) is room for a tile's focus ring, which a scrolling box cuts off. */
 .elem-shelf__grid {
   display: grid;
   grid-template-columns: repeat(3, 1fr);
   gap: var(--sp-2);
+  min-height: 0;
+  overflow-y: auto;
+  padding: 3px;
+  margin: -3px;
 }
 
 .elem-shelf__tile {
@@ -69,7 +95,9 @@
 
 /* The remove x: on hover or keyboard focus of its tile, always on a touch
    screen (no hover there). Hidden by opacity, not visibility, so Tab still
-   reaches it. */
+   reaches it. Keyboard focus is :focus-visible, never :focus-within: a mouse
+   click or drag leaves the tile focused, and the x would stay on the tile
+   pressed last. */
 .elem-shelf__remove {
   position: absolute;
   top: 2px;
@@ -91,7 +119,8 @@
   height: 12px;
 }
 .elem-shelf__tile:hover .elem-shelf__remove,
-.elem-shelf__tile:focus-within .elem-shelf__remove {
+.elem-shelf__place:focus-visible + .elem-shelf__remove,
+.elem-shelf__remove:focus-visible {
   opacity: 1;
 }
 @media (hover: none) {
