@@ -1171,6 +1171,83 @@ describe("inspector: a cut-out (0.9.7)", () => {
     expect("sy" in piece()).toBe(false);
   });
 
+  describe("the size fields", () => {
+    const shown = (e: { style: Record<string, string> } | undefined): boolean => e !== undefined && (e.style.display ?? "") !== "none";
+    const input = (f: El): El => f.find((e) => e.tagName === "INPUT")!;
+
+    async function fields(transform: Partial<ClipTransform>) {
+      const t = await withPiece(transform);
+      const scale = () => t.fieldOf("Scale (%)")!;
+      // the row that holds the two sides
+      const sides = () => t.fieldOf("Width (%)")!.parentNode!;
+      const width = () => input(t.fieldOf("Width (%)")!);
+      const height = () => input(t.fieldOf("Height (%)")!);
+      const piece = () => findLayer(t.store.get(), t.pieceId)!.transform;
+      return { ...t, scale, sides, width, height, piece };
+    }
+
+    it("a piece without a squish shows the one Scale (%)", async () => {
+      const t = await fields({ scale: 0.8 });
+      expect(shown(t.scale())).toBe(true);
+      expect(shown(t.sides())).toBe(false);
+      expect(input(t.scale()).value).toBe("80");
+    });
+
+    it("a squished piece shows its width and its height instead, each as it looks", async () => {
+      const t = await fields({ scale: 0.8, sy: 0.625 });
+      expect(shown(t.scale())).toBe(false);
+      expect(shown(t.sides())).toBe(true);
+      expect([t.width().value, t.height().value]).toEqual(["80", "50"]);
+      // turned a quarter, the piece looks 50 % wide and 80 % tall
+      t.store.set(setLayerTransform(t.store.get(), t.pieceId, { rotate: 90 }));
+      await flush();
+      expect([t.width().value, t.height().value]).toEqual(["50", "80"]);
+    });
+
+    it("a typed height changes the height alone, in one step", async () => {
+      const t = await fields({ scale: 0.8, sy: 0.625 });
+      const steps = t.commits.length;
+      t.height().value = "30";
+      t.height().fire("input");
+      expect(t.piece().scale).toBe(0.8);
+      expect(t.piece().scale * t.piece().sy!).toBeCloseTo(0.3, 12);
+      t.height().fire("change");
+      expect(t.commits.length).toBe(steps + 1);
+      expect(t.width().value).toBe("80");
+      // and a typed width leaves that height where it is
+      t.width().value = "120";
+      t.width().fire("input");
+      t.width().fire("change");
+      expect(t.piece().scale).toBe(1.2);
+      expect(t.piece().scale * t.piece().sy!).toBeCloseTo(0.3, 12);
+      expect(t.commits.length).toBe(steps + 2);
+    });
+
+    it("the fields follow the squish as it comes and goes, without a rebuild", async () => {
+      const t = await fields({ scale: 0.8 });
+      const scale = t.scale();
+      const sides = t.sides();
+      // a pull on a side handle
+      t.store.set(setLayerTransform(t.store.get(), t.pieceId, { scale: 1, sy: 0.8 }));
+      await flush();
+      expect(t.scale()).toBe(scale);
+      expect([shown(scale), shown(sides)]).toEqual([false, true]);
+      expect([t.width().value, t.height().value]).toEqual(["100", "80"]);
+      t.buttonReading("Actual size")!.fire("click");
+      await flush();
+      expect([shown(scale), shown(sides)]).toEqual([true, false]);
+      expect(input(scale).value).toBe("100");
+    });
+
+    it("a photo keeps the one Scale (%)", async () => {
+      const t = await fields({ scale: 0.8, sy: 0.625 });
+      t.ctx.selection.set(t.id);
+      await flush();
+      expect(shown(t.scale())).toBe(true);
+      expect(shown(t.sides())).toBe(false);
+    });
+  });
+
   it("fitScale counts sy before a quarter turn swaps the sides", () => {
     const t = { rotate: 90, flipH: false, flipV: false, scale: 1, x: 0, y: 0, opacity: 1, sy: 2, crop: { x: 0, y: 0, w: 412, h: 300 } } as const;
     // turned: 600 wide, 412 tall on a 1000 × 500 canvas

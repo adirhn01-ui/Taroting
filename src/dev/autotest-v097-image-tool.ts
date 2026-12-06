@@ -530,7 +530,35 @@ export async function runBlocks(ctx: Wave1Ctx): Promise<void> {
       assert(steps(d.session) === depth + 1, `the squish took ${steps(d.session) - depth} steps`);
       const t = d.layers().find((l) => l.trackId === pieceId)!.transform;
       assert(t.sy !== undefined && t.sy < 1, `the squished piece stores sy ${t.sy}`);
-      return `box ${f1(b0.width)}x${f1(b0.height)} → ${f1(b1.width)}x${f1(b1.height)}, left ${f1(b0.left)} → ${f1(b1.left)}, sy ${t.sy!.toFixed(3)} — ${ms(t0)}`;
+
+      // The panel names both sides of a squished piece: one Scale could only
+      // say its width's.
+      const numField = (label: string): HTMLInputElement | null => {
+        for (const f of $$("#imged-inspector .insp-field")) if (f.querySelector("label")?.textContent === label) return f.querySelector("input");
+        return null;
+      };
+      const pct = (k: number): string => String(Number((k * 100).toFixed(2)));
+      const wIn = numField("Width (%)");
+      const hIn = numField("Height (%)");
+      assert(rendered(wIn) && rendered(hIn), `a squished piece shows Width (%) ${rendered(wIn) ? "" : "not "}on screen and Height (%) ${rendered(hIn) ? "" : "not "}on screen`);
+      assert(!rendered(numField("Scale (%)")), "a squished piece still shows the one Scale (%) field");
+      const turned = t.rotate === 90 || t.rotate === 270;
+      const wantW = pct(turned ? t.scale * t.sy! : t.scale);
+      const wantH = pct(turned ? t.scale : t.scale * t.sy!);
+      assert(wIn!.value === wantW && hIn!.value === wantH && wantW !== wantH, `the fields read ${wIn!.value} / ${hIn!.value}, the piece is ${wantW} / ${wantH}`);
+      // a typed height changes the height alone, in one step
+      hIn!.value = String(Number(wantH) / 2);
+      hIn!.dispatchEvent(new Event("input", { bubbles: true }));
+      hIn!.dispatchEvent(new Event("change", { bubbles: true }));
+      await frames(2);
+      const b2 = $<HTMLElement>("#imged-stage .imged-select .stage-overlay__selbox")!.getBoundingClientRect();
+      assert(Math.abs(b2.height - b1.height / 2) <= 1 && Math.abs(b2.width - b1.width) <= 1, `half the height typed: the box went from ${f1(b1.width)}x${f1(b1.height)} to ${f1(b2.width)}x${f1(b2.height)}`);
+      assert(steps(d.session) === depth + 2, `the typed height took ${steps(d.session) - depth - 1} steps`);
+      d.session.undo();
+      await frames(2);
+      const b3 = $<HTMLElement>("#imged-stage .imged-select .stage-overlay__selbox")!.getBoundingClientRect();
+      assert(Math.abs(b3.height - b1.height) <= 1 && numField("Height (%)")?.value === wantH, `after the undo the box is ${f1(b3.height)} px tall and Height (%) reads ${numField("Height (%)")?.value}, not ${f1(b1.height)} and ${wantH}`);
+      return `box ${f1(b0.width)}x${f1(b0.height)} → ${f1(b1.width)}x${f1(b1.height)}, left ${f1(b0.left)} → ${f1(b1.left)}, sy ${t.sy!.toFixed(3)}; Width ${wantW} %, Height ${wantH} % — ${ms(t0)}`;
     });
 
     await test("image-cutout-across-spot", async () => {

@@ -83,6 +83,35 @@ export function scaleFromPercent(v: number): number | null {
   return Math.min(Math.max(v / 100, IMAGE_SCALE_GUARD.min), IMAGE_SCALE_GUARD.max);
 }
 
+const quarterTurned = (t: ClipTransform): boolean => t.rotate === 90 || t.rotate === 270;
+
+/** The scale of a layer's width and of its height AS THEY LOOK on the canvas
+ *  (canvas px per source px). Only a squished cut-out has two different ones;
+ *  a quarter turn swaps the layer's own sides, so the width seen is then its
+ *  squished side. */
+export function seenScales(t: ClipTransform): { w: number; h: number } {
+  const kx = t.scale;
+  const ky = t.scale * syOf(t);
+  return quarterTurned(t) ? { w: ky, h: kx } : { w: kx, h: ky };
+}
+
+/** The scale and squish that show the layer at `w` by `h`, the scales
+ *  seenScales reads back. The squish is kept even at 1: a field must not
+ *  change under the fingers typing in it (a load drops such a squish). */
+export function scaleForSeen(t: ClipTransform, w: number, h: number): { scale: number; sy: number } {
+  const kx = quarterTurned(t) ? h : w;
+  const ky = quarterTurned(t) ? w : h;
+  let sy = ky / kx;
+  // A load keeps a squish only while scale × sy reads inside the guard, and
+  // at the guard's edges the division can leave that product one bit outside
+  // it: the piece would lose its squish when the project is opened again.
+  // Step the squish back in (the product is off by under one part in 2^52,
+  // so a step or two).
+  for (let i = 0; i < 4 && kx * sy > IMAGE_SCALE_GUARD.max; i++) sy *= 1 - Number.EPSILON;
+  for (let i = 0; i < 4 && kx * sy < IMAGE_SCALE_GUARD.min; i++) sy *= 1 + Number.EPSILON;
+  return { scale: kx, sy };
+}
+
 /** The scale that shows the layer's whole visible (cropped, turned) box as
  *  large as fits inside the canvas. A squished cut-out keeps its squish: its
  *  height counts `sy` before the quarter-turn swap. */
@@ -644,17 +673,60 @@ export function mountImageInspector(
     s.appendChild(pos);
 
     // Scale, in percent of actual pixels.
-    s.appendChild(
+    const scaleField = field(
+      "Scale (%)",
+      numberInput({
+        label: "Scale in percent",
+        read: () => tf(id)?.scale ?? 1,
+        format: (k) => short(k * 100),
+        parse: scaleFromPercent,
+        apply: (k) => setTf(id, { scale: k }),
+      }),
+    );
+    s.appendChild(scaleField);
+    // A squished cut-out has two scales, and one number could only say its
+    // width's: it shows both sides instead, as they look on the canvas, and
+    // each field changes its own side alone.
+    const seen = (side: "w" | "h"): number => {
+      const cur = tf(id);
+      return cur ? seenScales(cur)[side] : 1;
+    };
+    const setSeen = (w: number, h: number): void => {
+      const cur = tf(id);
+      if (cur) setTf(id, scaleForSeen(cur, w, h));
+    };
+    const sides = el("div", "insp-row");
+    sides.appendChild(
       field(
-        "Scale (%)",
+        "Width (%)",
         numberInput({
-          label: "Scale in percent",
-          read: () => tf(id)?.scale ?? 1,
+          label: "Width in percent",
+          read: () => seen("w"),
           format: (k) => short(k * 100),
           parse: scaleFromPercent,
-          apply: (k) => setTf(id, { scale: k }),
+          apply: (k) => setSeen(k, seen("h")),
         }),
       ),
+    );
+    sides.appendChild(
+      field(
+        "Height (%)",
+        numberInput({
+          label: "Height in percent",
+          read: () => seen("h"),
+          format: (k) => short(k * 100),
+          parse: scaleFromPercent,
+          apply: (k) => setSeen(seen("w"), k),
+        }),
+      ),
+    );
+    s.appendChild(sides);
+    watch(
+      () => tf(id)?.sy !== undefined,
+      (squished) => {
+        scaleField.style.display = squished ? "none" : "";
+        sides.style.display = squished ? "" : "none";
+      },
     );
     const sizeRow = el("div", "insp-row");
     sizeRow.appendChild(

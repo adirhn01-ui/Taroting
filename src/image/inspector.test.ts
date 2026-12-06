@@ -18,7 +18,9 @@ const {
   parseCrop,
   pickerCloseTarget,
   pinnedCrop,
+  scaleForSeen,
   scaleFromPercent,
+  seenScales,
 } = await import("./inspector");
 
 const tf = (patch: Partial<ClipTransform>): ClipTransform => ({
@@ -49,6 +51,80 @@ describe("scaleFromPercent", () => {
   it("keeps a positive but absurd entry inside the crafted-file guard", () => {
     expect(scaleFromPercent(1e9)).toBe(1e4);
     expect(scaleFromPercent(1e-9)).toBe(1e-4);
+  });
+});
+
+describe("the two scales of a squished cut-out", () => {
+  // scale 0.8 with sy 0.625: the layer's own width at 80 %, its height at 50 %.
+  // Every number differs, so a swapped side or a dropped squish shows.
+  it("reads the width and the height as they look, a quarter turn swapping the layer's own sides", () => {
+    expect(seenScales(tf({ scale: 0.8, sy: 0.625 }))).toEqual({ w: 0.8, h: 0.5 });
+    expect(seenScales(tf({ scale: 0.8, sy: 0.625, rotate: 180 }))).toEqual({ w: 0.8, h: 0.5 });
+    expect(seenScales(tf({ scale: 0.8, sy: 0.625, rotate: 90 }))).toEqual({ w: 0.5, h: 0.8 });
+    expect(seenScales(tf({ scale: 0.8, sy: 0.625, rotate: 270 }))).toEqual({ w: 0.5, h: 0.8 });
+    // the flips mirror, they do not swap
+    expect(seenScales(tf({ scale: 0.8, sy: 0.625, flipH: true, flipV: true }))).toEqual({ w: 0.8, h: 0.5 });
+  });
+
+  it("a layer without a squish, or with one that describes nothing, has one scale", () => {
+    expect(seenScales(tf({ scale: 0.37 }))).toEqual({ w: 0.37, h: 0.37 });
+    for (const sy of [0, -2, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(seenScales(tf({ scale: 0.37, sy })), String(sy)).toEqual({ w: 0.37, h: 0.37 });
+    }
+  });
+
+  it("a typed side changes that side alone, upright and turned", () => {
+    for (const rotate of [0, 90, 180, 270] as const) {
+      const t = tf({ scale: 0.8, sy: 0.625, rotate });
+      const before = seenScales(t);
+      // the height typed as 30 %: the width seen stays what it was
+      const tall = { ...t, ...scaleForSeen(t, before.w, 0.3) };
+      expect(seenScales(tall).w, `${rotate} w`).toBeCloseTo(before.w, 12);
+      expect(seenScales(tall).h, `${rotate} h`).toBeCloseTo(0.3, 12);
+      // the width typed as 120 %: the height seen stays
+      const wide = { ...t, ...scaleForSeen(t, 1.2, before.h) };
+      expect(seenScales(wide).w, `${rotate} w`).toBeCloseTo(1.2, 12);
+      expect(seenScales(wide).h, `${rotate} h`).toBeCloseTo(before.h, 12);
+    }
+    // upright, the layer's own width is `scale`; turned, it is the height seen
+    expect(scaleForSeen(tf({ scale: 0.8, sy: 0.625 }), 1.2, 0.5)).toEqual({ scale: 1.2, sy: 0.5 / 1.2 });
+    expect(scaleForSeen(tf({ scale: 0.8, sy: 0.625, rotate: 90 }), 0.5, 1.2)).toEqual({ scale: 1.2, sy: 0.5 / 1.2 });
+  });
+
+  it("keeps a squish of exactly 1 rather than dropping it mid-typing", () => {
+    expect(scaleForSeen(tf({ scale: 0.8, sy: 0.625 }), 0.8, 0.8)).toEqual({ scale: 0.8, sy: 1 });
+  });
+
+  it("a side typed at the guard's edge keeps a squish a load does not drop", () => {
+    // What a load checks before it keeps a squish (layers.ts cleanTransform):
+    // scale × sy inside the guard. The other side is swept across the whole
+    // guard; the typed side is the most and the least the field accepts.
+    const MIN = 1e-4;
+    const MAX = 1e4;
+    const edges = [scaleFromPercent(1e9)!, scaleFromPercent(1e-9)!];
+    expect(edges).toEqual([MAX, MIN]);
+    let dropped = 0;
+    let droppedByDivisionAlone = 0;
+    for (let i = 0; i < 4000; i++) {
+      const other = MIN * Math.pow(MAX / MIN, (i + 0.37) / 4000);
+      for (const edge of edges) {
+        for (const rotate of [0, 90] as const) {
+          const t = tf({ scale: 0.8, sy: 0.625, rotate });
+          // upright the typed side is the height; turned, it is the width seen
+          const s = rotate === 0 ? scaleForSeen(t, other, edge) : scaleForSeen(t, edge, other);
+          expect(s.scale).toBe(other);
+          const k = s.scale * s.sy;
+          if (!(k >= MIN && k <= MAX)) dropped++;
+          // and it is still the size typed, to the last few bits
+          expect(Math.abs(k / edge - 1)).toBeLessThan(1e-14);
+          const raw = other * (edge / other);
+          if (!(raw >= MIN && raw <= MAX)) droppedByDivisionAlone++;
+        }
+      }
+    }
+    expect(dropped).toBe(0);
+    // else this sweep proves nothing: the plain division must fail somewhere in it
+    expect(droppedByDivisionAlone).toBeGreaterThan(0);
   });
 });
 
