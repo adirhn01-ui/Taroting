@@ -4144,6 +4144,24 @@ export async function runAutotest(fixturesDir: string): Promise<void> {
     await (await import("./autotest-v097")).runV097Blocks({ test, assert, waitFor, sleep, fixturesDir, projectPath });
     await runDamagedVideoBlocks(test, fixturesDir);
     await runFragmentedEditorBlock(test, fixturesDir);
+
+    // A fullscreen request that is granted makes the WINDOW fullscreen on the
+    // nearest monitor, so the parked test window lands on a screen someone
+    // is using. The test window's start-up script (main.rs,
+    // AUTOTEST_INIT_SCRIPT) refuses every request; this asks once and reads
+    // the refusal's own words, which the engine's refusal does not use.
+    await test("fullscreen-refused-in-test-run", async () => {
+      let said = "the request was granted";
+      try {
+        await document.body.requestFullscreen();
+        await document.exitFullscreen().catch(() => {});
+      } catch (e) {
+        said = e instanceof Error ? e.message : String(e);
+      }
+      assert(said === "fullscreen is refused in the test run", `the test window does not refuse fullscreen itself: ${said}`);
+      assert(document.fullscreenElement === null, "an element holds fullscreen at the end of the run");
+      return `a fullscreen request is refused by the test window ("${said}"); no element holds fullscreen`;
+    });
   } catch (e) {
     results.push({ name: "setup", pass: false, detail: String(e) });
   }

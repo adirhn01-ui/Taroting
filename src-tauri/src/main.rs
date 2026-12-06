@@ -47,9 +47,25 @@ use debug::autotest_mode;
 /// config is never deserialized.
 fn autotest_flag_plugin<R: tauri::Runtime>() -> tauri::plugin::TauriPlugin<R> {
     tauri::plugin::Builder::new("taroting-autotest")
-        .js_init_script("window.__tarotingAutotest = true;")
+        .js_init_script(AUTOTEST_INIT_SCRIPT)
         .build()
 }
+
+/// What an autotest window runs before any frontend script: the flag above,
+/// and a refusal of element fullscreen.
+///
+/// A fullscreen request that is GRANTED does not stay inside the page: the
+/// runtime makes the window itself fullscreen, borderless, on the NEAREST
+/// monitor, so the window parked far off-screen lands on a whole screen of the
+/// person at the machine. A request needs a user gesture and a run has none,
+/// yet one was granted: a run was recorded taking a monitor during
+/// `editor-pacing-release-exact`, which opens the theater right after loading
+/// a project. The suite only ever drives the in-window layout, so every
+/// request is refused here, with the rejected promise an ungranted one gives.
+const AUTOTEST_INIT_SCRIPT: &str = r#"window.__tarotingAutotest = true;
+Element.prototype.requestFullscreen = function () {
+  return Promise.reject(new TypeError("fullscreen is refused in the test run"));
+};"#;
 
 /// A launch that carries a file the app opens on its own (media or `.trt`,
 /// `os::queued_known_launch`): stamp a flag before any frontend script runs,
@@ -589,6 +605,21 @@ mod tests {
         let between = &after[..again];
         assert!(between.contains("if autotest_mode() {"), "the re-conceal is autotest only");
         assert!(!between.contains("let "), "nothing runs between the show and the re-conceal");
+    }
+
+    /// The script every autotest page starts with: the flag the frontend
+    /// reads, word for word, then the fullscreen refusal. Pinned in the
+    /// source, since the script itself only runs in a page.
+    #[test]
+    fn the_autotest_page_starts_with_the_flag_and_refuses_fullscreen() {
+        let s = AUTOTEST_INIT_SCRIPT;
+        assert!(s.starts_with("window.__tarotingAutotest = true;\n"), "the flag must come first, unchanged");
+        let stub = s.find("Element.prototype.requestFullscreen = function ()").expect("the refusal");
+        let body = &s[stub..];
+        assert!(body.contains("return Promise.reject("), "a refused request rejects, as an ungranted one does");
+        assert!(!body.contains(".call(") && !body.contains(".apply("), "the real request must never be reached");
+        let code = include_str!("main.rs").split("#[cfg(test)]").next().unwrap();
+        assert!(code.contains(".js_init_script(AUTOTEST_INIT_SCRIPT)"), "the plugin must run this script");
     }
 
     /// Every input flips the answer on its own in at least one row.
