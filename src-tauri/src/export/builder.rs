@@ -2380,7 +2380,7 @@ mod tests {
     }
 
     fn spec(media: Vec<MediaRef>, tl: Timeline, preset: ExportPreset, out: &str) -> ExportSpec {
-        ExportSpec { kind: None, media, timeline: tl, preset, out_path: out.into() }
+        ExportSpec { kind: None, replace_original: false, media, timeline: tl, preset, out_path: out.into() }
     }
 
     fn argstr(b: &BuiltExport) -> Vec<String> {

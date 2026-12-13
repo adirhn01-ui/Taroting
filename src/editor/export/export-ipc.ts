@@ -36,6 +36,10 @@ export interface ExportSpec {
   /** the project's kind, so the backend can refuse a project this exporter
    *  does not make (a PDF project) with its own message */
   kind?: "image" | "pdf";
+  /** "Replace the original": `outPath` is the project's one video, which goes
+   *  to the Recycle Bin before the export takes its place. The backend checks
+   *  every condition again itself. Absent unless chosen. */
+  replaceOriginal?: true;
 }
 
 /**

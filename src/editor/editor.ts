@@ -1959,7 +1959,19 @@ function buildEditor(
   let closeExport: () => void = () => {};
   teardown.add(() => closeExport());
   const openExport = (): void => {
-    closeExport = openExportDialog({ session });
+    closeExport = openExportDialog({
+      session,
+      // "Replace the original" (offered only for a temporary project made
+      // from one video): once the file is replaced the project's cuts no
+      // longer match it, so the gate settles it as discarded at once (no
+      // exit asks "Keep?" after that, the window close and an OS open
+      // included), and the dialog's way on leaves through that same gate to
+      // the viewer on the new video.
+      afterReplace: {
+        settle: () => exits.settleAsDiscarded(),
+        leave: (path) => exits.confirmLeave(() => navigate({ view: "viewer", path })),
+      },
+    });
   };
   $("#ed-export").addEventListener("click", openExport);
   $("#ed-import").addEventListener("click", () => {

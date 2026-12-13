@@ -196,6 +196,7 @@ mod tests {
         };
         ExportSpec {
             kind: None,
+            replace_original: false,
             media: vec![media()],
             timeline: Timeline {
                 fps: Rational { num: 30, den: 1 },

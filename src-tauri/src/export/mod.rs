@@ -334,6 +334,93 @@ fn publish_export(part: &std::path::Path, final_path: &std::path::Path) -> std::
     })
 }
 
+/// How a finished "Replace the original" was published.
+#[derive(Debug, PartialEq, Eq)]
+enum Replacement {
+    /// The original went to the Recycle Bin and the new video is at its path.
+    Replaced,
+    /// The original could not be moved to the Recycle Bin, so it is untouched
+    /// and the new video was kept beside it at `path`. `reason` is why.
+    KeptBeside { path: PathBuf, reason: String },
+}
+
+/// How many "(new n)" names `keep_beside` tries before it gives up (the
+/// dialog's Rename tries as many).
+const BESIDE_ATTEMPT_LIMIT: u32 = 1000;
+
+/// Publish a finished replace: `recycle(original)`, then `part` renamed onto
+/// the original's path. In that order, so there is never a moment when the
+/// original is gone and the new video is not complete on disk.
+///
+/// - The recycle fails: the original is untouched, and the finished video is
+///   kept beside it under a free name (`keep_beside`). Only if even that
+///   fails is it an error, naming the `.part` file as `publish_export` does.
+/// - The rename fails after the recycle (rare: something took the free name
+///   in between): an error that says both things, where the original is and
+///   where the finished video is.
+///
+/// The recycler is injected (`file_actions::recycle` in the app) so a test
+/// covers every branch without a Recycle Bin.
+fn publish_replacement(
+    part: &Path,
+    original: &Path,
+    recycle: impl FnOnce(&Path) -> Result<()>,
+) -> std::result::Result<Replacement, String> {
+    if let Err(e) = recycle(original) {
+        let reason = e.to_string();
+        return keep_beside(part, original).map(|path| Replacement::KeptBeside { path, reason });
+    }
+    std::fs::rename(part, original).map_err(|e| {
+        format!(
+            "The original {} is in the Recycle Bin, but the finished video couldn't be put in its place: {e}. \
+             The finished video is at {} — rename that file to remove the .part suffix.",
+            builder::display_name(&original.to_string_lossy()),
+            part.display()
+        )
+    })?;
+    Ok(Replacement::Replaced)
+}
+
+/// Keep the finished video beside the original it could not replace:
+/// `<stem> (new).<ext>`, then `<stem> (new 2).<ext>`, and so on. Each name is
+/// claimed first (`create_new`), so the rename only ever replaces our own
+/// empty claim and never a file someone else made in the meantime.
+fn keep_beside(part: &Path, original: &Path) -> std::result::Result<PathBuf, String> {
+    let folder = original.parent().unwrap_or_else(|| Path::new(""));
+    let stem = original.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let ext = original.extension().map(|s| s.to_string_lossy().into_owned());
+    let failed = |e: String| {
+        format!(
+            "The export finished, but the original couldn't be replaced and the new video couldn't be saved \
+             beside it: {e}. The finished video is at {} — rename that file to remove the .part suffix.",
+            part.display()
+        )
+    };
+    for n in 1..=BESIDE_ATTEMPT_LIMIT {
+        let label = if n == 1 { "new".to_string() } else { format!("new {n}") };
+        let file = match &ext {
+            Some(ext) => format!("{stem} ({label}).{ext}"),
+            None => format!("{stem} ({label})"),
+        };
+        let candidate = folder.join(file);
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&candidate) {
+            Ok(claim) => {
+                drop(claim);
+                return match std::fs::rename(part, &candidate) {
+                    Ok(()) => Ok(candidate),
+                    Err(e) => {
+                        let _ = std::fs::remove_file(&candidate);
+                        Err(failed(e.to_string()))
+                    }
+                };
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(failed(e.to_string())),
+        }
+    }
+    Err(failed(format!("every name up to \"{stem} (new {BESIDE_ATTEMPT_LIMIT})\" is taken")))
+}
+
 /// Refuse an export whose destination is one of the project's own source files.
 ///
 /// Originals are never modified — and an export onto one would modify it
@@ -477,64 +564,165 @@ fn refuse_overwriting_a_source_with(
     media: &[MediaRef],
     resolve: impl Fn(&std::path::Path) -> Option<std::path::PathBuf>,
 ) -> Result<()> {
+    refuse_overwriting_a_source_sparing(out_path, media, None, resolve)
+}
+
+/// The guard, with one media entry (by index) allowed to be `out_path`
+/// itself: the one video "Replace the original" writes over, once
+/// `refuse_unsound_replace` has proven that is what the request means.
+/// `<out>.part` is still checked against EVERY source, the spared one
+/// included, and every other entry against both names, exactly as before.
+fn refuse_overwriting_a_source_sparing(
+    out_path: &str,
+    media: &[MediaRef],
+    spared: Option<usize>,
+    resolve: impl Fn(&std::path::Path) -> Option<std::path::PathBuf>,
+) -> Result<()> {
     let out = std::path::PathBuf::from(out_path);
     let part = std::path::PathBuf::from(format!("{out_path}.part"));
-    for dest in [&out, &part] {
+    for (is_out, dest) in [(true, &out), (false, &part)] {
         if matches!(dest.try_exists(), Ok(false)) {
             continue;
         }
         let real_dest = resolve(dest);
-        for m in media.iter().filter(|m| m.generator.is_none()) {
-            let src = std::path::Path::new(&m.path);
-            // A share off the local network is never looked at
-            // (`media::source::may_touch`), so only its spelling can say it
-            // is the destination. A used one is refused by
-            // `refuse_missing_sources` anyway.
-            if !crate::media::source::may_touch(src) {
-                if comparable_path(dest) == comparable_path(src) {
-                    let name = builder::display_name(&m.path);
-                    return Err(AppError::BadInput(format!(
-                        "This would overwrite {name}, which this project uses. Choose another name."
-                    )));
-                }
+        for (i, m) in media.iter().enumerate().filter(|(_, m)| m.generator.is_none()) {
+            if is_out && spared == Some(i) {
                 continue;
             }
-            let identity = if dest.as_path() == src {
-                PathIdentity::Same
-            } else {
-                match (&real_dest, resolve(src)) {
-                    (Some(d), Some(s)) if *d == s => PathIdentity::Same,
-                    (Some(_), Some(_)) => PathIdentity::Different,
-                    _ => PathIdentity::Unknown,
-                }
-            };
-            let name = builder::display_name(&m.path);
-            match identity {
-                PathIdentity::Same => {
+            let name = || builder::display_name(&m.path);
+            match source_overlap(dest, real_dest.as_deref(), std::path::Path::new(&m.path), &resolve) {
+                Overlap::No => {}
+                Overlap::Yes => {
+                    let name = name();
                     return Err(AppError::BadInput(format!(
                         "This would overwrite {name}, which this project uses. Choose another name."
                     )));
                 }
-                PathIdentity::Different => {}
-                PathIdentity::Unknown => match src.try_exists() {
-                    Ok(false) => {}
-                    Ok(true) if comparable_path(dest) == comparable_path(src) => {
-                        return Err(AppError::BadInput(format!(
-                            "This would overwrite {name}, which this project uses. Choose another name."
-                        )));
-                    }
-                    Ok(true) => {}
-                    Err(_) => {
-                        return Err(AppError::BadInput(format!(
-                            "Couldn't check whether this would overwrite {name}, which this project uses. \
-                             Choose another name."
-                        )));
-                    }
-                },
+                Overlap::Unchecked => {
+                    let name = name();
+                    return Err(AppError::BadInput(format!(
+                        "Couldn't check whether this would overwrite {name}, which this project uses. \
+                         Choose another name."
+                    )));
+                }
             }
         }
     }
     Ok(())
+}
+
+/// Whether an EXISTING destination is a source file, by the rule
+/// `refuse_overwriting_a_source` documents: proven the same, proven
+/// different (or the source proven absent), or not answerable at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Overlap {
+    No,
+    Yes,
+    Unchecked,
+}
+
+/// The one identity rule, for one destination (already resolved once by the
+/// caller: `real_dest`) against one source. The destination is known to
+/// exist, or at least not proven absent.
+fn source_overlap(
+    dest: &std::path::Path,
+    real_dest: Option<&std::path::Path>,
+    src: &std::path::Path,
+    resolve: &impl Fn(&std::path::Path) -> Option<std::path::PathBuf>,
+) -> Overlap {
+    // A share off the local network is never looked at
+    // (`media::source::may_touch`), so only its spelling can say it is the
+    // destination. A used one is refused by `refuse_missing_sources` anyway.
+    if !crate::media::source::may_touch(src) {
+        return if comparable_path(dest) == comparable_path(src) { Overlap::Yes } else { Overlap::No };
+    }
+    let identity = if dest == src {
+        PathIdentity::Same
+    } else {
+        match (real_dest, resolve(src)) {
+            (Some(d), Some(s)) if d == s.as_path() => PathIdentity::Same,
+            (Some(_), Some(_)) => PathIdentity::Different,
+            _ => PathIdentity::Unknown,
+        }
+    };
+    match identity {
+        PathIdentity::Same => Overlap::Yes,
+        PathIdentity::Different => Overlap::No,
+        PathIdentity::Unknown => match src.try_exists() {
+            Ok(false) => Overlap::No,
+            Ok(true) if comparable_path(dest) == comparable_path(src) => Overlap::Yes,
+            Ok(true) => Overlap::No,
+            Err(_) => Overlap::Unchecked,
+        },
+    }
+}
+
+/// The containers "Replace the original" may write over: the video formats
+/// the exporter writes, GIF excepted (a GIF is not the video it came from).
+const REPLACEABLE_FORMATS: [&str; 4] = ["mp4", "mov", "webm", "avi"];
+
+/// Refuse a "Replace the original" request that is not exactly what the
+/// dialog offers, whatever the dialog sent: the project has ONE file-backed
+/// video (sounds, pictures and generated media do not count; a second video
+/// does), `out_path` is that very file by the identity rule every overwrite
+/// question here uses (`source_overlap`, so a spelling in another case on a
+/// case-folding volume is the file, and a different existing file is not),
+/// and its extension is one of `REPLACEABLE_FORMATS` and the format the
+/// export writes. Answers the index of that video in `spec.media`, the one
+/// entry the overwrite guard then spares. Runs before anything is claimed.
+fn refuse_unsound_replace(spec: &ExportSpec) -> Result<usize> {
+    refuse_unsound_replace_with(spec, |p| std::fs::canonicalize(p).ok())
+}
+
+fn refuse_unsound_replace_with(
+    spec: &ExportSpec,
+    resolve: impl Fn(&std::path::Path) -> Option<std::path::PathBuf>,
+) -> Result<usize> {
+    let mut videos = spec
+        .media
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| m.generator.is_none() && m.kind == "video");
+    let (index, video) = match (videos.next(), videos.next()) {
+        (Some(one), None) => one,
+        (None, _) => {
+            return Err(AppError::BadInput(
+                "There's no original video to replace in this project. Save it as a new video instead.".into(),
+            ));
+        }
+        (Some(_), Some(_)) => {
+            return Err(AppError::BadInput(
+                "This project uses more than one video, so there's no one original to replace. \
+                 Save it as a new video instead."
+                    .into(),
+            ));
+        }
+    };
+    let name = builder::display_name(&video.path);
+    let ext = ext_of(&spec.out_path);
+    if !REPLACEABLE_FORMATS.contains(&ext.as_str()) {
+        return Err(AppError::BadInput(format!(
+            "{name} can't be replaced: only an MP4, MOV, WebM or AVI video can. Save it as a new video instead."
+        )));
+    }
+    if ext != spec.preset.format.to_ascii_lowercase() {
+        return Err(AppError::BadInput(format!(
+            "{name} can't be replaced with a different kind of file. Save it as a new video instead."
+        )));
+    }
+    let out = std::path::Path::new(&spec.out_path);
+    let src = std::path::Path::new(&video.path);
+    let same = match out.try_exists() {
+        Ok(true) => source_overlap(out, resolve(out).as_deref(), src, &resolve) == Overlap::Yes,
+        _ => false,
+    };
+    if !same {
+        return Err(AppError::BadInput(format!(
+            "The export isn't going to {name}'s own file, so nothing would be replaced. \
+             Open the export again and choose Replace the original."
+        )));
+    }
+    Ok(index)
 }
 
 /* ------------------------------------------------------------------ */
@@ -801,8 +989,15 @@ fn plan_export_full(
     rasters: &builder::RasterTable,
 ) -> Result<BuiltExport> {
     refuse_unusable_destination(&spec.out_path)?;
+    // One flag read for an ordinary export; the checks only for a replace.
+    let spared = if spec.replace_original { Some(refuse_unsound_replace(spec)?) } else { None };
     let built = builder::build_full(spec, encoders, fonts, rasters)?;
-    refuse_overwriting_a_source(&spec.out_path, &spec.media)?;
+    match spared {
+        None => refuse_overwriting_a_source(&spec.out_path, &spec.media)?,
+        Some(i) => {
+            refuse_overwriting_a_source_sparing(&spec.out_path, &spec.media, Some(i), |p| std::fs::canonicalize(p).ok())?
+        }
+    }
     refuse_missing_sources(&built.sources)?;
     Ok(built)
 }
@@ -948,6 +1143,12 @@ fn run_plan(
     })();
     temps.cleanup();
     result
+}
+
+/// Whether a finished encode is thrown away instead of published: only a
+/// replace the user canceled as it ended.
+fn replace_is_called_off(replace_original: bool, canceled: bool) -> bool {
+    replace_original && canceled
 }
 
 /// How an export job ended, with what its failure report needs.
@@ -1222,6 +1423,17 @@ fn start_export_blocking(
                 }
             };
 
+            // A Cancel that arrived as the encode was ending found no ffmpeg to
+            // stop. An ordinary export still lands (it only adds a file), but a
+            // replace must not: the user said stop, and the next step puts
+            // their original in the Recycle Bin. The .part is still the job's
+            // cleanup target here, so failing the job removes it.
+            let result = match result {
+                Ok(()) if replace_is_called_off(spec.replace_original, handle.is_canceled()) => {
+                    Err(JobFailure { message: "the export was canceled".into(), log_tail: Vec::new() })
+                }
+                other => other,
+            };
             match result {
                 Ok(()) => {
                     // The encode is COMPLETE, so the .part file is no longer a
@@ -1232,12 +1444,18 @@ fn start_export_blocking(
                     handle.clear_output();
 
                     let final_pb = PathBuf::from(&spec.out_path);
-                    match publish_export(&part_path, &final_pb) {
-                        Ok(()) => {
+                    let published = if spec.replace_original {
+                        publish_replacement(&part_path, &final_pb, crate::file_actions::recycle)
+                            .map(|r| replace_output(&spec.out_path, &r, hw_fallback))
+                    } else {
+                        publish_export(&part_path, &final_pb).map(|()| done_output(&spec.out_path, hw_fallback))
+                    };
+                    match published {
+                        Ok(output) => {
                             if let Some(state) = app.try_state::<LastExportFailure>() {
                                 state.clear();
                             }
-                            jobs::complete_job(&app, &jobs_arc, &handle, done_output(&spec.out_path, hw_fallback));
+                            jobs::complete_job(&app, &jobs_arc, &handle, output);
                         }
                         Err(message) => {
                             remember(&message, &[]);
@@ -1251,8 +1469,9 @@ fn start_export_blocking(
                 }
             }
             // Every way out has settled the claim by now: published (renamed
-            // away), deleted by `fail_job`'s cleanup, or kept as the user's
-            // finished encode when the rename failed — theirs from then on.
+            // away, onto the destination or for a replace beside the original),
+            // deleted by `fail_job`'s cleanup, or kept as the user's finished
+            // encode when the rename failed — theirs from then on.
             claims::release(&part_path);
         }),
     );
@@ -1269,6 +1488,22 @@ fn done_output(path: &str, hw_fallback: bool) -> serde_json::Value {
     } else {
         serde_json::json!({ "path": path })
     }
+}
+
+/// A replace's done payload: `{ path, replaced: true }` when the new video is
+/// at the original's path, or `{ path, notReplaced }` naming the file it was
+/// kept as and why the original stayed. `hwFallback` as in `done_output`.
+fn replace_output(original: &str, r: &Replacement, hw_fallback: bool) -> serde_json::Value {
+    let mut out = match r {
+        Replacement::Replaced => serde_json::json!({ "path": original, "replaced": true }),
+        Replacement::KeptBeside { path, reason } => {
+            serde_json::json!({ "path": path.to_string_lossy(), "notReplaced": reason })
+        }
+    };
+    if hw_fallback {
+        out["hwFallback"] = serde_json::Value::Bool(true);
+    }
+    out
 }
 
 /* ------------------------------------------------------------------ */
@@ -1398,6 +1633,7 @@ mod unit {
         };
         let spec = ExportSpec {
             kind: None,
+            replace_original: false,
             media: vec![text],
             timeline: Timeline {
                 fps: Rational { num: 30, den: 1 }, width: 640, height: 360,
@@ -1918,6 +2154,16 @@ mod unit {
     /// (the destination was never the locked file), the rename then failed, and
     /// the user's previous export was simply gone.
     #[cfg(windows)]
+    /// Only a replace is thrown away by a Cancel that crossed the encode's
+    /// end; an ordinary export still lands, as it always has.
+    #[test]
+    fn a_cancel_at_the_end_calls_off_a_replace_and_only_a_replace() {
+        assert!(replace_is_called_off(true, true));
+        assert!(!replace_is_called_off(true, false));
+        assert!(!replace_is_called_off(false, true));
+        assert!(!replace_is_called_off(false, false));
+    }
+
     #[test]
     fn a_failed_publish_destroys_neither_the_new_encode_nor_the_old_export() {
         use std::os::windows::fs::OpenOptionsExt;
@@ -2244,6 +2490,7 @@ mod unit {
         let unused = source("m4", &dir.join("Unused B-roll.mp4"));
         let spec = ExportSpec {
             kind: None,
+            replace_original: false,
             media: vec![holiday, voice, title, unused],
             timeline: Timeline {
                 fps: Rational { num: 30, den: 1 },
@@ -2514,6 +2761,266 @@ mod unit {
             done_output(r"C:\o.mp4", true),
             serde_json::json!({ "path": r"C:\o.mp4", "hwFallback": true })
         );
+    }
+
+    /* -------- (6) Replace the original -------- */
+
+    /// A replace of `spec_over`'s project with its second video dropped: one
+    /// file video (the holiday clip), one sound, one generated title, the
+    /// video LAST in the list so a guard that read `media[0]` or spared the
+    /// wrong entry fails. Both files are real; the export goes onto the video.
+    fn replace_spec(dir: &std::path::Path) -> (ExportSpec, crate::hw::EncoderReport) {
+        let (mut spec, encoders) = spec_over(dir, false);
+        spec.media.truncate(3);
+        spec.media.rotate_left(1);
+        assert_eq!(spec.media[2].id, "m1", "premise: the video is last");
+        std::fs::write(dir.join("Holiday Clip.mp4"), b"the original footage").unwrap();
+        std::fs::write(dir.join("Voice Memo.m4a"), b"a voice memo").unwrap();
+        spec.out_path = spec.media[2].path.clone();
+        spec.replace_original = true;
+        (spec, encoders)
+    }
+
+    fn refused_replace(spec: &ExportSpec, says: &str) {
+        let err = refuse_unsound_replace(spec).expect_err("this replace must be refused");
+        assert!(matches!(err, AppError::BadInput(_)), "wrong variant: {err:?}");
+        let msg = err.to_string();
+        assert!(msg.contains(says), "must say {says:?}: {msg}");
+    }
+
+    /// Sounds and generated media do not count against the one video, and
+    /// the whole pre-flight (`plan_export`) lets the export onto it through.
+    /// The same request WITHOUT the flag is the ordinary export onto a source,
+    /// refused exactly as before.
+    #[test]
+    fn a_replace_of_the_one_video_beside_a_sound_and_a_title_is_accepted() {
+        let dir = publish_dir("replace-ok");
+        let (mut spec, encoders) = replace_spec(&dir);
+        assert_eq!(refuse_unsound_replace(&spec).expect("one video, its own path"), 2);
+        plan_export(&spec, &encoders).expect("the replace passes every other guard");
+
+        spec.replace_original = false;
+        let Err(err) = plan_export(&spec, &encoders) else { panic!("an ordinary export onto a source must be refused") };
+        assert_eq!(err.to_string(), "This would overwrite Holiday Clip.mp4, which this project uses. Choose another name.");
+        assert_eq!(std::fs::read(dir.join("Holiday Clip.mp4")).unwrap(), b"the original footage");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A second file video (unused by any clip, which is not the point: it is
+    /// a video the project holds) leaves no one original to replace.
+    #[test]
+    fn a_replace_in_a_project_with_two_videos_is_refused() {
+        let dir = publish_dir("replace-two");
+        let (mut spec, encoders) = replace_spec(&dir);
+        spec.media.push(source("m4", &dir.join("Unused B-roll.mp4")));
+        refused_replace(&spec, "more than one video");
+        assert!(plan_export(&spec, &encoders).is_err(), "the pre-flight must run the check");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// No file video at all. The generated title is given the kind "video",
+    /// so a check that forgot `generator` would count it as the one.
+    #[test]
+    fn a_replace_in_a_project_with_no_file_video_is_refused() {
+        let dir = publish_dir("replace-none");
+        let (mut spec, _) = replace_spec(&dir);
+        spec.media.retain(|m| m.id != "m1");
+        let title = spec.media.iter_mut().find(|m| m.generator.is_some()).unwrap();
+        title.kind = "video".into();
+        spec.out_path = dir.join("Holiday Clip.mp4").to_string_lossy().into_owned();
+        refused_replace(&spec, "no original video");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The destination is a real, different file, or no file at all: either
+    /// way nothing of the project's would be replaced, so the overwrite of
+    /// someone else's file (or a fresh name) is not let through as one.
+    #[test]
+    fn a_replace_aimed_at_another_file_is_refused() {
+        let dir = publish_dir("replace-other");
+        let (mut spec, _) = replace_spec(&dir);
+        let other = dir.join("Holiday Clip export.mp4");
+        std::fs::write(&other, b"last week's export").unwrap();
+        spec.out_path = other.to_string_lossy().into_owned();
+        refused_replace(&spec, "isn't going to Holiday Clip.mp4's own file");
+        spec.out_path = dir.join("Holiday Clip final.mp4").to_string_lossy().into_owned();
+        refused_replace(&spec, "isn't going to Holiday Clip.mp4's own file");
+        assert_eq!(std::fs::read(&other).unwrap(), b"last week's export");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An MKV is not one of the four, even when the export claims that
+    /// format too (so the mismatch rule cannot be what refuses it).
+    #[test]
+    fn a_replace_of_a_file_outside_the_four_formats_is_refused() {
+        let dir = publish_dir("replace-mkv");
+        let (mut spec, _) = replace_spec(&dir);
+        let mkv = dir.join("Holiday Clip.mkv");
+        std::fs::write(&mkv, b"matroska footage").unwrap();
+        spec.media[2].path = mkv.to_string_lossy().into_owned();
+        spec.out_path = spec.media[2].path.clone();
+        spec.preset.format = "mkv".into();
+        refused_replace(&spec, "only an MP4, MOV, WebM or AVI video can");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A MOV replaced by an export that writes MP4 would put MP4 bytes under
+    /// the original's name.
+    #[test]
+    fn a_replace_in_another_format_than_the_originals_is_refused() {
+        let dir = publish_dir("replace-format");
+        let (mut spec, _) = replace_spec(&dir);
+        let mov = dir.join("Harbour Walk.mov");
+        std::fs::write(&mov, b"quicktime footage").unwrap();
+        spec.media[2].path = mov.to_string_lossy().into_owned();
+        spec.out_path = spec.media[2].path.clone();
+        assert_eq!(spec.preset.format, "mp4");
+        refused_replace(&spec, "Harbour Walk.mov can't be replaced with a different kind of file");
+        spec.preset.format = "mov".into();
+        assert_eq!(refuse_unsound_replace(&spec).expect("the same format"), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// NTFS folds case, so the original spelled in another case IS the file:
+    /// the identity rule decides, not the bytes.
+    #[cfg(windows)]
+    #[test]
+    fn a_replace_spelled_in_another_case_is_the_same_file() {
+        let dir = publish_dir("replace-case");
+        let (mut spec, encoders) = replace_spec(&dir);
+        spec.out_path = dir.join("HOLIDAY CLIP.MP4").to_string_lossy().into_owned();
+        assert_ne!(spec.out_path, spec.media[2].path, "premise: two spellings");
+        assert_eq!(refuse_unsound_replace(&spec).expect("one file, two spellings"), 2);
+        plan_export(&spec, &encoders).expect("and the overwrite guard spares it too");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The exception is for the destination only: ffmpeg writes `<out>.part`
+    /// with `-y`, so a source carrying that name is refused even in a replace.
+    #[test]
+    fn a_replace_whose_part_file_is_a_source_is_still_refused() {
+        let dir = publish_dir("replace-part");
+        let (mut spec, encoders) = replace_spec(&dir);
+        let part = dir.join("Holiday Clip.mp4.part");
+        std::fs::write(&part, b"a sound that happens to end in .part").unwrap();
+        spec.media[0].path = part.to_string_lossy().into_owned();
+        refuse_unsound_replace(&spec).expect("the replace itself is sound");
+        let Err(err) = plan_export(&spec, &encoders) else { panic!("the .part name must still be refused") };
+        assert_eq!(
+            err.to_string(),
+            "This would overwrite Holiday Clip.mp4.part, which this project uses. Choose another name."
+        );
+        assert_eq!(std::fs::read(&part).unwrap(), b"a sound that happens to end in .part");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A finished replace: the original and the encode on disk, and a
+    /// recycler that moves the file into a stand-in bin (no real Recycle Bin).
+    fn replace_files(tag: &str) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
+        let dir = publish_dir(tag);
+        let original = dir.join("Holiday Clip.mp4");
+        let part = dir.join("Holiday Clip.mp4.part");
+        std::fs::write(&original, b"the original footage").unwrap();
+        std::fs::write(&part, b"the new cut, shorter").unwrap();
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        (dir, original, part)
+    }
+
+    fn to_bin(dir: &std::path::Path) -> impl FnOnce(&Path) -> Result<()> + '_ {
+        move |p: &Path| {
+            std::fs::rename(p, dir.join("bin").join(p.file_name().unwrap()))
+                .map_err(|e| AppError::BadInput(e.to_string()))
+        }
+    }
+
+    #[test]
+    fn a_replace_puts_the_original_in_the_bin_and_the_new_video_at_its_path() {
+        let (dir, original, part) = replace_files("replace-pub-ok");
+        let asked = std::cell::RefCell::new(None);
+        let recycle = |p: &Path| {
+            *asked.borrow_mut() = Some(p.to_path_buf());
+            to_bin(&dir)(p)
+        };
+        assert_eq!(publish_replacement(&part, &original, recycle), Ok(Replacement::Replaced));
+        assert_eq!(asked.borrow().as_deref(), Some(original.as_path()), "the original is what goes to the bin");
+        assert_eq!(std::fs::read(&original).unwrap(), b"the new cut, shorter");
+        assert!(!part.exists(), "the .part is consumed");
+        assert_eq!(std::fs::read(dir.join("bin").join("Holiday Clip.mp4")).unwrap(), b"the original footage");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_recycle_that_fails_keeps_the_original_and_saves_the_new_video_beside_it() {
+        let (dir, original, part) = replace_files("replace-pub-beside");
+        let refuse = |_: &Path| Err(AppError::BadInput("The file is open in another program.".into()));
+        let got = publish_replacement(&part, &original, refuse).expect("kept beside");
+        let beside = dir.join("Holiday Clip (new).mp4");
+        assert_eq!(
+            got,
+            Replacement::KeptBeside { path: beside.clone(), reason: "The file is open in another program.".into() }
+        );
+        assert_eq!(std::fs::read(&original).unwrap(), b"the original footage");
+        assert_eq!(std::fs::read(&beside).unwrap(), b"the new cut, shorter");
+        assert!(!part.exists());
+
+        // That name taken now: the next one is "(new 2)", and "(new)" stays as it was.
+        std::fs::write(&part, b"a second cut").unwrap();
+        let got = publish_replacement(&part, &original, refuse).expect("kept beside again");
+        let second = dir.join("Holiday Clip (new 2).mp4");
+        assert_eq!(got, Replacement::KeptBeside { path: second.clone(), reason: "The file is open in another program.".into() });
+        assert_eq!(std::fs::read(&second).unwrap(), b"a second cut");
+        assert_eq!(std::fs::read(&beside).unwrap(), b"the new cut, shorter");
+        assert_eq!(std::fs::read(&original).unwrap(), b"the original footage");
+        assert_eq!(
+            replace_output(&original.to_string_lossy(), &got, false),
+            serde_json::json!({ "path": second.to_string_lossy(), "notReplaced": "The file is open in another program." })
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The recycle went through, then the rename could not (stood in for by a
+    /// folder that appears at the original's path): the message says where
+    /// the original is AND where the finished video is, and the .part stays.
+    #[test]
+    fn a_rename_that_fails_after_the_recycle_names_both_places() {
+        let (dir, original, part) = replace_files("replace-pub-rename");
+        let recycle = |p: &Path| {
+            to_bin(&dir)(p)?;
+            std::fs::create_dir(p).map_err(|e| AppError::BadInput(e.to_string()))
+        };
+        let msg = publish_replacement(&part, &original, recycle).expect_err("the rename must fail");
+        assert!(msg.contains("The original Holiday Clip.mp4 is in the Recycle Bin"), "{msg}");
+        assert!(msg.contains(&format!("The finished video is at {}", part.display())), "{msg}");
+        assert_eq!(std::fs::read(&part).unwrap(), b"the new cut, shorter");
+        assert_eq!(std::fs::read(dir.join("bin").join("Holiday Clip.mp4")).unwrap(), b"the original footage");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_replace_done_output_says_replaced_only_when_it_was() {
+        assert_eq!(
+            replace_output(r"C:\o.mp4", &Replacement::Replaced, false),
+            serde_json::json!({ "path": r"C:\o.mp4", "replaced": true })
+        );
+        assert_eq!(
+            replace_output(r"C:\o.mp4", &Replacement::Replaced, true),
+            serde_json::json!({ "path": r"C:\o.mp4", "replaced": true, "hwFallback": true })
+        );
+    }
+
+    /// The flag is absent on the wire when false, and an old request without
+    /// it reads as an ordinary export.
+    #[test]
+    fn replace_original_is_absent_from_the_wire_unless_set() {
+        let dir = publish_dir("replace-wire");
+        let (mut spec, _) = spec_over(&dir, false);
+        let json = serde_json::to_value(&spec).unwrap();
+        assert!(json.get("replaceOriginal").is_none(), "{json}");
+        let back: ExportSpec = serde_json::from_value(json).unwrap();
+        assert!(!back.replace_original);
+        spec.replace_original = true;
+        assert_eq!(serde_json::to_value(&spec).unwrap()["replaceOriginal"], serde_json::json!(true));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -2982,6 +3489,7 @@ mod e2e {
         };
         let spec = ExportSpec {
             kind: None,
+            replace_original: false,
             media: vec![media, white], timeline: tl, preset: preset_640(30.0),
             out_path: dir.join("held.mp4").to_string_lossy().into_owned(),
         };
@@ -3029,6 +3537,7 @@ mod e2e {
         };
         let spec = ExportSpec {
             kind: None,
+            replace_original: false,
             media: vec![media, white], timeline: tl, preset: preset_640(30.0),
             out_path: dir.join("composite.mp4").to_string_lossy().into_owned(),
         };
@@ -3073,6 +3582,7 @@ mod e2e {
         };
         let spec = ExportSpec {
             kind: None,
+            replace_original: false,
             media: vec![base, box_media], timeline: tl, preset: preset_640(30.0),
             out_path: dir.join("animpos.mp4").to_string_lossy().into_owned(),
         };
@@ -3110,6 +3620,7 @@ mod e2e {
         };
         let spec = ExportSpec {
             kind: None,
+            replace_original: false,
             media: vec![base, white], timeline: tl, preset: preset_640(30.0),
             out_path: dir.join("animop.mp4").to_string_lossy().into_owned(),
         };
@@ -3160,6 +3671,7 @@ mod e2e {
         };
         let spec = ExportSpec {
             kind: None,
+            replace_original: false,
             media: vec![base, pic], timeline: tl, preset: preset_640(60.0),
             out_path: dir.join("faded.mp4").to_string_lossy().into_owned(),
         };
@@ -3218,6 +3730,7 @@ mod e2e {
         };
         let spec = ExportSpec {
             kind: None,
+            replace_original: false,
             media: vec![base, text], timeline: tl, preset: preset_640(30.0),
             out_path: dir.join("textsolid.mp4").to_string_lossy().into_owned(),
         };
@@ -3275,6 +3788,7 @@ mod e2e {
         let out_s = out.to_string_lossy().into_owned();
         let spec = ExportSpec {
             kind: None,
+            replace_original: false,
             media: vec![media], timeline: tl, preset, out_path: out_s.clone(),
         };
 
@@ -3322,7 +3836,7 @@ mod e2e {
         };
         let out = dir.join("slice out.gif");
         let out_s = out.to_string_lossy().into_owned();
-        let spec = ExportSpec { kind: None, media: vec![media], timeline: tl, preset, out_path: out_s.clone() };
+        let spec = ExportSpec { kind: None, replace_original: false, media: vec![media], timeline: tl, preset, out_path: out_s.clone() };
         let built = builder::build(&spec, &enc()).unwrap();
         let part = dir.join("slice out.gif.part");
         run_built(&built, &out_s, &part);
@@ -3376,6 +3890,7 @@ mod e2e {
         };
         let spec = ExportSpec {
             kind: None,
+            replace_original: false,
             media: vec![wide], timeline: tl, preset,
             out_path: dir.join("widemask.mp4").to_string_lossy().into_owned(),
         };
@@ -3430,6 +3945,7 @@ mod e2e {
             let name = format!("avi-{vcodec}.avi");
             let spec = ExportSpec {
                 kind: None,
+                replace_original: false,
                 media: vec![media.clone()], timeline: tl, preset,
                 out_path: dir.join(&name).to_string_lossy().into_owned(),
             };
@@ -3521,6 +4037,7 @@ mod e2e {
             let name = format!("rot{rotate}.mp4");
             let spec = ExportSpec {
                 kind: None,
+                replace_original: false,
                 media: vec![media.clone()], timeline: tl, preset,
                 out_path: dir.join(&name).to_string_lossy().into_owned(),
             };
@@ -3617,6 +4134,7 @@ mod e2e {
         };
         let spec = ExportSpec {
             kind: None,
+            replace_original: false,
             media: vec![media], timeline: tl, preset,
             out_path: dir.join("meta.mp4").to_string_lossy().into_owned(),
         };
@@ -3700,6 +4218,7 @@ mod e2e {
             let name = format!("{enc_name}.mp4");
             let spec = ExportSpec {
                 kind: None,
+                replace_original: false,
                 media: vec![media.clone()], timeline: tl, preset,
                 out_path: dir.join(&name).to_string_lossy().into_owned(),
             };
@@ -3770,7 +4289,7 @@ mod e2e {
             audio_bitrate: BitratePreset::Kbps(160),
             use_hardware: false,
         };
-        let spec = ExportSpec { kind: None, media: vec![media], timeline: tl, preset, out_path: r"C:\o.mp4".into() };
+        let spec = ExportSpec { kind: None, replace_original: false, media: vec![media], timeline: tl, preset, out_path: r"C:\o.mp4".into() };
         let est = estimate::estimate(&spec);
         assert!(est.exact);
         // (4000+160)*1000/8*10 = 5,200,000
@@ -3824,6 +4343,7 @@ mod e2e {
         };
         let spec = ExportSpec {
             kind: None,
+            replace_original: false,
             media: vec![base, text], timeline: tl, preset: preset_640(30.0),
             out_path: dir.join("textalpha.mp4").to_string_lossy().into_owned(),
         };
@@ -3881,6 +4401,7 @@ mod e2e {
             };
             ExportSpec {
                 kind: None,
+                replace_original: false,
                 media: vec![solid_media("base", "#000000"), text],
                 timeline: Timeline {
                     fps: Rational { num: 30, den: 1 }, width: 640, height: 360,
@@ -3955,7 +4476,7 @@ mod e2e {
         };
         let out = dir.join("script.mp4");
         let out_s = out.to_string_lossy().into_owned();
-        let spec = ExportSpec { kind: None, media, timeline: tl, preset: preset_640(30.0), out_path: out_s.clone() };
+        let spec = ExportSpec { kind: None, replace_original: false, media, timeline: tl, preset: preset_640(30.0), out_path: out_s.clone() };
         let built = builder::build(&spec, &enc()).unwrap();
         assert!(built.filter_complex.len() > INLINE_FILTER_LIMIT, "premise: {} chars", built.filter_complex.len());
         let plan = compose(&built, &out_s, &dir).unwrap();
@@ -3993,7 +4514,7 @@ mod e2e {
         preset.resolution = ResolutionPreset::Custom { w: 320, h: 180 };
         let out = dir.join("two.gif");
         let out_s = out.to_string_lossy().into_owned();
-        let spec = ExportSpec { kind: None, media: vec![media], timeline: tl, preset, out_path: out_s.clone() };
+        let spec = ExportSpec { kind: None, replace_original: false, media: vec![media], timeline: tl, preset, out_path: out_s.clone() };
         let built = builder::build(&spec, &enc()).unwrap();
         let part = dir.join("two.gif.part");
         run_built_in(&built, &out_s, &part, &dir);
@@ -4038,6 +4559,7 @@ mod e2e {
         preset.use_hardware = true;
         ExportSpec {
             kind: None,
+            replace_original: false,
             media: vec![media], timeline: tl, preset,
             out_path: dir.join("hw.mp4").to_string_lossy().into_owned(),
         }
@@ -4203,7 +4725,7 @@ mod e2e {
         };
         let out = dir.join("text.mp4");
         let out_s = out.to_string_lossy().into_owned();
-        let spec = ExportSpec { kind: None, media: vec![base, text], timeline: tl, preset: preset_640(30.0), out_path: out_s.clone() };
+        let spec = ExportSpec { kind: None, replace_original: false, media: vec![base, text], timeline: tl, preset: preset_640(30.0), out_path: out_s.clone() };
         let built = builder::build(&spec, &enc()).unwrap();
         let part = dir.join("text.mp4.part");
         run_built_in(&built, &out_s, &part, &dir);
@@ -4243,6 +4765,7 @@ mod e2e {
         preset.use_hardware = hardware;
         let spec = ExportSpec {
             kind: None,
+            replace_original: false,
             media: vec![solid_media("base", "#000000"), styled_text_media("txt", 160, 40)],
             timeline: tl,
             preset,
@@ -4379,7 +4902,7 @@ mod e2e {
                 audio_bitrate: BitratePreset::Auto(AutoTag::Auto),
                 use_hardware: false,
             };
-            ExportSpec { kind: None, media: vec![base, text], timeline: tl, preset, out_path: dir.join(name).to_string_lossy().into_owned() }
+            ExportSpec { kind: None, replace_original: false, media: vec![base, text], timeline: tl, preset, out_path: dir.join(name).to_string_lossy().into_owned() }
         };
         let mut text = styled_text_media("txt", w, h);
         if let Some(Generator::Text { text: t, size_px, .. }) = &mut text.generator {

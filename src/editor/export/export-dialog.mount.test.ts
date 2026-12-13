@@ -32,6 +32,8 @@ const h = vi.hoisted(() => ({
   closeTasks: [] as (() => void | Promise<void>)[],
   /** how often ./text-rasters was loaded, and the preparations it was asked for */
   rasterLoads: 0,
+  /** Project paths `isTempProjectPath` answers true for. */
+  tempPaths: new Set<string>(),
   preps: [] as {
     aborted: () => boolean;
     release: (refs: { mediaId: string; key: string }[]) => void;
@@ -113,6 +115,9 @@ vi.mock("./text-rasters", () => {
       }),
   };
 });
+vi.mock("../../core/open-media", () => ({
+  isTempProjectPath: (p: string) => Promise.resolve(h.tempPaths.has(p)),
+}));
 vi.mock("../../ui/icons", () => ({ icon: () => "" }));
 vi.mock("../../ui/errors", () => ({
   detailPane: () => (globalThis as unknown as { document: FakeDocument }).document.createElement("div"),
@@ -127,7 +132,8 @@ vi.mock("../../ui/toast", () => ({
   },
 }));
 
-const { openExportDialog, HW_FALLBACK_NOTE, MISSING_FOLDER } = await import("./export-dialog");
+const { openExportDialog, HW_FALLBACK_NOTE, MISSING_FOLDER, codecsForFormat } = await import("./export-dialog");
+type AfterReplace = import("./export-dialog").AfterReplace;
 
 let doc: FakeDocument;
 let uninstall: () => void;
@@ -149,6 +155,7 @@ beforeEach(() => {
   h.discards = [];
   h.closeTasks = [];
   h.preps = [];
+  h.tempPaths = new Set();
 });
 afterEach(() => {
   closer?.();
@@ -232,9 +239,14 @@ interface FakeSession {
   blockLeave: string | null;
   replaced: number;
   replace(p: ProjectFile): void;
+  path: string;
+  temp: { get(): boolean };
 }
 
-function open(p: ProjectFile = project()): { s: FakeSession; $: (sel: string) => FakeElement } {
+function open(
+  p: ProjectFile = project(),
+  opts: { path?: string; temp?: boolean; afterReplace?: AfterReplace } = {},
+): { s: FakeSession; $: (sel: string) => FakeElement } {
   const s: FakeSession = {
     project: p,
     blockLeave: null,
@@ -243,8 +255,13 @@ function open(p: ProjectFile = project()): { s: FakeSession; $: (sel: string) =>
       this.project = next;
       this.replaced++;
     },
+    path: opts.path ?? "D:\\Projects\\Harbour cut.trt",
+    temp: { get: () => opts.temp === true },
   };
-  closer = openExportDialog({ session: s as unknown as ProjectSession });
+  closer = openExportDialog({
+    session: s as unknown as ProjectSession,
+    ...(opts.afterReplace ? { afterReplace: opts.afterReplace } : {}),
+  });
   const backdrop = doc.body.children[doc.body.children.length - 1]!;
   return {
     s,
@@ -559,5 +576,246 @@ describe("export dialog: styled texts are drawn as pictures first (0.9.6)", () =
     expect(h.starts).toEqual([]);
     expect(h.discards).toEqual([["0123456789abcdef"]]);
     expect(d.$("#ex-run")).toBeTruthy();
+  });
+});
+
+describe("export dialog: Replace the original", () => {
+  // Every value differs from its neighbour: the original is a MOV (upper-case
+  // extension) in D:\Footage, the project remembers WebM + AV1, the last export
+  // folder is E:\Out, and the project is called something else again.
+  const TEMP_TRT = "C:\\Users\\u\\AppData\\Local\\Taroting\\tmp-projects\\Harbour Walk.trt";
+  const ORIGINAL = "D:\\Footage\\Harbour Walk.MOV";
+
+  const sound = (): MediaRef => ({ ...video("voice", true), path: "D:\\Footage\\Voice memo.m4a", kind: "audio" });
+  const walk = (path = ORIGINAL): MediaRef => ({ ...video("walk", true), path });
+
+  function replaceProject(media: MediaRef[] = [sound(), textMedia("t1", "Hello"), walk()]): ProjectFile {
+    return project({
+      media,
+      mediaId: "walk",
+      export: { ...DEFAULT_EXPORT_PRESET, format: "webm", vcodec: "av1", videoBitrate: 5000 },
+    });
+  }
+
+  function recorder(): AfterReplace & { settled: number; heldAtSettle: (string | null)[]; left: string[] } {
+    const r = {
+      settled: 0,
+      heldAtSettle: [] as (string | null)[],
+      left: [] as string[],
+      session: null as FakeSession | null,
+      settle() {
+        r.settled++;
+        r.heldAtSettle.push(r.session?.blockLeave ?? null);
+      },
+      leave(path: string) {
+        r.left.push(path);
+      },
+    };
+    return r;
+  }
+
+  async function openEligible(
+    p: ProjectFile = replaceProject(),
+    over: { temp?: boolean; path?: string; afterReplace?: AfterReplace | null } = {},
+  ): Promise<ReturnType<typeof open> & { r: ReturnType<typeof recorder> }> {
+    h.settings = { lastExportDir: "E:\\Out", defaultExportDir: null, hardwareAccel: true };
+    h.onDisk.add("E:\\Out");
+    h.onDisk.add(ORIGINAL);
+    h.tempPaths.add(TEMP_TRT);
+    const r = recorder();
+    const after = over.afterReplace === null ? undefined : (over.afterReplace ?? r);
+    const d = open(p, { temp: over.temp ?? true, path: over.path ?? TEMP_TRT, ...(after ? { afterReplace: after } : {}) });
+    (r as unknown as { session: FakeSession }).session = d.s;
+    await settle();
+    return { ...d, r };
+  }
+
+  const choiceShown = (): boolean => doc.body.querySelector("#ex-save") !== null || doc.body.querySelector("#ex-save-row") !== null;
+
+  it("is offered for a temporary project of one video, beside a sound and a text", async () => {
+    const d = await openEligible();
+    expect(d.$("#ex-save").querySelectorAll("button").map((b) => b.textContent)).toEqual([
+      "Save as a new video",
+      "Replace the original",
+    ]);
+    expect(d.$('[data-save="new"]').className).toContain("btn--on");
+    expect(d.$('[data-save="replace"]').className).not.toContain("btn--on");
+    expect(d.$("#ex-run").textContent).toBe("Export");
+  });
+
+  describe("is not rendered at all", () => {
+    it("for a project whose session is not temporary", async () => {
+      await openEligible(replaceProject(), { temp: false });
+      expect(choiceShown()).toBe(false);
+    });
+    it("for a project whose file is not in the temporary projects folder", async () => {
+      await openEligible(replaceProject(), { path: "D:\\Projects\\Harbour Walk.trt" });
+      expect(choiceShown()).toBe(false);
+    });
+    it("for a project with two videos", async () => {
+      await openEligible(replaceProject([sound(), walk(), { ...video("pier", false), path: "D:\\Footage\\Pier.mp4" }]));
+      expect(choiceShown()).toBe(false);
+    });
+    it("for a project with no file video (the text does not count)", async () => {
+      await openEligible(replaceProject([sound(), { ...textMedia("t1", "Hello"), kind: "video", path: ORIGINAL }]));
+      expect(choiceShown()).toBe(false);
+    });
+    it("for an MKV", async () => {
+      h.onDisk.add("D:\\Footage\\Harbour Walk.mkv");
+      await openEligible(replaceProject([sound(), walk("D:\\Footage\\Harbour Walk.mkv")]));
+      expect(choiceShown()).toBe(false);
+    });
+    it("for a video that is no longer on disk", async () => {
+      await openEligible(replaceProject([sound(), walk("D:\\Footage\\Gone.mov")]));
+      expect(choiceShown()).toBe(false);
+    });
+    it("for a screen that cannot act on a replace", async () => {
+      await openEligible(replaceProject(), { afterReplace: null });
+      expect(choiceShown()).toBe(false);
+    });
+  });
+
+  it("Replace locks the format to the original's and the destination to the original itself", async () => {
+    const d = await openEligible();
+    d.$('[data-save="replace"]').click();
+    const formats = d.$("#ex-format").querySelectorAll("button");
+    expect(formats.filter((b) => b.className.includes("btn--on")).map((b) => b.dataset.format)).toEqual(["mov"]);
+    expect(formats.every((b) => b.disabled)).toBe(true);
+    expect(d.$("#ex-codec").querySelectorAll("option").map((o) => o.getAttribute("value"))).toEqual(codecsForFormat("mov"));
+    expect(d.$("#ex-codec").value).toBe("hevc");
+    expect(d.$("#ex-name").value).toBe("Harbour Walk");
+    expect(d.$("#ex-name").disabled).toBe(true);
+    expect(d.$("#ex-ext").textContent).toBe(".MOV");
+    expect(d.$("#ex-folder").value).toBe("D:\\Footage");
+    expect(d.$("#ex-folder").disabled).toBe(true);
+    expect(d.$("#ex-choose").disabled).toBe(true);
+    expect(d.$("#ex-outpath").textContent).toBe(ORIGINAL);
+    expect(d.$("#ex-replace-note").textContent).toBe("The original goes to the Recycle Bin.");
+    expect(d.$("#ex-run").textContent).toBe("Replace original");
+    // A click on a locked format changes nothing.
+    d.$('[data-format="gif"]').dispatch("click");
+    expect(d.$("#ex-outpath").textContent).toBe(ORIGINAL);
+    // Quality stays free.
+    expect(d.$("#ex-res").disabled).toBe(false);
+    expect(d.$("#ex-vbr").value).toBe("5000");
+  });
+
+  it("the run asks for a replace of that path, shows no overwrite strip, and saves no Replace into the settings", async () => {
+    const d = await openEligible();
+    d.$('[data-save="replace"]').click();
+    d.$("#ex-run").click();
+    await settle();
+    expect(doc.body.querySelector("[data-w]")).toBeNull();
+    expect(h.starts).toHaveLength(1);
+    const spec = h.starts[0]![0] as Record<string, unknown> & { preset: Record<string, unknown> };
+    expect(spec.replaceOriginal).toBe(true);
+    expect(spec.outPath).toBe(ORIGINAL);
+    expect(spec.preset.format).toBe("mov");
+    expect(spec.preset.vcodec).toBe("hevc");
+    expect(spec.preset.videoBitrate).toBe(5000);
+    // The remembered folder is not touched, and the project keeps its own format.
+    expect(h.settingsWrites).toEqual([]);
+    expect(d.s.project.export).toMatchObject({ format: "webm", vcodec: "av1", videoBitrate: 5000 });
+  });
+
+  it("an ordinary run sends no replace flag", async () => {
+    const d = await openEligible();
+    d.$("#ex-run").click();
+    await settle();
+    const spec = h.starts[0]![0] as Record<string, unknown>;
+    expect("replaceOriginal" in spec).toBe(false);
+    expect(spec.outPath).toBe("E:\\Out\\Harbour cut.webm");
+  });
+
+  it("switching back restores the format, codec, name and folder the user had", async () => {
+    const d = await openEligible();
+    d.$("#ex-name").typeText("Ferry day");
+    d.$('[data-save="replace"]').click();
+    d.$('[data-save="new"]').click();
+    const formats = d.$("#ex-format").querySelectorAll("button");
+    expect(formats.filter((b) => b.className.includes("btn--on")).map((b) => b.dataset.format)).toEqual(["webm"]);
+    expect(formats.some((b) => b.disabled)).toBe(false);
+    expect(d.$("#ex-codec").value).toBe("av1");
+    expect(d.$("#ex-name").value).toBe("Ferry day");
+    expect(d.$("#ex-name").disabled).toBe(false);
+    expect(d.$("#ex-folder").value).toBe("E:\\Out");
+    expect(d.$("#ex-outpath").textContent).toBe("E:\\Out\\Ferry day.webm");
+    expect(doc.body.querySelector("#ex-replace-note")).toBeNull();
+    expect(d.$("#ex-run").textContent).toBe("Export");
+  });
+
+  async function replaceRun(): Promise<Awaited<ReturnType<typeof openEligible>>> {
+    const d = await openEligible();
+    d.$('[data-save="replace"]').click();
+    d.$("#ex-run").click();
+    await settle();
+    return d;
+  }
+
+  it("after a replace: settled while the export still holds the project, then its one way on leaves for the new video", async () => {
+    const d = await replaceRun();
+    h.jobs!.onDone!({ id: 7, kind: "export", output: { path: ORIGINAL, replaced: true } });
+    expect(d.r.settled).toBe(1);
+    expect(d.r.heldAtSettle[0]).not.toBeNull();
+    expect(d.s.blockLeave).toBeNull();
+    expect(d.$("#ex-replaced").textContent).toBe("Replaced Harbour Walk.MOV. The original is in the Recycle Bin.");
+    expect(d.$("#ex-footer").querySelectorAll("button").map((b) => b.textContent)).toEqual(["Show video"]);
+    expect(doc.activeElement.id).toBe("ex-show");
+    expect(d.r.left).toEqual([]);
+    d.$("#ex-show").click();
+    expect(d.r.left).toEqual([ORIGINAL]);
+    expect(doc.body.querySelector(".export-modal")).toBeNull();
+  });
+
+  it("after a replace, Escape leaves for the new video too", async () => {
+    const d = await replaceRun();
+    h.jobs!.onDone!({ id: 7, kind: "export", output: { path: ORIGINAL, replaced: true } });
+    doc.key("Escape");
+    expect(d.r.left).toEqual([ORIGINAL]);
+    expect(doc.body.querySelector(".export-modal")).toBeNull();
+  });
+
+  it("when the original could not be replaced: says why and where the new video is, and the project stays", async () => {
+    const d = await replaceRun();
+    const beside = "D:\\Footage\\Harbour Walk (new).MOV";
+    h.jobs!.onDone!({
+      id: 7,
+      kind: "export",
+      output: { path: beside, notReplaced: "The file is open in another program." },
+    });
+    expect(d.$("#ex-not-replaced").textContent).toBe(
+      "The original could not be replaced: The file is open in another program. The new video was saved as Harbour Walk (new).MOV.",
+    );
+    expect(d.r.settled).toBe(0);
+    expect(d.$("#ex-footer").querySelectorAll("button").map((b) => b.textContent)).toEqual(["Reveal in Explorer", "Close"]);
+    d.$("[data-close-btn]").click();
+    expect(doc.body.querySelector(".export-modal")).toBeNull();
+    expect(d.r.left).toEqual([]);
+  });
+
+  it("an ordinary export's done payload never settles or leaves the project", async () => {
+    const d = await openEligible();
+    d.$("#ex-run").click();
+    await settle();
+    h.jobs!.onDone!({ id: 7, kind: "export", output: { path: "E:\\Out\\Harbour cut.webm", replaced: true } });
+    expect(d.r.settled).toBe(0);
+    expect(doc.body.querySelector("#ex-replaced")).toBeNull();
+    expect(d.$("#ex-footer").querySelectorAll("button").map((b) => b.textContent)).toEqual(["Reveal in Explorer", "Close"]);
+  });
+
+  it("is never remembered: the next opening starts on Save as a new video", async () => {
+    const d = await replaceRun();
+    h.jobs!.onDone!({
+      id: 7,
+      kind: "export",
+      output: { path: "D:\\Footage\\Harbour Walk (new).MOV", notReplaced: "busy" },
+    });
+    d.$("[data-close-btn]").click();
+    closer = null;
+    const again = open(d.s.project, { temp: true, path: TEMP_TRT, afterReplace: recorder() });
+    await settle();
+    expect(again.$('[data-save="new"]').className).toContain("btn--on");
+    expect(again.$("#ex-run").textContent).toBe("Export");
+    expect(again.$("#ex-outpath").textContent).toBe("E:\\Out\\Harbour cut.webm");
   });
 });

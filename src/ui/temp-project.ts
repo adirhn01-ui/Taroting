@@ -6,8 +6,11 @@
 // route away from it must offer keep-or-discard first — Back, Ctrl+W, the
 // Settings gear, an OS "open with" from File Explorer (through
 // `session.leaveGuard`), and the window close when the project was edited.
-// Keep on the editor's Temporary badge is the one way to settle it without
-// leaving; it uses `keepTempSession` below directly. Every exit goes
+// Keep on the editor's Temporary badge is the one way to keep it without
+// leaving; it uses `keepTempSession` below directly. `settleAsDiscarded` is
+// the one way to discard it without leaving (after the export dialog has
+// replaced the project's own video): it goes through the gate too, so the
+// exits that follow pass without a question rather than each learning it. Every exit goes
 // through ONE gate, so the guard cannot be applied to three exits and forgotten
 // on the fourth (the v0.7.3 quick-view gap was exactly that). The same gate
 // holds a PERMANENT project's exit until its final save has landed, or the
@@ -147,6 +150,15 @@ export interface TempLeaveGate {
   /** True from modal open until keep/discard settles (the old `keeping` latch).
    *  Checked before the temp flag, so no exit slips through mid-Keep. */
   readonly busy: boolean;
+  /** Settle a temporary project as DISCARDED without leaving and without a
+   *  question: the session stops at once, its scratch file goes, and every
+   *  later exit (Back, Ctrl+W, the gear, an OS open, the window close)
+   *  passes straight through, as after a finished Discard. For a project
+   *  whose own file no longer matches it (the export dialog's "Replace the
+   *  original"), where Keep would keep a project of cuts over a video that
+   *  is gone. false, and nothing done, while the gate is busy, once settled,
+   *  or for a session that is not temporary. */
+  settleAsDiscarded(): boolean;
 }
 
 export function createTempLeaveGate(session: ProjectSession): TempLeaveGate {
@@ -295,6 +307,16 @@ export function createTempLeaveGateWith(
     get busy() {
       return busy;
     },
+    settleAsDiscarded() {
+      if (busy || discarded || !session.temp.get()) return false;
+      // Latched before anything else runs: discardTempSession stops the
+      // session synchronously (its first step), and from here on no exit asks.
+      discarded = true;
+      void discardTempSession(session).catch(() => {
+        // the scratch file stays for the next startup's sweep
+      });
+      return true;
+    },
   };
 }
 
@@ -311,6 +333,10 @@ export interface TempExits {
    *  another Keep runs, while the gate's prompt is open or resolving, or once
    *  the session is no longer temp. Never rejects. */
   keep(): Promise<KeepInPlaceResult>;
+  /** The gate's settleAsDiscarded, refused (false) while a badge Keep is in
+   *  flight: that Keep is making the project permanent, and stopping the
+   *  session under it would drop the kept project's later edits. */
+  settleAsDiscarded(): boolean;
 }
 
 /**
@@ -346,6 +372,7 @@ export function createTempExits(session: ProjectSession, gate: TempLeaveGate): T
           () => resolve(false),
         ),
       ),
+    settleAsDiscarded: () => (keeping ? false : gate.settleAsDiscarded()),
     keep() {
       if (keeping || gate.busy || !session.temp.get()) return Promise.resolve("ignored");
       // A toast that throws must neither strand the latch nor turn a finished

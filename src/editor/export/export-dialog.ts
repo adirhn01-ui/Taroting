@@ -6,8 +6,9 @@ import "./export.css";
 import { registerCloseTask } from "../../core/app-close";
 import { createExportRunHold } from "../../core/export-hold";
 import type { ReportContext } from "../../core/diagnostics";
-import { escapeHtml, fileExt, formatBytes } from "../../core/format";
+import { escapeHtml, fileExt, fileName, fileStem, formatBytes } from "../../core/format";
 import { appVersion, describeError, errorDetail, ipc, onJobEvents } from "../../core/ipc";
+import { isTempProjectPath } from "../../core/open-media";
 import type { JobDone, JobFailed, JobProgress } from "../../core/ipc";
 import { ProjectSession, settingsStore, updateSettings } from "../../core/session";
 import { timelineDuration } from "../../core/time";
@@ -615,6 +616,62 @@ export function overwriteOffer(
   return isProjectSource(target, media) ? "ownFile" : "replace";
 }
 
+/** The containers "Replace the original" may write over: the video formats
+ *  the exporter writes, GIF excepted. The backend keeps the same list
+ *  (`REPLACEABLE_FORMATS` in export/mod.rs) and checks it again itself. */
+export const REPLACEABLE_FORMATS: readonly Format[] = ["mp4", "mov", "webm", "avi"];
+
+/** The one file "Replace the original" would write over, and the format it
+ *  is (so the export is locked to it). */
+export interface ReplaceCandidate {
+  path: string;
+  format: Format;
+}
+
+/**
+ * The project's one file-backed video, when "Replace the original" could
+ * write over it: exactly ONE media entry of kind "video" with a file behind
+ * it (sounds, pictures and generated text or solids do not count; a second
+ * video does), in one of `REPLACEABLE_FORMATS` (any case). Null otherwise.
+ * One pass over the media list and nothing else: the cheap first question,
+ * before the dialog asks anything of the disk.
+ */
+export function replaceCandidate(
+  media: readonly { path: string; kind: string; generator?: unknown }[],
+): ReplaceCandidate | null {
+  let found: { path: string } | null = null;
+  for (const m of media) {
+    if (m.generator || m.kind !== "video") continue;
+    if (found) return null;
+    found = m;
+  }
+  if (!found) return null;
+  const ext = fileExt(found.path) as Format;
+  return REPLACEABLE_FORMATS.includes(ext) ? { path: found.path, format: ext } : null;
+}
+
+/** The finished view's words after a replace. */
+export function replacedMessage(path: string): string {
+  return `Replaced ${fileName(path)}. The original is in the Recycle Bin.`;
+}
+
+/** The finished view's words when the original stayed and the new video was
+ *  saved beside it. A reason that already ends in a full stop keeps one. */
+export function notReplacedMessage(reason: string, savedAs: string): string {
+  const why = reason.trim().replace(/[.\s]+$/, "");
+  return `The original could not be replaced: ${why}. The new video was saved as ${fileName(savedAs)}.`;
+}
+
+/** What the export dialog needs from the screen that opens it to offer
+ *  "Replace the original": `settle` marks the temporary project as done with
+ *  (no exit may ask to keep it once its video is replaced), `leave` closes
+ *  it and shows the new video at `path`. Without it the choice is never
+ *  offered. */
+export interface AfterReplace {
+  settle(): void;
+  leave(path: string): void;
+}
+
 const RESOLUTIONS: { value: string; label: string }[] = [
   { value: "original", label: "Original" },
   { value: "4320p", label: "8K (4320p)" },
@@ -803,8 +860,8 @@ export { EXPORT_RUNNING_REASON, createExportRunHold, type ExportRunHold } from "
 
 /* ---------------- dialog ---------------- */
 
-export function openExportDialog(ctx: { session: ProjectSession }): () => void {
-  const { session } = ctx;
+export function openExportDialog(ctx: { session: ProjectSession; afterReplace?: AfterReplace }): () => void {
+  const { session, afterReplace } = ctx;
 
   /* -------- working preset (a mutable copy of the persisted one) --------
      Only the OPENING values are snapshotted here. Everything that feeds an
@@ -834,6 +891,18 @@ export function openExportDialog(ctx: { session: ProjectSession }): () => void {
   let filename = sanitizeFileName(session.project.name);
 
   let encoders: EncoderReport | null = null;
+
+  /* "Replace the original": offered once the checks below have all said yes,
+     picked only by the user, and never remembered. While it is picked the
+     format is the original's and the destination is the original itself; the
+     user's own format, codec and note wait in `beforeReplace` and come back
+     when they switch to "Save as a new video". */
+  let replaceOffer: ReplaceCandidate | null = null;
+  let replacing = false;
+  let beforeReplace: { format: Format; codec: Codec; codecNote: string | null } | null = null;
+  /** Set once a replace has finished: the path of the new video, which every
+   *  way out of the finished view leaves to. */
+  let replacedPath: string | null = null;
 
   /** Move `codec` to something `next` can actually mux, remembering whether it
    *  had to. Runs on open as well as on every format switch. */
@@ -897,7 +966,25 @@ export function openExportDialog(ctx: { session: ProjectSession }): () => void {
   }
 
   function outPath(): string {
+    // A replace writes over the original exactly as the project names it.
+    if (replacing && replaceOffer) return replaceOffer.path;
     return joinPath(folder, `${filename}.${currentExt()}`);
+  }
+
+  /** The extension the form shows: the original's own spelling during a replace. */
+  function shownExt(): string {
+    if (replacing && replaceOffer) {
+      const name = fileName(replaceOffer.path);
+      return name.slice(name.lastIndexOf(".") + 1);
+    }
+    return currentExt();
+  }
+
+  /** What gets PERSISTED: as projectPreset, except that a replace never
+   *  becomes the project's format. */
+  function savedPreset(): ExportPreset {
+    const preset = projectPreset();
+    return replacing && beforeReplace ? { ...preset, format: beforeReplace.format, vcodec: beforeReplace.codec } : preset;
   }
 
   /* -------- DOM scaffold -------- */
@@ -975,22 +1062,36 @@ export function openExportDialog(ctx: { session: ProjectSession }): () => void {
     backdrop.remove();
   }
 
+  /** The user's own way out: after a replace every one of them (Escape, the
+   *  backdrop, X, the finished view's button) closes the project too, since
+   *  its cuts no longer match the file. The editor's dispose calls plain
+   *  close(), never this. */
+  function dismiss(): void {
+    if (replacedPath === null) {
+      close();
+      return;
+    }
+    const path = replacedPath;
+    close();
+    afterReplace?.leave(path);
+  }
+
   function onKeydown(e: KeyboardEvent): void {
     if (e.key === "Escape") {
       if (exporting) return;
       e.preventDefault();
       e.stopPropagation();
-      close();
+      dismiss();
     }
   }
   document.addEventListener("keydown", onKeydown, true);
 
   backdrop.addEventListener("mousedown", (e) => {
-    if (e.target === backdrop && !exporting) close();
+    if (e.target === backdrop && !exporting) dismiss();
   });
   backdrop.querySelector("[data-close]")!.addEventListener("click", () => {
     if (jobId !== null && exporting) return; // ignore while exporting
-    close();
+    dismiss();
   });
 
   /* ============================================================
@@ -1013,15 +1114,21 @@ export function openExportDialog(ctx: { session: ProjectSession }): () => void {
     const customW = isCustomRes ? (resolution as { w: number; h: number }).w : canvas.width;
     const customH = isCustomRes ? (resolution as { w: number; h: number }).h : canvas.height;
     const customFps = isCustomFps ? (fps as number) : 30;
+    // During a replace the name and folder fields show the original's own,
+    // and the user's typed ones stay untouched underneath.
+    const shownName = replacing && replaceOffer ? fileStem(replaceOffer.path) : filename;
+    const shownFolder = replacing && replaceOffer ? splitPath(replaceOffer.path).dir : folder;
 
+    const lock = replacing ? " disabled" : "";
     bodyEl.innerHTML = `
       <div class="export-form">
+        <div id="ex-save-slot" ${replaceOffer ? "" : "hidden"}>${replaceOffer ? saveChoiceMarkup() : ""}</div>
         <div class="export-row">
           <label>Format</label>
           <div class="export-seg" id="ex-format">
             ${FORMATS.map(
               (f) =>
-                `<button class="btn ${f.value === format ? "btn--on" : ""}" data-format="${f.value}">${f.label}</button>`,
+                `<button class="btn ${f.value === format ? "btn--on" : ""}" data-format="${f.value}"${lock}>${f.label}</button>`,
             ).join("")}
           </div>
         </div>
@@ -1108,18 +1215,19 @@ export function openExportDialog(ctx: { session: ProjectSession }): () => void {
         <div class="export-row">
           <label>File name</label>
           <div class="export-row__control">
-            <input class="input" id="ex-name" value="${escapeHtml(filename)}" spellcheck="false" />
-            <span class="export-ext" id="ex-ext">.${currentExt()}</span>
+            <input class="input" id="ex-name" value="${escapeHtml(shownName)}" spellcheck="false"${lock} />
+            <span class="export-ext" id="ex-ext">.${escapeHtml(shownExt())}</span>
           </div>
         </div>
 
         <div class="export-row">
           <label>Destination</label>
           <div class="export-row__control">
-            <input class="input" id="ex-folder" value="${escapeHtml(folder)}" placeholder="Choose a folder" spellcheck="false" />
-            <button class="btn" id="ex-choose">${icon("folder", 14)}Choose</button>
+            <input class="input" id="ex-folder" value="${escapeHtml(shownFolder)}" placeholder="Choose a folder" spellcheck="false"${lock} />
+            <button class="btn" id="ex-choose"${lock}>${icon("folder", 14)}Choose</button>
           </div>
         </div>
+        ${replacing ? `<div class="export-note" id="ex-replace-note">The original goes to the Recycle Bin.</div>` : ""}
 
         <div class="export-outpath" id="ex-outpath"></div>
         <div class="export-estimate" id="ex-estimate"></div>
@@ -1130,10 +1238,11 @@ export function openExportDialog(ctx: { session: ProjectSession }): () => void {
 
     footerEl.innerHTML = `
       <button class="btn" data-cancel>Cancel</button>
-      <button class="btn btn--primary" id="ex-run">${icon("export", 14)}Export</button>
+      <button class="btn btn--primary" id="ex-run">${icon("export", 14)}${replacing ? "Replace original" : "Export"}</button>
     `;
 
     wireForm();
+    wireSaveChoice();
     updateEncoderBadge();
     updateHardwareRow();
     refreshOutPath();
@@ -1197,6 +1306,12 @@ export function openExportDialog(ctx: { session: ProjectSession }): () => void {
     const first = !formPainted;
     formPainted = true;
     if (backdrop.contains(document.activeElement)) return;
+    // The name field is locked during a replace: the choice that locked it
+    // takes focus instead.
+    if (replacing) {
+      focusFirst(backdrop, '[data-save="replace"]');
+      return;
+    }
     const nameInput = $<HTMLInputElement>("#ex-name");
     nameInput.focus();
     // Pre-selected on the first paint only, so a name typed straight after
@@ -1210,7 +1325,7 @@ export function openExportDialog(ctx: { session: ProjectSession }): () => void {
     // Format segmented buttons
     $("#ex-format").addEventListener("click", (e) => {
       const btn = (e.target as HTMLElement).closest<HTMLElement>("[data-format]");
-      if (!btn) return;
+      if (!btn || replacing) return;
       const next = btn.dataset.format as Format;
       if (next === format) return;
       // Sets `format` AND moves the codec to one this container can mux,
@@ -1301,11 +1416,13 @@ export function openExportDialog(ctx: { session: ProjectSession }): () => void {
 
     const nameInput = $<HTMLInputElement>("#ex-name");
     nameInput.addEventListener("input", () => {
+      if (replacing) return;
       filename = nameInput.value;
       refreshOutPath();
       scheduleEstimate();
     });
     nameInput.addEventListener("blur", () => {
+      if (replacing) return;
       filename = sanitizeFileName(nameInput.value);
       nameInput.value = filename;
       refreshOutPath();
@@ -1313,6 +1430,7 @@ export function openExportDialog(ctx: { session: ProjectSession }): () => void {
 
     const folderInput = $<HTMLInputElement>("#ex-folder");
     folderInput.addEventListener("input", () => {
+      if (replacing) return;
       folder = folderInput.value;
       refreshOutPath();
       scheduleEstimate();
@@ -1321,6 +1439,50 @@ export function openExportDialog(ctx: { session: ProjectSession }): () => void {
     $("#ex-choose").addEventListener("click", () => void chooseDestination());
     $("#ex-run").addEventListener("click", () => void onExportClick());
     footerEl.querySelector("[data-cancel]")!.addEventListener("click", close);
+  }
+
+  /** The "Replace the original" choice: one row, two options. */
+  function saveChoiceMarkup(): string {
+    return `
+          <div class="export-row" id="ex-save-row">
+            <label>Save</label>
+            <div class="export-seg" id="ex-save">
+              <button class="btn ${replacing ? "" : "btn--on"}" data-save="new" aria-pressed="${!replacing}">Save as a new video</button>
+              <button class="btn ${replacing ? "btn--on" : ""}" data-save="replace" aria-pressed="${replacing}">Replace the original</button>
+            </div>
+          </div>`;
+  }
+
+  function wireSaveChoice(): void {
+    backdrop.querySelector<HTMLElement>("#ex-save")?.addEventListener("click", (e) => {
+      const btn = (e.target as HTMLElement).closest<HTMLElement>("[data-save]");
+      if (btn) pickReplace(btn.dataset.save === "replace");
+    });
+  }
+
+  /** Paint the choice into a form already on screen, once the checks have
+   *  answered (they are asynchronous; the form is not repainted for them, so
+   *  a name typed meanwhile keeps its place). */
+  function paintSaveChoice(): void {
+    const slot = backdrop.querySelector<HTMLElement>("#ex-save-slot");
+    if (!slot || !replaceOffer) return;
+    slot.innerHTML = saveChoiceMarkup();
+    slot.hidden = false;
+    wireSaveChoice();
+  }
+
+  function pickReplace(on: boolean): void {
+    if (on === replacing || !replaceOffer) return;
+    if (on) {
+      beforeReplace = { format, codec, codecNote };
+      adoptFormat(replaceOffer.format);
+      replacing = true;
+    } else {
+      if (beforeReplace) ({ format, codec, codecNote } = beforeReplace);
+      beforeReplace = null;
+      replacing = false;
+    }
+    renderForm();
   }
 
   function updateEncoderBadge(): void {
@@ -1368,7 +1530,7 @@ export function openExportDialog(ctx: { session: ProjectSession }): () => void {
 
   function refreshOutPath(): void {
     const ext = backdrop.querySelector<HTMLElement>("#ex-ext");
-    if (ext) ext.textContent = `.${currentExt()}`;
+    if (ext) ext.textContent = `.${shownExt()}`;
     const out = backdrop.querySelector<HTMLElement>("#ex-outpath");
     if (out) out.textContent = outPath();
   }
@@ -1414,6 +1576,7 @@ export function openExportDialog(ctx: { session: ProjectSession }): () => void {
 
   /* -------- destination picker -------- */
   async function chooseDestination(): Promise<string | null> {
+    if (replacing) return null;
     const ext = currentExt();
     const chosen = await saveFileDialog({
       defaultPath: outPath() || undefined,
@@ -1495,6 +1658,14 @@ export function openExportDialog(ctx: { session: ProjectSession }): () => void {
     const nothing = nothingToExport(session.project);
     if (nothing) {
       toast.info(nothing);
+      return;
+    }
+    if (replacing && replaceOffer) {
+      // The destination is the original itself: no folder to check or
+      // remember, and no overwrite strip (replacing it is the point). The
+      // backend checks the whole request again on its own.
+      session.replace({ ...session.project, export: savedPreset() }, { edit: false });
+      void beginExport(replaceOffer.path, true);
       return;
     }
     // Force a Save As dialog if we have no destination folder at all.
@@ -1595,7 +1766,10 @@ export function openExportDialog(ctx: { session: ProjectSession }): () => void {
      PROGRESS VIEW
      ============================================================ */
 
-  async function beginExport(target: string): Promise<void> {
+  /** Whether the run in progress asked to replace the original. */
+  let replaceRun = false;
+
+  async function beginExport(target: string, replace = false): Promise<void> {
     // Nothing starts for a dialog that has already closed: a run begun here
     // would hold the session with no progress view to ever release it.
     if (exporting || closed) return;
@@ -1607,7 +1781,9 @@ export function openExportDialog(ctx: { session: ProjectSession }): () => void {
       preset: runPreset(),
       outPath: target,
       ...(live.kind ? { kind: live.kind } : {}),
+      ...(replace ? { replaceOriginal: true as const } : {}),
     };
+    replaceRun = replace;
 
     exporting = true;
     // A close that ended in "stay" after all (the destroy failed) must not
@@ -1760,6 +1936,12 @@ export function openExportDialog(ctx: { session: ProjectSession }): () => void {
 
   function handleDone(e: JobDone): void {
     if (e.kind !== "export" || (jobId !== null && e.id !== jobId)) return;
+    doneJob = e.id;
+    const replaced = replaceRun && e.output.replaced === true && typeof e.output.path === "string";
+    // Settled BEFORE the hold goes: an OS open or a window close landing the
+    // moment the export stops holding the project must already find it
+    // settled, never ask to keep a project whose video was just replaced.
+    if (replaced) afterReplace?.settle();
     exporting = false;
     runHold.release();
     void clearTaskbarProgress();
@@ -1768,7 +1950,12 @@ export function openExportDialog(ctx: { session: ProjectSession }): () => void {
       unlistenJobs = null;
     }
     const path = typeof e.output.path === "string" ? e.output.path : outPath();
-    renderSuccess(path, usedSoftwareFallback(e.output));
+    if (replaced) {
+      renderReplaced(path, usedSoftwareFallback(e.output));
+      return;
+    }
+    const notReplaced = replaceRun && typeof e.output.notReplaced === "string" ? e.output.notReplaced : null;
+    renderSuccess(path, usedSoftwareFallback(e.output), notReplaced);
   }
 
   function handleFailed(e: JobFailed): void {
@@ -1787,6 +1974,8 @@ export function openExportDialog(ctx: { session: ProjectSession }): () => void {
     renderError({ code: "", message: e.message }, e.logTail);
   }
 
+  /** The job whose done event has been handled (a Cancel can cross it). */
+  let doneJob: number | null = null;
   async function onCancelExport(): Promise<void> {
     if (jobId === null) {
       // Still drawing styled texts: the preparation sees this at its next
@@ -1800,6 +1989,10 @@ export function openExportDialog(ctx: { session: ProjectSession }): () => void {
     } catch {
       /* ignore */
     }
+    // The job finished while the cancel was on its way: its result is painted
+    // and, after a replace, the project is already settled. Saying "canceled"
+    // over that would offer the form again for a video that is already made.
+    if (doneJob === id) return;
     exporting = false;
     jobId = null;
     runHold.release();
@@ -1816,13 +2009,14 @@ export function openExportDialog(ctx: { session: ProjectSession }): () => void {
      RESULT VIEWS
      ============================================================ */
 
-  function renderSuccess(path: string, hwFallback: boolean): void {
+  function renderSuccess(path: string, hwFallback: boolean, notReplaced: string | null = null): void {
     jobId = null;
     bodyEl.innerHTML = `
       <div class="export-result">
         <div class="export-result__icon export-result__icon--ok">${checkIcon(24)}</div>
         <div class="export-result__title">Exported</div>
         <div class="export-result__path">${escapeHtml(path)}</div>
+        ${notReplaced === null ? "" : `<div class="export-result__msg" id="ex-not-replaced">${escapeHtml(notReplacedMessage(notReplaced, path))}</div>`}
         ${hwFallback ? `<div class="export-result__msg" id="ex-hw-fallback">${escapeHtml(HW_FALLBACK_NOTE)}</div>` : ""}
       </div>
     `;
@@ -1835,6 +2029,24 @@ export function openExportDialog(ctx: { session: ProjectSession }): () => void {
     // Arrived here from the progress view, whose Cancel button is gone. Close is
     // what the user wants next, and Enter should reach it without a Tab first.
     focusFirst(backdrop, "[data-close-btn]");
+  }
+
+  /** The finished view after a replace. The project is already settled as
+   *  discarded (handleDone), and its one way on leaves it for the viewer on
+   *  the new video; so do Escape, the backdrop and X (see dismiss). */
+  function renderReplaced(path: string, hwFallback: boolean): void {
+    jobId = null;
+    replacedPath = path;
+    bodyEl.innerHTML = `
+      <div class="export-result">
+        <div class="export-result__icon export-result__icon--ok">${checkIcon(24)}</div>
+        <div class="export-result__msg" id="ex-replaced">${escapeHtml(replacedMessage(path))}</div>
+        ${hwFallback ? `<div class="export-result__msg" id="ex-hw-fallback">${escapeHtml(HW_FALLBACK_NOTE)}</div>` : ""}
+      </div>
+    `;
+    footerEl.innerHTML = `<button class="btn btn--primary" id="ex-show">Show video</button>`;
+    $("#ex-show").addEventListener("click", dismiss);
+    focusFirst(backdrop, "#ex-show");
   }
 
   /** Assemble the diagnostic report for a failed export. Everything here is
@@ -1963,6 +2175,25 @@ export function openExportDialog(ctx: { session: ProjectSession }): () => void {
   // renderForm seats focus itself, on every paint — the Back path needs it just
   // as much as the first one.
   renderForm();
+
+  // "Replace the original": the cheap questions first (a screen that can act
+  // on a replace, a temporary session, one video of a replaceable type), and
+  // only then the disk's word on both the project's path and the file. Any
+  // other project pays one flag read and one pass over its media list.
+  const candidate = afterReplace && session.temp.get() ? replaceCandidate(session.project.media) : null;
+  if (candidate) {
+    void Promise.all([isTempProjectPath(session.path), pathExists(candidate.path)])
+      .then(([temp, exists]) => {
+        if (!temp || !exists || closed) return;
+        // The project read live: the offer is for the file it still names.
+        if (replaceCandidate(session.project.media)?.path !== candidate.path) return;
+        replaceOffer = candidate;
+        paintSaveChoice();
+      })
+      .catch(() => {
+        /* no offer: saving as a new video is always there */
+      });
+  }
 
   // detect encoders in the background, then refresh the badge
   void detectEncoders(false)

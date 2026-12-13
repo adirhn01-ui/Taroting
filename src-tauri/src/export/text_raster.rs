@@ -568,6 +568,7 @@ pub(crate) mod tests {
     fn spec_with(media: Vec<MediaRef>) -> ExportSpec {
         ExportSpec {
             kind: None,
+            replace_original: false,
             media,
             timeline: Timeline { fps: Rational { num: 30, den: 1 }, width: 640, height: 360, tracks: vec![], markers: vec![] },
             preset: ExportPreset {

@@ -22,7 +22,10 @@ import {
   joinPath,
   mergeExportPreset,
   nothingToExport,
+  notReplacedMessage,
   overwriteOffer,
+  replaceCandidate,
+  replacedMessage,
   RENAME_ATTEMPT_LIMIT,
   renameWithSuffix,
   resolveCodec,
@@ -974,5 +977,56 @@ describe("usedSoftwareFallback", () => {
   });
   it("words the note calmly, with no action to take", () => {
     expect(HW_FALLBACK_NOTE).toBe("Hardware encoding failed, so this export used the CPU instead.");
+  });
+});
+
+describe("replaceCandidate", () => {
+  const file = (path: string, kind: string) => ({ path, kind });
+  // A generated entry's path is a placeholder; spelled like a video file here
+  // so only the generator rule can turn it away.
+  const gen = (kind: string) => ({ path: "D:\\Titles\\Card.mp4", kind, generator: { type: "text" } });
+
+  it("is the one file video, beside sounds, pictures and generated media", () => {
+    expect(
+      replaceCandidate([
+        file("D:\\Footage\\Voice.m4a", "audio"),
+        file("D:\\Footage\\Logo.png", "image"),
+        gen("image"),
+        file("D:\\Footage\\Harbour Walk.MOV", "video"),
+      ]),
+    ).toEqual({ path: "D:\\Footage\\Harbour Walk.MOV", format: "mov" });
+  });
+
+  it("is each of the four formats, in any case", () => {
+    for (const [name, format] of [
+      ["a.mp4", "mp4"],
+      ["b.MOV", "mov"],
+      ["c.WebM", "webm"],
+      ["d.avi", "avi"],
+    ] as const) {
+      expect(replaceCandidate([file(`E:\\${name}`, "video")])).toEqual({ path: `E:\\${name}`, format });
+    }
+  });
+
+  it("is null for two videos, for none, for a generated video, and outside the four formats", () => {
+    expect(replaceCandidate([file("E:\\a.mp4", "video"), file("E:\\b.mov", "video")])).toBeNull();
+    expect(replaceCandidate([file("E:\\a.m4a", "audio")])).toBeNull();
+    expect(replaceCandidate([gen("video")])).toBeNull();
+    expect(replaceCandidate([file("E:\\a.mkv", "video")])).toBeNull();
+    expect(replaceCandidate([file("E:\\a.gif", "video")])).toBeNull();
+    expect(replaceCandidate([file("E:\\clip", "video")])).toBeNull();
+  });
+});
+
+describe("the finished view's words after a replace", () => {
+  it("names the replaced file", () => {
+    expect(replacedMessage("D:\\Footage\\Harbour Walk.MOV")).toBe(
+      "Replaced Harbour Walk.MOV. The original is in the Recycle Bin.",
+    );
+  });
+  it("gives the reason with one full stop, and the file the new video was saved as", () => {
+    const want = "The original could not be replaced: It is open elsewhere. The new video was saved as Walk (new 2).mp4.";
+    expect(notReplacedMessage("It is open elsewhere.", "D:\\Walk (new 2).mp4")).toBe(want);
+    expect(notReplacedMessage("It is open elsewhere", "D:\\Walk (new 2).mp4")).toBe(want);
   });
 });

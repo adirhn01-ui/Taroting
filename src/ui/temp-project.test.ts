@@ -825,3 +825,76 @@ describe("tempEdited across a real Keep", () => {
     ]);
   });
 });
+
+describe("settleAsDiscarded — a temporary project whose own video was replaced", () => {
+  it("stops the session at once, deletes the scratch file, and every later exit leaves without asking", async () => {
+    const s = tempSession();
+    expect(s.edited).toBe(true);
+    const ask = vi.fn(async (): Promise<KeepChoice> => "keep");
+    const exits = createTempExits(s, createTempLeaveGateWith(s, ask));
+    expect(exits.settleAsDiscarded()).toBe(true);
+    // Synchronously: nothing can flush to the scratch file after this point.
+    expect(s.discarded).toBe(true);
+    await settle();
+    await settle();
+    expect(order).toEqual([`deleteProject:${TEMP_PATH}`]);
+
+    // Back / Ctrl+W / the gear, and the promise form an OS open and the
+    // window close use: no question, no Keep, no second delete.
+    const back = outcome();
+    exits.confirmLeave(back.dest, back.cancel);
+    expect([back.dests, back.cancels]).toEqual([1, 0]);
+    await expect(exits.confirm()).resolves.toBe(true);
+    expect(ask).not.toHaveBeenCalled();
+    expect(order).toEqual([`deleteProject:${TEMP_PATH}`]);
+    // Settled once: a second call does nothing.
+    expect(exits.settleAsDiscarded()).toBe(false);
+  });
+
+  it("does nothing for a permanent project", async () => {
+    const s = new ProjectSession(KEPT_PATH, createProject(PROJECT_NAME));
+    sessions.push(s);
+    const exits = createTempExits(s, createTempLeaveGateWith(s, vi.fn()));
+    expect(exits.settleAsDiscarded()).toBe(false);
+    await settle();
+    expect(s.discarded).toBe(false);
+    expect(order).toEqual([]);
+  });
+
+  it("does nothing while the gate's own question is open, and that answer still decides", async () => {
+    const s = tempSession();
+    const d = deferredAsk();
+    const exits = createTempExits(s, createTempLeaveGateWith(s, d.ask));
+    const back = outcome();
+    exits.confirmLeave(back.dest, back.cancel);
+    await settle();
+    expect(d.calls()).toBe(1);
+    expect(exits.settleAsDiscarded()).toBe(false);
+    expect(s.discarded).toBe(false);
+    d.answer("cancel");
+    await settle();
+    expect([back.dests, back.cancels]).toEqual([0, 1]);
+    expect(order).toEqual([]);
+  });
+
+  it("does nothing while a badge Keep is making the project permanent", async () => {
+    const s = tempSession();
+    let release: () => void = () => {};
+    vi.spyOn(s, "relocate").mockImplementation(async (dest: string) => {
+      order.push(`relocate:${dest}`);
+      await new Promise<void>((r) => {
+        release = r;
+      });
+      (s as unknown as { _path: string })._path = dest;
+      s.saveState.set("saved");
+    });
+    const exits = createTempExits(s, createTempLeaveGateWith(s, vi.fn()));
+    const kept = exits.keep();
+    await settle();
+    expect(exits.settleAsDiscarded()).toBe(false);
+    expect(s.discarded).toBe(false);
+    release();
+    await expect(kept).resolves.toBe("kept");
+    expect(order).not.toContain(`deleteProject:${KEPT_PATH}`);
+  });
+});

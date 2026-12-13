@@ -26,6 +26,13 @@ pub struct ExportSpec {
         skip_serializing_if = "Option::is_none"
     )]
     pub kind: Option<String>,
+    /// "Replace the original": the export is written over the project's one
+    /// video file, which goes to the Recycle Bin first. Only the dialog's
+    /// explicit choice sets it, and `prepare` checks every condition again
+    /// itself (`refuse_unsound_replace`) before the source-overwrite refusal
+    /// is set aside for that one file. Absent on the wire when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub replace_original: bool,
 }
 
 /// The input to `estimate_export` — everything the size estimate reads, and
