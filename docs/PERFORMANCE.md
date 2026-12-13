@@ -450,3 +450,41 @@ cache gained one thumbnail.
 0.9.5 as shipped stands where 0.9.4 stood, and 0.9.6 stands where 0.9.5
 stands: start-up, the home screen and the viewer are level, and the editors
 are level within one percent.
+
+## v0.9.7 (2026-12-13)
+
+0.9.7 measured beside 0.9.6: the portable builds from their release folders,
+in one scripted session, with the method and the test files of the section
+above. Every round runs both builds and the order is reversed each round.
+WebView2 runtime 158.0.4370.61. The machine had been running for 82 minutes
+with a processor load of about 40 % from other programs, so read the two
+columns against each other, not against the tables above.
+
+| Metric | 0.9.6 | 0.9.7 | Verdict |
+|---|---|---|---|
+| Start → window, warm (median of 9) | 12.3 ms | 12.6 ms | parity |
+| Idle RAM, home screen (median of 3) | 367.1 MB | 366.8 MB | parity |
+| Idle CPU, home screen, 10 s | 0.00 s | 0.03 s | parity |
+| Explorer launch → viewer on file, cold (median of 5) | 245.2 ms | 246.0 ms | parity |
+| File handed to a running instance (median of 3) | 30.7 ms | 30.7 ms | parity |
+| Viewer on a 12 MP still (2 runs) | 381.9 / 380.4 MB | 382.9 / 379.9 MB | parity |
+| Viewer playing a 1080p clip (2 runs) | 476.2 / 474.8 MB | 482.2 / 478.1 MB | parity (within 6 MB) |
+| Viewer on the heavy clip, peak over 30 s (2 runs) | 591 / 594 MB | 595 / 595 MB | parity |
+
+The first launch of each build in the session read 110 ms for 0.9.7 (an
+exe that had never been started on the machine) and 42 ms for 0.9.6.
+
+| Editor at rest, 8 s after the window (median of 2) | 0.9.6 | 0.9.7 | Verdict |
+|---|---|---|---|
+| Video editor | 490.8 MB | 492.0 MB | parity |
+| Image editor | 394.4 MB | 393.9 MB | parity |
+| PDF editor | 404.4 MB | 401.9 MB | parity |
+| Idle CPU over 10 s (video / image / PDF) | 0.06 / 0.00 / 0.08 s | 0.09 / 0.00 / 0.02 s | parity |
+
+Script loaded at start-up: 110,170 bytes in 0.9.6, 110,469 bytes in 0.9.7.
+The viewer's right-click rows add a small module to the viewer; the picture
+copy and the delete question load only when picked. Cut out's shapes, the
+image cut and Elements load only when Cut out is used or a project already
+holds a cut.
+
+0.9.7 stands where 0.9.6 stood.
