@@ -438,6 +438,13 @@ export const ipc = {
    *  ("not available on this platform" — the picker matches that phrase to
    *  fall back to the web EyeDropper API). */
   screenPickColor: () => call<string | null>("screen_pick_color"),
+  /** Send one file to the Recycle Bin (src-tauri/src/file_actions.rs).
+   *  Rejects, leaving the file where it is, when it cannot go there: in use,
+   *  or on a drive that has no Recycle Bin. Never deletes outright. */
+  recycleFile: (path: string) => call<void>("recycle_file", { path }),
+  /** Make a picture file the desktop background. Rejects for a type Windows
+   *  does not take as one (the viewer offers the row only for those it does). */
+  setDesktopBackground: (path: string) => call<void>("set_desktop_background", { path }),
 
   /* image saves: begin (JSON) → chunk (raw body) ×N → commit, or abort.
    * The backend writes `<target>.taroting-part` and renames it on commit, checking

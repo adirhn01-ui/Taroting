@@ -7,6 +7,7 @@ mod debug;
 mod diagnostics;
 mod error;
 mod export;
+mod file_actions;
 mod fonts;
 mod hw;
 mod image_save;
@@ -476,6 +477,8 @@ fn main() {
             os::uninstall_app,
             os::close_ack,
             screen_pick::screen_pick_color,
+            file_actions::recycle_file,
+            file_actions::set_desktop_background,
             image_save::image_save_begin,
             image_save::image_save_chunk,
             image_save::image_save_commit,

@@ -1224,8 +1224,8 @@ export async function runViewerBlocks(ctx: ViewerCtx): Promise<void> {
       const prev = editorDev();
       const labels = await viewerMenu("Open as project");
       assert(
-        labels.join("|") === "Open as project|Show in folder",
-        `the viewer's menu holds [${labels.join(", ")}], expected exactly [Open as project, Show in folder]`,
+        labels.join("|") === "Copy file path|Open as project|Show in folder|Delete",
+        `the viewer's menu holds [${labels.join(", ")}], expected exactly [Copy file path, Open as project, Show in folder, Delete]`,
       );
       const session = await waitEditor(prev, "Open as project on clip2.mp4");
       tempPath = session.path;
@@ -2480,7 +2480,7 @@ export async function runViewerBlocks(ctx: ViewerCtx): Promise<void> {
         fromClick.join(" | ") === fromButton.join(" | "),
         `the right-click menu is [${fromClick.join(" | ")}], the … button's is [${fromButton.join(" | ")}]`,
       );
-      assert(fromClick.join(" | ") === "Open as project | Show in folder", `unexpected rows: [${fromClick.join(" | ")}]`);
+      assert(fromClick.join(" | ") === "Copy | Copy file path | Open as project | Show in folder | Set as desktop background | Delete", `unexpected rows: [${fromClick.join(" | ")}]`);
       assert(ev.defaultPrevented, "the right-click's default (the native menu) was not prevented");
       const host = $(".ctx-menu")!.getBoundingClientRect();
       assert(

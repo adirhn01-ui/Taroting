@@ -1,9 +1,11 @@
 // The folder viewer: one file at a time, arrows through its folder, no project.
 // Lazy route chunk, never prefetched; imports only main-chunk modules plus
-// ./loader, ./stepper, ./scrub, ./seek-pacer and ./scrub-copy (never anything under
-// src/editor/ — that would drag the editor chunk into this one). A PDF is
-// shown by ./pdf-mode, reached ONLY through import() on the first PDF: it
-// and pdf.js behind it are never part of this chunk.
+// ./loader, ./stepper, ./scrub, ./seek-pacer, ./scrub-copy and ./file-menu (never
+// anything under src/editor/ — that would drag the editor chunk into this
+// one). A PDF is shown by ./pdf-mode, reached ONLY through import() on the
+// first PDF: it and pdf.js behind it are never part of this chunk. The menu's
+// Copy and Delete rows likewise import ./copy-picture and ./recycle-dialog
+// only when picked.
 //
 // Zero work while idle. One <img> and one <video>, reused for every file and
 // emptied on every switch (the decoder and the Windows file handle go with the
@@ -17,7 +19,7 @@ import "./viewer.css";
 import { registerCloseTask } from "../core/app-close";
 import { fileExt, fileName, formatDuration } from "../core/format";
 import { describeError, ipc, mediaUrl, onJobEvents, revealInFolder, setWindowTitle } from "../core/ipc";
-import type { KeyframeIndex } from "../core/ipc";
+import type { KeyframeIndex, SiblingWindow } from "../core/ipc";
 import { createMonitorVolume } from "../core/monitor-volume";
 import type { MonitorVolumeState } from "../core/monitor-volume";
 import { navigate } from "../core/nav";
@@ -30,9 +32,12 @@ import { icon } from "../ui/icons";
 import { closeMenu, showMenu } from "../ui/menu";
 import type { MenuItem } from "../ui/menu";
 import { toast } from "../ui/toast";
+import { ROW_LABEL, fileRows } from "./file-menu";
+import type { FileRow } from "./file-menu";
 import { DIRECT_TIMEOUT_MS, createSourceLoader } from "./loader";
 import type { Damage, LoadState } from "./loader";
 import type { PdfMemory, PdfMode } from "./pdf-mode";
+import type { RecycleAsk } from "./recycle-dialog";
 import { bindScrub } from "./scrub";
 import { ScrubCopy } from "./scrub-copy";
 import type { ScrubCopySnapshot } from "./scrub-copy";
@@ -340,8 +345,12 @@ export function mountViewer(root: HTMLElement, path: string): ViewerHandle {
   let dwellTimer: number | undefined;
   /** When the last step was taken (performance.now()); see DWELL_MS.burst. */
   let lastStepAt = Number.NEGATIVE_INFINITY;
-  /** "Open as project" is running: user stepping and Back wait for it. */
+  /** "Open as project" or Delete is running: user stepping and Back wait for
+   *  it, and neither can start a second time. */
   let busy = false;
+  /** The Delete row's question while it is up: closed (as a cancel) when the
+   *  viewer moves to another file or goes away. */
+  let recycleAsk: RecycleAsk | null = null;
   /** The viewer is being left for the project "Open as project" made, whose
    *  exit comes back here: the folder order the backend holds must survive
    *  that round trip, so dispose() does not drop it. */
@@ -1384,6 +1393,9 @@ export function mountViewer(root: HTMLElement, path: string): ViewerHandle {
 
   function show(p: string): void {
     if (disposed) return;
+    // An Explorer open while Delete asks: the question was about the file
+    // being left, so it goes (as a cancel) with it.
+    recycleAsk?.cancel();
     gen++;
     cur = p;
     st = null;
@@ -1718,16 +1730,171 @@ export function mountViewer(root: HTMLElement, path: string): ViewerHandle {
     fsBtn.blur();
     toggleFs();
   });
-  /** The More menu's rows. ONE list for the button and for a right-click on
-   *  the stage, so the two can never offer different things. */
-  const moreItems = (): MenuItem[] => [
-    { label: "Open as project", disabled: busy, onSelect: openAsProject },
-    {
-      label: "Show in folder",
-      onSelect: () =>
-        void revealInFolder(cur).catch((e) => toast.error(`Couldn't show this file in its folder: ${describeError(e)}`)),
-    },
-  ];
+  /** Copy: the picture itself, as a PNG another app pastes as an image. The
+   *  clipboard write starts HERE, inside the click, with a promise for the
+   *  PNG: encoding first and writing after would lose the click's permission
+   *  and be refused. The encoder (./copy-picture) is fetched only now. */
+  function copyPicture(p: string): void {
+    const png = import("./copy-picture").then((mod) => mod.picturePng(p));
+    // Reported through write() below; this only keeps a failed encode from
+    // also surfacing as an unhandled rejection.
+    png.catch(() => {});
+    try {
+      navigator.clipboard.write([new ClipboardItem({ "image/png": png })]).then(
+        () => toast.info("Picture copied"),
+        () => toast.error("Couldn't copy the picture"),
+      );
+    } catch {
+      // No clipboard at all, or ClipboardItem refused the promise.
+      toast.error("Couldn't copy the picture");
+    }
+  }
+
+  /** Copy file path: the path exactly as it is, no quotes. No notice on
+   *  success, as the text Copy shows none. */
+  function copyPath(p: string): void {
+    let copied: Promise<void>;
+    try {
+      copied = navigator.clipboard.writeText(p);
+    } catch (e) {
+      copied = Promise.reject(e);
+    }
+    void copied.catch(() => toast.error("Couldn't copy the path"));
+  }
+
+  function setBackground(p: string): void {
+    void ipc.setDesktopBackground(p).then(
+      () => toast.info("Desktop background set"),
+      (e) => toast.error(`Couldn't set the desktop background: ${describeError(e)}`),
+    );
+  }
+
+  /** Let go of the shown file so nothing of ours holds it open (Explorer and
+   *  the Recycle Bin cannot move a file we still read): the dwell stops, the
+   *  <video> is emptied (playback, a scrub-copy job and the seek pacer go
+   *  with it), the picture's src is dropped and a PDF's document is closed.
+   *  The generation moves, so nothing the old load still reports paints. */
+  function letGo(): void {
+    gen++;
+    loadingPath = null;
+    shownState = null;
+    window.clearTimeout(dwellTimer);
+    dwellTimer = undefined;
+    releaseVideo();
+    releaseImg();
+    closePdf();
+    setStatus(null);
+    // The loader has no release of its own. A load of a path with no
+    // extension is the one that holds nothing: it drops every job the loader
+    // runs (canceled, a hand-off to the editor included) and fails at once,
+    // with no probe and no other call. What it reports is for a path that is
+    // not loadingPath, so none of it reaches the screen.
+    loader.load("");
+  }
+
+  /** Delete: ask, let go of the file, send it to the Recycle Bin, then show
+   *  the file a Right-arrow step would have shown (the previous one after the
+   *  last; Home after the only one). A busy action like openAsProject:
+   *  stepping and Back wait, a second one cannot start, and every await is
+   *  followed by the disposed / generation check. Not on the open chain: an
+   *  Explorer open must never queue behind a question the user has not
+   *  answered. It moves the generation instead, which closes the question
+   *  (show) or ends this flow at its next check. */
+  function deleteFile(target: string): void {
+    if (disposed || busy || target !== cur) return;
+    busy = true;
+    paintNav();
+    let myGen = gen;
+    const here = (): boolean => !disposed && myGen === gen;
+    let confirmed = false;
+    void (async () => {
+      const { askRecycle } = await import("./recycle-dialog");
+      if (!here()) return;
+      const ask = askRecycle(fileName(target));
+      recycleAsk = ask;
+      const yes = await ask.result;
+      if (recycleAsk === ask) recycleAsk = null;
+      if (!yes || !here()) return;
+      confirmed = true;
+      letGo();
+      myGen = gen;
+      try {
+        await ipc.recycleFile(target);
+      } catch (e) {
+        if (disposed) return;
+        toast.error(`Couldn't delete ${fileName(target)}: ${describeError(e)}`);
+        // Shown again as it was, unless an Explorer open moved on meanwhile.
+        if (myGen === gen) startLoad(target);
+        return;
+      }
+      if (!here()) return;
+      // Listed again in the order held for the folder: the deleted file is
+      // gone from it, and its slot (fromWindow keeps a vanished current at
+      // its insertion point) says which files were beside it.
+      const w = await ipc.listSiblings(target, WINDOW_RADIUS, false).catch(() => null);
+      if (!here()) return;
+      showAfterDelete(target, w);
+    })()
+      .catch((e) => {
+        // The dialog's chunk failed to load: nothing was let go yet.
+        if (!disposed && !confirmed) toast.error(`Couldn't delete ${fileName(target)}: ${describeError(e)}`);
+      })
+      .finally(() => {
+        busy = false;
+        if (!disposed) paintNav();
+      });
+  }
+
+  /** After `gone` went to the Recycle Bin: step to its neighbour in `w` (the
+   *  folder listed again), or, when that listing failed, in the window held
+   *  before. */
+  function showAfterDelete(gone: string, w: SiblingWindow | null): void {
+    const base = w !== null ? fromWindow(gone, w) : st !== null && st.list[st.pos] === gone ? st : null;
+    const list = base === null ? [] : base.list.filter((_, i) => i !== base.pos);
+    if (base === null || list.length === 0) {
+      navigate({ view: "home" });
+      return;
+    }
+    // Removing the file moved Right-arrow's file into its slot.
+    const pos = base.pos < list.length ? base.pos : base.pos - 1;
+    const n: StepState = {
+      list,
+      pos,
+      // A fresh listing does not count the deleted file; the held window did.
+      total: w !== null ? base.total : Math.max(0, base.total - 1),
+      // Files before the slot keep their numbers, so list[0] does too.
+      firstIndex: base.firstIndex,
+      family: base.family,
+    };
+    // Listings still in flight were taken with the deleted file in them.
+    listGen++;
+    listBusy = false;
+    listQueued = null;
+    pendingDir = null;
+    listFailed = false;
+    goTo(n, pos === base.pos ? 1 : -1, false);
+  }
+
+  /** The More menu's rows (which ones: ./file-menu). ONE list for the button
+   *  and for a right-click on the stage, so the two can never offer
+   *  different things. Each row acts on the file it was offered for. */
+  const moreItems = (): MenuItem[] => {
+    const p = cur;
+    const act: Record<FileRow, () => void> = {
+      copy: () => copyPicture(p),
+      copyPath: () => copyPath(p),
+      openAsProject,
+      showInFolder: () =>
+        void revealInFolder(p).catch((e) => toast.error(`Couldn't show this file in its folder: ${describeError(e)}`)),
+      background: () => setBackground(p),
+      delete: () => deleteFile(p),
+    };
+    return fileRows(p).map((row): MenuItem => {
+      const item: MenuItem = { label: ROW_LABEL[row], onSelect: act[row] };
+      if (row === "openAsProject" || row === "delete") item.disabled = busy;
+      return item;
+    });
+  };
   moreBtn.addEventListener("click", () => {
     const r = moreBtn.getBoundingClientRect();
     showMenu(r.left, r.bottom + 4, moreItems());
@@ -1949,6 +2116,7 @@ export function mountViewer(root: HTMLElement, path: string): ViewerHandle {
       if (disposed) return;
       disposed = true;
       closeMenu();
+      recycleAsk?.cancel();
       keys.detach();
       window.removeEventListener("keydown", onPdfShiftSpace);
       unSettings();

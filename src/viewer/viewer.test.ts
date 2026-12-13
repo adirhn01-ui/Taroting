@@ -35,6 +35,12 @@ const m = vi.hoisted(() => ({
   openMedia: vi.fn(),
   toastInfo: vi.fn(),
   toastError: vi.fn(),
+  recycleFile: vi.fn(),
+  setDesktopBackground: vi.fn(),
+  /** The Delete row's questions, in order: the name asked about, and the
+   *  test's answer (true: Move to Recycle Bin). */
+  asks: [] as { name: string; answer: (yes: boolean) => void; canceled: boolean }[],
+  picturePng: vi.fn(),
   fsRequest: vi.fn(),
   /** ./pdf-mode was imported (its factory ran): the lazy chunk was fetched. */
   pdfImported: false,
@@ -76,6 +82,8 @@ vi.mock("../core/ipc", async (importOriginal) => {
       keyframeTimes: m.keyframeTimes,
       planScrub: m.planScrub,
       cancelJob: m.cancelJob,
+      recycleFile: m.recycleFile,
+      setDesktopBackground: m.setDesktopBackground,
     },
     onJobEvents: async (h: (typeof m.jobHandlers)[number]) => {
       m.jobHandlers.push(h);
@@ -125,6 +133,22 @@ vi.mock("../core/shortcuts", async (importOriginal) => ({
     detach(): void {}
   },
 }));
+vi.mock("./recycle-dialog", () => ({
+  askRecycle: (name: string) => {
+    let answer!: (yes: boolean) => void;
+    const result = new Promise<boolean>((r) => (answer = r));
+    const ask = { name, answer, canceled: false };
+    m.asks.push(ask);
+    return {
+      result,
+      cancel: () => {
+        ask.canceled = true;
+        answer(false);
+      },
+    };
+  },
+}));
+vi.mock("./copy-picture", () => ({ picturePng: (p: string) => m.picturePng(p) }));
 vi.mock("../core/app-close", () => ({ registerCloseTask: () => () => {} }));
 vi.mock("../ui/menu", () => ({
   showMenu: (x: number, y: number, items: { label: string; onSelect: () => void }[]) => {
@@ -285,6 +309,10 @@ beforeEach(() => {
   m.navigate.mockReset();
   m.toastInfo.mockReset();
   m.toastError.mockReset();
+  m.recycleFile.mockReset().mockResolvedValue(undefined);
+  m.setDesktopBackground.mockReset().mockResolvedValue(undefined);
+  m.asks = [];
+  m.picturePng.mockReset();
   m.fsRequest.mockReset();
   m.pdfMounts = [];
   m.pdfMode = {
@@ -502,7 +530,7 @@ describe("a right-click on the stage", () => {
     const root = mount(`${F2}a.mp4`);
     root.querySelector("#vw-more").fire("click");
     const fromButton = labels();
-    expect(fromButton).toEqual(["Open as project", "Show in folder"]);
+    expect(fromButton).toEqual(["Copy file path", "Open as project", "Show in folder", "Delete"]);
     m.menu = [];
     // x and y differ, so a swapped pair cannot pass.
     const e = rightClick(321, 87);
@@ -551,7 +579,7 @@ describe("a right-click on the stage", () => {
     let picked = "  two words ";
     (window as unknown as { getSelection: () => unknown }).getSelection = () => ({ anchorNode: node, toString: () => picked });
     stage.fire("contextmenu", rightClick(40, 50));
-    expect(labels()).toEqual(["Copy", "Open as project", "Show in folder"]);
+    expect(labels()).toEqual(["Copy", "Copy file path", "Open as project", "Show in folder", "Delete"]);
     // The selection changing after the click does not change what is copied.
     picked = "something else";
     m.menu[0]!.onSelect();
@@ -568,10 +596,10 @@ describe("a right-click on the stage", () => {
     const w = window as unknown as { getSelection: () => unknown };
     w.getSelection = () => ({ anchorNode: {}, toString: () => "text in the top bar" });
     stage.fire("contextmenu", rightClick(1, 2));
-    expect(labels()).toEqual(["Open as project", "Show in folder"]);
+    expect(labels()).toEqual(["Copy file path", "Open as project", "Show in folder", "Delete"]);
     w.getSelection = () => ({ anchorNode: inside, toString: () => "   " });
     stage.fire("contextmenu", rightClick(1, 2));
-    expect(labels()).toEqual(["Open as project", "Show in folder"]);
+    expect(labels()).toEqual(["Copy file path", "Open as project", "Show in folder", "Delete"]);
   });
 
   it("says so when the text could not be copied", async () => {
@@ -2169,5 +2197,296 @@ describe("a PDF", () => {
     expect(lines.length).toBeGreaterThan(0);
     for (const line of lines) expect(line).toMatch(/^import type /);
     expect(src).toContain('import("./pdf-mode")');
+  });
+});
+
+/* ---------------- the More menu's file rows ---------------- */
+
+describe("the More menu's file rows", () => {
+  const P = "E:\\pics\\";
+  /** Lets the lazily imported modules (mocked here) and every await settle. */
+  async function settle(): Promise<void> {
+    for (let i = 0; i < 3; i++) {
+      await flush();
+      await new Promise((r) => setTimeout(r, 0));
+    }
+  }
+  function pick(root: FakeEl, label: string): void {
+    root.querySelector("#vw-more").fire("click");
+    const row = m.menu.find((i) => i.label === label);
+    if (!row) throw new Error(`no "${label}" row in [${m.menu.map((i) => i.label).join(", ")}]`);
+    row.onSelect();
+  }
+  /** A viewer on `cur` in a folder listed as before / after (indexes known). */
+  async function inFolder(cur: string, before: string[], after: string[]): Promise<FakeEl> {
+    const root = mount(cur);
+    calls[0]!.resolve({ before, after, index: before.length + 1, total: before.length + after.length + 1, family: "visual" });
+    await flush();
+    return root;
+  }
+  /** The listing taken after the delete, around the file that is gone. */
+  function relist(before: string[], after: string[]): void {
+    const c = calls[calls.length - 1]!;
+    c.resolve({ before, after, index: null, total: before.length + after.length, family: "visual" });
+  }
+
+  it("lists a picture's rows from the button and the right-click alike", () => {
+    const root = mount(`${P}a.png`);
+    root.querySelector("#vw-more").fire("click");
+    const want = ["Copy", "Copy file path", "Open as project", "Show in folder", "Set as desktop background", "Delete"];
+    expect(m.menu.map((i) => i.label)).toEqual(want);
+    m.menu = [];
+    root.querySelector("#vw-stage").fire("contextmenu", { clientX: 3, clientY: 4, target: {}, defaultPrevented: false, preventDefault: () => {} });
+    expect(m.menu.map((i) => i.label)).toEqual(want);
+  });
+
+  it("Copy file path copies the path exactly, and says nothing on success", async () => {
+    const root = mount(`${P}two words.png`);
+    const writeText = vi.fn(() => Promise.resolve());
+    vi.stubGlobal("navigator", { clipboard: { writeText } });
+    pick(root, "Copy file path");
+    await flush();
+    expect(writeText).toHaveBeenCalledWith(`${P}two words.png`);
+    expect(m.toastError).not.toHaveBeenCalled();
+    expect(m.toastInfo).not.toHaveBeenCalled();
+  });
+
+  it("Copy file path says so when the clipboard refuses", async () => {
+    const root = mount(`${P}a.mp4`);
+    vi.stubGlobal("navigator", { clipboard: { writeText: () => Promise.reject(new Error("denied")) } });
+    pick(root, "Copy file path");
+    await flush();
+    expect(m.toastError).toHaveBeenCalledWith("Couldn't copy the path");
+  });
+
+  describe("Copy (the picture)", () => {
+    let items: { types: Record<string, unknown> }[];
+    let write: ReturnType<typeof vi.fn>;
+    beforeEach(() => {
+      items = [];
+      vi.stubGlobal(
+        "ClipboardItem",
+        class {
+          constructor(public types: Record<string, unknown>) {
+            items.push(this);
+          }
+        },
+      );
+      // Takes the item the way the engine does: waits for the promised PNG.
+      write = vi.fn(async (list: { types: Record<string, unknown> }[]) => {
+        await list[0]!.types["image/png"];
+      });
+      vi.stubGlobal("navigator", { clipboard: { write } });
+    });
+
+    it("starts the write inside the click, with a promise for the PNG", async () => {
+      const root = mount(`${P}a.png`);
+      const png = new Blob(["png"]);
+      m.picturePng.mockResolvedValue(png);
+      pick(root, "Copy");
+      // No await yet: the write must already have started.
+      expect(write).toHaveBeenCalledTimes(1);
+      expect(items[0]!.types["image/png"]).toBeInstanceOf(Promise);
+      await settle();
+      expect(m.picturePng).toHaveBeenCalledWith(`${P}a.png`);
+      await expect(items[0]!.types["image/png"]).resolves.toBe(png);
+      expect(m.toastInfo).toHaveBeenCalledWith("Picture copied");
+      expect(m.toastError).not.toHaveBeenCalled();
+    });
+
+    it("says so when the picture could not be made", async () => {
+      const root = mount(`${P}a.png`);
+      m.picturePng.mockRejectedValue(new Error("unreadable"));
+      pick(root, "Copy");
+      await settle();
+      expect(m.toastError).toHaveBeenCalledWith("Couldn't copy the picture");
+      expect(m.toastInfo).not.toHaveBeenCalled();
+    });
+  });
+
+  it("Set as desktop background sends the file and says what happened", async () => {
+    const root = mount(`${P}a.jpg`);
+    pick(root, "Set as desktop background");
+    await flush();
+    expect(m.setDesktopBackground).toHaveBeenCalledWith(`${P}a.jpg`);
+    expect(m.toastInfo).toHaveBeenCalledWith("Desktop background set");
+    m.setDesktopBackground.mockRejectedValueOnce(new Error("Windows said no"));
+    pick(root, "Set as desktop background");
+    await flush();
+    expect(m.toastError).toHaveBeenCalledWith("Couldn't set the desktop background: Windows said no");
+  });
+
+  describe("Delete", () => {
+    const [A, B, C] = [`${P}001.jpg`, `${P}002.jpg`, `${P}003.jpg`];
+
+    it("asks about the file by name, lets go of it, recycles it and shows the next one", async () => {
+      const root = await inFolder(B, [A], [C]);
+      m.load.mockClear();
+      pick(root, "Delete");
+      await settle();
+      expect(m.asks.map((a) => a.name)).toEqual(["002.jpg"]);
+      expect(m.recycleFile).not.toHaveBeenCalled();
+      m.asks[0]!.answer(true);
+      await settle();
+      // Let go of BEFORE the command: the loader drops its jobs first.
+      expect(m.load).toHaveBeenNthCalledWith(1, "");
+      expect(m.recycleFile).toHaveBeenCalledWith(B);
+      expect(m.load.mock.invocationCallOrder[0]!).toBeLessThan(m.recycleFile.mock.invocationCallOrder[0]!);
+      // The folder is listed again around the file that is gone.
+      expect(m.listSiblings).toHaveBeenLastCalledWith(B, WINDOW_RADIUS, false);
+      relist([A], [C]);
+      await settle();
+      expect(views[0]!.current()).toBe(C);
+      expect(m.load).toHaveBeenLastCalledWith(C);
+      expect(m.toastError).not.toHaveBeenCalled();
+      // The arrows no longer reach it: ← from 003 is 001.
+      relist([A], []);
+      await settle();
+      m.keys.get("prevFile")!({ repeat: false });
+      expect(views[0]!.current()).toBe(A);
+    });
+
+    it("shows the previous file after deleting the last one", async () => {
+      const root = await inFolder(C, [A, B], []);
+      pick(root, "Delete");
+      await settle();
+      m.asks[0]!.answer(true);
+      await settle();
+      relist([A, B], []);
+      await settle();
+      expect(views[0]!.current()).toBe(B);
+      expect(m.navigate).not.toHaveBeenCalled();
+    });
+
+    it("leaves the viewer as Back does after deleting the only file", async () => {
+      const root = await inFolder(B, [], []);
+      pick(root, "Delete");
+      await settle();
+      m.asks[0]!.answer(true);
+      await settle();
+      relist([], []);
+      await settle();
+      expect(m.navigate).toHaveBeenCalledWith({ view: "home" });
+    });
+
+    it("says why when the file could not be recycled, and shows it again", async () => {
+      const root = await inFolder(B, [A], [C]);
+      m.recycleFile.mockRejectedValueOnce(new Error("it is open in another program"));
+      m.load.mockClear();
+      pick(root, "Delete");
+      await settle();
+      m.asks[0]!.answer(true);
+      await settle();
+      expect(m.toastError).toHaveBeenCalledWith("Couldn't delete 002.jpg: it is open in another program");
+      expect(m.load.mock.calls.map((c) => c[0])).toEqual(["", B]);
+      expect(views[0]!.current()).toBe(B);
+      // Not busy any more: the arrows step again.
+      m.keys.get("nextFile")!({ repeat: false });
+      expect(views[0]!.current()).toBe(C);
+    });
+
+    it("does nothing when the question is cancelled", async () => {
+      const root = await inFolder(B, [A], [C]);
+      m.load.mockClear();
+      pick(root, "Delete");
+      await settle();
+      m.asks[0]!.answer(false);
+      await settle();
+      expect(m.recycleFile).not.toHaveBeenCalled();
+      expect(m.load).not.toHaveBeenCalled();
+      expect(views[0]!.current()).toBe(B);
+    });
+
+    it("waits: no second Delete, no step and no Back while one runs", async () => {
+      const root = await inFolder(B, [A], [C]);
+      pick(root, "Delete");
+      await settle();
+      root.querySelector("#vw-more").fire("click");
+      const row = m.menu.find((i) => i.label === "Delete")! as { disabled?: boolean; onSelect(): void };
+      expect(row.disabled).toBe(true);
+      row.onSelect();
+      m.keys.get("nextFile")!({ repeat: false });
+      m.keys.get("goHome")!({ repeat: false });
+      await settle();
+      expect(m.asks).toHaveLength(1);
+      expect(views[0]!.current()).toBe(B);
+      expect(m.navigate).not.toHaveBeenCalled();
+    });
+
+    it("closes the question and deletes nothing when the viewer goes away", async () => {
+      const root = await inFolder(B, [A], [C]);
+      pick(root, "Delete");
+      await settle();
+      unmount();
+      await settle();
+      expect(m.asks[0]!.canceled).toBe(true);
+      expect(m.recycleFile).not.toHaveBeenCalled();
+    });
+
+    it("closes the question when Explorer opens another file", async () => {
+      const root = await inFolder(B, [A], [C]);
+      pick(root, "Delete");
+      await settle();
+      views[0]!.show(`${P}other.png`);
+      await settle();
+      expect(m.asks[0]!.canceled).toBe(true);
+      expect(m.recycleFile).not.toHaveBeenCalled();
+      expect(views[0]!.current()).toBe(`${P}other.png`);
+    });
+
+    it("does nothing after the command when the viewer went away meanwhile", async () => {
+      const root = await inFolder(B, [A], [C]);
+      let done!: () => void;
+      m.recycleFile.mockReturnValueOnce(new Promise<void>((r) => (done = r)));
+      pick(root, "Delete");
+      await settle();
+      m.asks[0]!.answer(true);
+      await settle();
+      const listed = m.listSiblings.mock.calls.length;
+      unmount();
+      m.load.mockClear();
+      done();
+      await settle();
+      expect(m.listSiblings).toHaveBeenCalledTimes(listed);
+      expect(m.load).not.toHaveBeenCalled();
+      expect(m.navigate).not.toHaveBeenCalled();
+      expect(m.toastError).not.toHaveBeenCalled();
+    });
+
+    it("empties the <video> before the command", async () => {
+      const V = "F:\\clips\\";
+      const root = mount(`${V}a.mp4`);
+      calls[0]!.resolve({ before: [], after: [`${V}b.mp4`], index: 1, total: 2, family: "visual" });
+      await flush();
+      m.onState!(`${V}a.mp4`, { state: "ready", element: "video", url: "asset://localhost/a.mp4", kind: "video", tryingDirect: false });
+      const video = root.querySelector("#vw-video") as unknown as { getAttribute(k: string): string | null };
+      expect(video.getAttribute("src")).toBe("asset://localhost/a.mp4");
+      let srcAtCommand: string | null = "unset";
+      m.recycleFile.mockImplementationOnce(async () => {
+        srcAtCommand = video.getAttribute("src");
+      });
+      pick(root, "Delete");
+      await settle();
+      m.asks[0]!.answer(true);
+      await settle();
+      expect(m.recycleFile).toHaveBeenCalledWith(`${V}a.mp4`);
+      expect(srcAtCommand).toBeNull();
+    });
+
+    it("closes a PDF's document before the command", async () => {
+      const D = "F:\\docs\\";
+      const root = mount(`${D}a.pdf`);
+      calls[0]!.resolve({ before: [], after: [`${D}b.pdf`], index: 1, total: 2, family: "document" });
+      await flush();
+      m.onState!(`${D}a.pdf`, { state: "document" });
+      await settle();
+      expect(m.pdfMode!.open).toHaveBeenCalled();
+      pick(root, "Delete");
+      await settle();
+      m.asks[0]!.answer(true);
+      await settle();
+      expect(m.pdfMode!.dispose).toHaveBeenCalled();
+      expect(m.pdfMode!.dispose.mock.invocationCallOrder[0]!).toBeLessThan(m.recycleFile.mock.invocationCallOrder[0]!);
+    });
   });
 });
