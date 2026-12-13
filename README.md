@@ -23,7 +23,7 @@ Taroting launches in a fraction of a second, stays out of your way, and does the
 - Snap-to-cut, frame stepping, and playhead seeking that keeps the picture moving over heavy MP4 and MOV recordings
 - Resizable timeline panel — drag the divider above the transport; the height persists
 - A recording with a damaged start plays at once and is repaired in the background; your file is never changed
-- Unlimited undo/redo, autosave, and portable `.trt` project files (plain JSON — your original media is never modified)
+- Unlimited undo/redo, autosave, and portable `.trt` project files (plain JSON — your original media is never modified unless you choose **Replace the original** when exporting)
 - Home screen project management: rename, duplicate, delete, multi-select, sort
 
 **Layers, keyframes, and markers**
@@ -61,6 +61,7 @@ Taroting launches in a fraction of a second, stays out of your way, and does the
 - One Brush with Pen, Pencil and Marker presets (pressure and smoothing under **More**), sized in picture pixels at every zoom, with a circle on the cursor that shows the true size
 - An eraser that removes whole strokes or rubs out part of one; lines, boxes, ellipses and arrows, with dashed lines, a fill for boxes and ellipses, and rounded corners for boxes; a ruler to draw along
 - A Text tool: click and type on the canvas, and style any part of the text
+- **Cut out** lifts part of a photo in the same four shapes as in PDFs, without erasing anything; pieces are kept under **Elements** to place again
 - Exposure, brightness, contrast, highlights, shadows, saturation, hue, warmth and tint, previewed live
 - Layers of photos, drawings, text and solid colour — move, scale, rotate, flip, crop and fade each one
 - The canvas has its own controls: crop, resize, rotate, flip, and a transparent, white, black or chosen-colour background
@@ -69,7 +70,7 @@ Taroting launches in a fraction of a second, stays out of your way, and does the
 **PDFs**
 - Read them in the viewer: page thumbnails, zoom, Find (`Ctrl+F`), selectable text, and a password prompt for protected files; web links are shown, never opened
 - PDF projects (**New project → PDF project**, or open PDFs and pictures together): highlight text, draw with the same Brush, add shapes, text boxes (right-to-left included), whiteout, pictures and saved signatures, with opacity on every mark except whiteout
-- **Cut out** lifts part of a page so you can move it, resize it, squish it or copy it to another page; the spot it leaves is filled in the page's own colour
+- **Cut out** lifts part of a page (a rectangle, an ellipse, a freehand lasso or a polygon) so you can move it, resize it, squish it or copy it to another page; the spot it leaves is filled in the page's own colour, and every piece is kept under **Elements** to place again
 - Fill in the PDF's own form fields; reorder, rotate, duplicate, delete and insert pages — blank pages, pictures, or chosen pages from another PDF
 - Export a new PDF of all pages or a list such as `1, 3, 5-8`, with marks kept as annotations or drawn into the page, or export pages as PNG or JPEG pictures; the original file is never touched
 
@@ -77,6 +78,8 @@ Taroting launches in a fraction of a second, stays out of your way, and does the
 - `.trt` files open on double-click, straight into the project
 - Videos, photos, music and PDFs gain **Open with → Taroting** in Explorer's right-click menu, and Taroting is listed in Windows Settings → Apps → Default apps. **Taroting never changes which app opens your files unless you choose it** there yourself — double-clicking a video, photo, song or PDF keeps opening whatever it opened before
 - A file opened with Taroting shows in the viewer or, if you prefer, opens straight into a temporary project — choose in Settings
+- Right-click a file in the viewer to copy the picture or its path, set it as the desktop background, or move it to the Recycle Bin
+- A video opened on its own can be exported over the original (**Replace the original**); the original goes to the Recycle Bin, and nothing is replaced until the new video is complete
 - Single-instance: opening a file focuses the already-running app
 - Bin-first import — dropped media lands in the bin, then drag to the timeline or double-click to place at the playhead
 - Right-click menus on clips, media, and home-screen project cards
