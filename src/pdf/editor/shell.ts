@@ -1120,7 +1120,8 @@ function mount(
     if (panCode !== null && (e.code ?? e.key) === panCode) endPan();
   };
   const onPanDown = (e: PointerEvent): void => {
-    if (panCode === null || e.button !== 0) return;
+    // not on the strip's own scrollbar: that press drags the bar
+    if (panCode === null || e.button !== 0 || !view.inView(e.clientX, e.clientY)) return;
     e.preventDefault();
     e.stopPropagation();
     drag = { id: e.pointerId, x: e.clientX, y: e.clientY, left: view.el.scrollLeft, top: view.el.scrollTop };

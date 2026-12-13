@@ -69,6 +69,38 @@ describe("pdf.js page memory", () => {
   });
 });
 
+describe("a point on the strip's own scrollbar", () => {
+  it("is not in view and not on a page, though the page continues behind it; a point just inside is", async () => {
+    const doc = fakeDoc(3);
+    const { view, el, rendered } = mount();
+    // the strip at 100,50 on screen: a client box of 800 x 600, and past it
+    // on the right and below, 10 px of scrollbar inside the same element
+    const box = el as unknown as { clientLeft: number; clientTop: number; getBoundingClientRect: () => unknown };
+    box.clientLeft = 0;
+    box.clientTop = 0;
+    box.getBoundingClientRect = () => ({ left: 100, top: 50, right: 910, bottom: 660, width: 810, height: 610, x: 100, y: 50 });
+    view.setPages(pagesOf(doc));
+    await until(() => rendered.has("p0"));
+    // a column that crosses the first page: found from a point well inside
+    const mid = view.pageToClient("p0", 10, 10)!;
+    expect(view.inView(mid.x, mid.y)).toBe(true);
+    expect(view.clientToPage(mid.x, mid.y)?.key).toBe("p0");
+    // the last pixel row of the client box, then the first row of the bar
+    expect(view.inView(mid.x, 50 + 599)).toBe(true);
+    expect(view.clientToPage(mid.x, 50 + 599)).not.toBeNull();
+    expect(view.inView(mid.x, 50 + 600)).toBe(false);
+    expect(view.clientToPage(mid.x, 50 + 600)).toBeNull();
+    // the same question of a given page still answers there: a drag that
+    // leaves the box keeps its page
+    expect(view.clientToPageOf("p0", mid.x, 50 + 600)).not.toBeNull();
+    // the vertical bar, and a point left of the box
+    expect(view.inView(100 + 800, mid.y)).toBe(false);
+    expect(view.clientToPage(100 + 800, mid.y)).toBeNull();
+    expect(view.inView(99, mid.y)).toBe(false);
+    view.dispose();
+  });
+});
+
 describe("links", () => {
   it("a middle click on an internal link does nothing (no new window)", async () => {
     const doc = fakeDoc(2, { annots: (i) => (i === 0 ? [{ id: "9R", subtype: "Link" }] : []) });

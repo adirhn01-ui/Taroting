@@ -373,6 +373,10 @@ export function mountMarkTools(ctx: PdfEditorCtx, layer: MarkLayer, panel?: HTML
   const onDown = (e: PointerEvent): void => {
     if (disposed) return;
     palm.note(e.pointerType, now());
+    // A press on the strip's own scrollbar is the scrollbar's. Its target is
+    // the strip (the element this listens on), so without this every tool
+    // took it: the Brush drew while the bar was dragged, Text placed a box.
+    if (!view.inView(e.clientX, e.clientY)) return;
     // defaultPrevented: someone ahead of us took this press (the shell's
     // hold-to-pan listens in the capture phase on the same element)
     if (ctx.mode.get() === "forms" || e.button !== 0 || gesture || e.defaultPrevented) return;

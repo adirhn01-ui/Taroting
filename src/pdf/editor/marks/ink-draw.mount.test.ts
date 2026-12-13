@@ -350,3 +350,59 @@ describe("the size circle", () => {
     expect([ring(), circle().hidden]).toEqual([false, true]);
   });
 });
+
+describe("a press on the page strip's own scrollbar", () => {
+  // The bar under the pages: every client point from y 500 down. A press on
+  // it has the STRIP as its target, and the page continues behind it, so the
+  // page maths alone would call it a press on page P1.
+  const onBar = (_x: number, y: number): boolean => y >= 500;
+
+  it("draws nothing with the Brush and takes no pointer; ten pixels higher it draws", async () => {
+    await mount();
+    await set({ tool: "pen" });
+    kit.view.bar = onBar;
+    const strip = kit.view.el as FakeElement;
+    const down = kit.pointer("pointerdown", 200, 505, {}, strip);
+    kit.pointer("pointermove", 320, 300, {}, strip);
+    kit.pointer("pointerup", 320, 300, {}, strip);
+    expect(marks()).toEqual([]);
+    expect(down.defaultPrevented).toBe(false);
+    expect(strip.captured.size).toBe(0);
+    expect(kit.session.steps).toBe(0);
+
+    drag([
+      [200, 495],
+      [320, 300],
+      [340, 280],
+    ]);
+    expect(marks().map((m) => m.t)).toEqual(["ink"]);
+  });
+
+  it("places no text box with Text; ten pixels higher it does", async () => {
+    await mount();
+    await set({ tool: "text" });
+    kit.view.bar = onBar;
+    const strip = kit.view.el as FakeElement;
+    const live = (): unknown => kit.view.overlay("P1")!.querySelector(".pdfmk-text-edit");
+    kit.pointer("pointerdown", 200, 505, {}, strip);
+    expect(live()).toBeNull();
+    kit.pointer("pointerdown", 200, 495);
+    expect(live()).not.toBeNull();
+  });
+
+  it("leaves a text box that is being typed in open; a press on the page beside it closes it into a mark", async () => {
+    await mount();
+    await set({ tool: "text" });
+    kit.view.bar = onBar;
+    const strip = kit.view.el as FakeElement;
+    const live = (): FakeElement | null => kit.view.overlay("P1")!.querySelector(".pdfmk-text-edit") as unknown as FakeElement | null;
+    kit.pointer("pointerdown", 200, 300);
+    live()!.textContent = "Kept";
+    kit.pointer("pointerdown", 420, 505, {}, strip);
+    expect(live()).not.toBeNull();
+    expect(marks()).toEqual([]);
+    // the control: the same press ten pixels higher is a click away
+    kit.pointer("pointerdown", 420, 495);
+    expect(marks().map((m) => (m.t === "text" ? m.text : m.t))).toEqual(["Kept"]);
+  });
+});

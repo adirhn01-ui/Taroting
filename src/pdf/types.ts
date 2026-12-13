@@ -142,7 +142,13 @@ export interface PdfView {
   overlay(key: string): HTMLElement | null;
   /** page space → client px (accounts for rotation, zoom and scroll) */
   pageToClient(key: string, x: number, y: number): { x: number; y: number } | null;
-  /** client px → page space of the page under the point, or null (gap/outside) */
+  /** Whether a client point is where the pages show: inside the strip's
+   *  client box. False on its scrollbars, on the room kept for one, on its
+   *  border and beyond it. */
+  inView(clientX: number, clientY: number): boolean;
+  /** client px → page space of the page under the point, or null (a gap, or
+   *  a point that is not `inView`: the page that continues behind a scrollbar
+   *  or a panel is not under the pointer) */
   clientToPage(clientX: number, clientY: number): PagePoint | null;
   /** client px → page space of a GIVEN page (may fall outside it: drags) */
   clientToPageOf(key: string, clientX: number, clientY: number): { x: number; y: number } | null;

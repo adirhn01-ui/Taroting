@@ -167,6 +167,15 @@ export function createPdfView(opts: PdfViewOptions): PdfViewExt {
     return { x: clientX - r.left - el.clientLeft + el.scrollLeft, y: clientY - r.top - el.clientTop + el.scrollTop };
   }
 
+  /** Whether a client point is inside the client box: where pages show, so
+   *  not on a scrollbar, the gutter kept for one, the border, or outside. */
+  function inView(clientX: number, clientY: number): boolean {
+    const r = el.getBoundingClientRect();
+    const x = clientX - r.left - el.clientLeft;
+    const y = clientY - r.top - el.clientTop;
+    return x >= 0 && y >= 0 && x < el.clientWidth && y < el.clientHeight;
+  }
+
   /** The page point under a viewport offset (centre by default) — what a
    *  re-layout keeps still. */
   function captureAnchor(offX?: number, offY?: number): { slot: number; x: number; y: number; offX: number; offY: number } | null {
@@ -872,7 +881,13 @@ export function createPdfView(opts: PdfViewOptions): PdfViewExt {
       return { x: c.x - el.scrollLeft + r.left + el.clientLeft, y: c.y - el.scrollTop + r.top + el.clientTop };
     },
 
+    inView,
+
     clientToPage(clientX, clientY): PagePoint | null {
+      // The content maths below answers for ANY point: one on the strip's own
+      // scrollbar still falls on the page that continues behind it, and a
+      // press there drew a line while the bar was being dragged.
+      if (!inView(clientX, clientY)) return null;
       const c = toContent(clientX, clientY);
       const i = M.slotAtPoint(L, c.x, c.y);
       if (i < 0) return null;

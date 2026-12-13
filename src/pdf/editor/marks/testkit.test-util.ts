@@ -135,7 +135,13 @@ export class FakeView implements PdfView {
     const z = this.state.get().zoom;
     return { x: x * z, y: y * z + this.top(key) * z };
   }
+  /** a test's stand-in for the strip's scrollbars: client points it claims */
+  bar: (cx: number, cy: number) => boolean = () => false;
+  inView(cx: number, cy: number): boolean {
+    return !this.bar(cx, cy);
+  }
   clientToPage(cx: number, cy: number) {
+    if (!this.inView(cx, cy)) return null;
     const z = this.state.get().zoom;
     const i = Math.floor(cy / z / PAGE_H);
     const key = this.keys[i];

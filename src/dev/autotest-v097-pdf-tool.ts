@@ -672,6 +672,86 @@ export async function runBlocks(ctx: Wave1Ctx): Promise<void> {
       }
     });
 
+    await test("pdf-scrollbar-press-draws-nothing", async () => {
+      const t0 = performance.now();
+      const o = await shared();
+      const { d } = o;
+      const key = o.pages[0]!;
+      const el = d.view.el;
+      const start = steps(d.session);
+      const before = d.view.state.get();
+      try {
+        // Zoomed until the page is wider than the strip, so the bar under the
+        // pages exists, and scrolled so page 1 runs behind it.
+        d.view.setZoom(Math.max(before.zoom * 2.5, 2.2));
+        await until(() => el.scrollWidth > el.clientWidth + 40, 3_000, () => `a page wider than the strip (content ${el.scrollWidth}, box ${el.clientWidth})`);
+        el.scrollTop = 120;
+        el.scrollLeft = Math.round((el.scrollWidth - el.clientWidth) / 2);
+        await frames(3);
+        const r = el.getBoundingClientRect();
+        const boxBottom = r.top + el.clientTop + el.clientHeight;
+        const barHeight = r.bottom - boxBottom;
+        assert(barHeight >= 6, `the strip shows no bar under the pages (${barHeight} px below its client box)`);
+        const x = Math.round(r.left + el.clientLeft + el.clientWidth / 2);
+        const onBar: Pt = { x, y: boxBottom + barHeight / 2 };
+        const onPage: Pt = { x, y: boxBottom - 10 };
+        // what a real press would meet: the strip itself on the bar, and page
+        // 1 both just above it and (by the page maths) behind it
+        const under = document.elementFromPoint(onBar.x, onBar.y);
+        assert(under === el, `the point on the bar is ${describeEl(under)}, not the strip`);
+        assert(d.view.clientToPage(onPage.x, onPage.y)?.key === key, "page 1 is not just above the bar");
+        const behind = d.view.clientToPageOf(key, onBar.x, onBar.y);
+        const above = d.view.clientToPageOf(key, onPage.x, onPage.y);
+        assert(!!behind && !!above && behind.y > above.y && behind.y < 700, `page 1 does not run behind the bar (${JSON.stringify(behind)})`);
+        assert(!d.view.inView(onBar.x, onBar.y) && d.view.clientToPage(onBar.x, onBar.y) === null, "the view calls the bar a place where pages show");
+
+        d.ctx.tools.update((s) => ({ ...s, tool: "pen" }));
+        await frames(2);
+        const count = marksOf(d, key).length;
+        const drag = async (from: Pt): Promise<boolean> => {
+          const down = new PointerEvent("pointerdown", {
+            bubbles: true,
+            cancelable: true,
+            composed: true,
+            clientX: from.x,
+            clientY: from.y,
+            button: 0,
+            buttons: 1,
+            pointerId: 1,
+            pointerType: "mouse",
+            isPrimary: true,
+          });
+          (document.elementFromPoint(from.x, from.y) ?? el).dispatchEvent(down);
+          for (const c of line({ x: from.x + 20, y: from.y - 40 }, { x: from.x + 140, y: from.y - 200 }, 6)) {
+            sendPointer(d.view, "pointermove", c, 1);
+            await frames(1);
+          }
+          sendPointer(d.view, "pointerup", { x: from.x + 140, y: from.y - 200 }, 0);
+          await frames(2);
+          return down.defaultPrevented;
+        };
+        // the press on the bar, then a drag up over the page, as in the report
+        const took = await drag(onBar);
+        assert(!took, "the tools took the press on the bar");
+        assert(marksOf(d, key).length === count, `a press on the bar drew: ${marksOf(d, key).length - count} new mark(s)`);
+        assert(steps(d.session) === start, "a press on the bar made a history step");
+        // the control: the same drag from ten pixels higher is a line
+        const tookPage = await drag(onPage);
+        assert(tookPage, "the tools did not take the press on the page");
+        const added = marksOf(d, key).slice(count);
+        assert(added.length === 1 && added[0]!.t === "ink", `the press on the page drew ${added.map((m) => m.t).join(",") || "nothing"}`);
+        assert(steps(d.session) === start + 1, "the line on the page is not one history step");
+        return `the bar under the pages (${Math.round(barHeight)} px, the strip's own) keeps its press with the Brush in hand: no mark, no step; ten pixels higher the same drag is one line — ${ms(t0)}`;
+      } finally {
+        await tidy(o, start);
+        if (before.fit) d.view.fit(before.fit);
+        else d.view.setZoom(before.zoom);
+        el.scrollLeft = 0;
+        d.view.scrollToPage(0);
+        await frames(2);
+      }
+    });
+
     await test("pdf-cutout-shape-format", async () => {
       const t0 = performance.now();
       // Lasso picked through the real chooser in the editor that is open now

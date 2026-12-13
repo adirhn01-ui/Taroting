@@ -262,6 +262,9 @@ vi.mock("../view", async () => {
         },
         on: () => () => {},
         overlay: () => null,
+        /** a test's stand-in for the strip's scrollbars: client points it claims */
+        bar: ((_x: number, _y: number) => false) as (x: number, y: number) => boolean,
+        inView: (x: number, y: number) => !v.bar(x, y),
         invalidated: [] as string[],
         invalidate(k: string) {
           v.invalidated.push(k);
@@ -1140,6 +1143,32 @@ describe("zoom and the strip's keys", () => {
     doc.body.appendChild(input);
     key(input, " ");
     expect(m.view.el.classList.contains("pdfed-pan")).toBe(false);
+    await m.handle.dispose();
+  });
+
+  it("with Space held, a press on the strip's own scrollbar is left to the bar; the same press on the pages pans", async () => {
+    const m = await mount();
+    const strip = m.view.el as unknown as FakeElement;
+    // the bar under the pages: every client point from y 500 down
+    m.view.bar = (_x: number, y: number) => y >= 500;
+    key(win, " ");
+    strip.scrollTop = 100;
+    const onBar = new FakeEvent("pointerdown", { pointerId: 1, button: 0, clientX: 300, clientY: 505 });
+    strip.dispatchEvent(onBar);
+    strip.dispatchEvent(new FakeEvent("pointermove", { pointerId: 1, clientX: 300, clientY: 465 }));
+    expect(onBar.defaultPrevented).toBe(false);
+    expect(strip.captured.size).toBe(0);
+    expect(strip.classList.contains("pdfed-panning")).toBe(false);
+    expect(strip.scrollTop).toBe(100);
+    strip.dispatchEvent(new FakeEvent("pointerup", { pointerId: 1 }));
+
+    const onPage = new FakeEvent("pointerdown", { pointerId: 2, button: 0, clientX: 300, clientY: 495 });
+    strip.dispatchEvent(onPage);
+    strip.dispatchEvent(new FakeEvent("pointermove", { pointerId: 2, clientX: 300, clientY: 455 }));
+    expect(onPage.defaultPrevented).toBe(true);
+    expect(strip.scrollTop).toBe(140);
+    strip.dispatchEvent(new FakeEvent("pointerup", { pointerId: 2 }));
+    key(win, " ", {}, "keyup");
     await m.handle.dispose();
   });
 });
